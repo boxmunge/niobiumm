@@ -24,10 +24,11 @@ pub mod intent;
 pub mod line;
 pub mod staged;
 mod subject;
+mod tail;
 pub mod witness;
 
 pub use anchor::{reanchor, Anchor};
-pub use commit::{commit, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH};
+pub use commit::{commit, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES};
 pub use error::JournalError;
 pub use export::{export_journal, Exported};
 pub use file::{JournalFile, Summary};

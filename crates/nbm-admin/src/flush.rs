@@ -4,8 +4,9 @@ use crate::ctx::Ctx;
 use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
 use nbm_journal::{commit, Actor, CommitCtx, JournalError, JournalFile};
-use nbm_store::{open_store, OpenMode};
-use nbm_types::{NbmError, RealmId};
+use crate::paths::Paths;
+use nbm_store::{open_store, Head, OpenMode};
+use nbm_types::{Clock, NbmError, RealmId};
 
 /// What one flush did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,30 +100,43 @@ pub(crate) async fn flush_classified(ctx: &Ctx, id: RealmId) -> Result<Flush, Fl
     let paths = ctx.paths.clone();
     let clock = std::sync::Arc::clone(&ctx.clock);
     ctx.pool
-        .run(move || -> Result<Flush, FlushFailure> {
-            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
-            let mut journal =
-                JournalFile::open(&paths.realm_journal(&id)).map_err(|e| FlushFailure {
-                    journal_unreadable: matches!(
-                        e,
-                        JournalError::Corrupt { .. }
-                            | JournalError::TooNew { .. }
-                            | JournalError::Torn { .. }
-                            | JournalError::BadRecord { .. }
-                    ),
-                    error: e.into(),
-                })?;
-            let mut c = CommitCtx {
-                journal: &mut journal,
-                realm_id: &id,
-                witness_dir: &paths.witness_dir(),
-                clock: &*clock,
-                actor: Actor::System,
-            };
-            commit(&mut c, &mut store, None)?;
+        .run(move || {
+            drain_blocking(&paths, id, &*clock)?;
+            crate::quota::after_flush(&paths, &id);
             Ok(Flush::Done)
         })
         .await
+}
+
+/// Journals every staged row of the realm, in bounded commits, and returns the new head.
+/// Blocking; the caller holds the realm lock and has checked the realm is ready.
+///
+/// # Errors
+/// As [`flush_realm`].
+pub(crate) fn drain_blocking(
+    paths: &Paths,
+    id: RealmId,
+    clock: &dyn Clock,
+) -> Result<Head, FlushFailure> {
+    let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+    let mut journal = JournalFile::open(&paths.realm_journal(&id)).map_err(|e| FlushFailure {
+        journal_unreadable: matches!(
+            e,
+            JournalError::Corrupt { .. }
+                | JournalError::TooNew { .. }
+                | JournalError::Torn { .. }
+                | JournalError::BadRecord { .. }
+        ),
+        error: e.into(),
+    })?;
+    let mut c = CommitCtx {
+        journal: &mut journal,
+        realm_id: &id,
+        witness_dir: &paths.witness_dir(),
+        clock,
+        actor: Actor::System,
+    };
+    Ok(commit(&mut c, &mut store, None)?)
 }
 
 /// Flushes every known realm; a failure is logged and never stops the others. Returns how

@@ -64,7 +64,7 @@ pub(crate) async fn run(
     let now = unsigned_now(now_i)?;
     // Step 6: the intent first, then the signer makes the keys.
     let (p, a, op) = (paths.clone(), args.clone(), change.op);
-    let (current, head) = ctx
+    let (current, _) = ctx
         .pool
         .run(move || -> Result<_, NbmError> {
             no_open_intent(&p, &id, &id.to_string())?;
@@ -83,9 +83,13 @@ pub(crate) async fn run(
     if !(change.due)(&current, now) {
         return Ok(None);
     }
-    let (p, a2) = (paths.clone(), a.clone());
-    ctx.pool
-        .run(move || {
+    // The op's line must follow every row staged before it, and the intent written next
+    // leaves no room for a flush in the commit: journal them first.
+    let (p, a2, drain_clock) = (paths.clone(), a.clone(), Arc::clone(&clock));
+    let head = ctx
+        .pool
+        .run(move || -> Result<_, NbmError> {
+            let head = crate::flush::drain_blocking(&p, id, &*drain_clock).map_err(|f| f.error)?;
             let intent = OpenIntent {
                 op,
                 args: &a2,
@@ -94,7 +98,7 @@ pub(crate) async fn run(
                 kids: Vec::new(),
                 step: "intent",
             };
-            write_open_intent(&p, &id, intent)
+            write_open_intent(&p, &id, intent).map(|()| head)
         })
         .await?;
     fault_point!("keys_rotate.intent");

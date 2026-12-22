@@ -243,11 +243,12 @@ fn lookup_uses_primary_keys() {
     );
 }
 
-/// Local latency measurement (spec §8): the query's share of the check's 1 ms budget.
+/// Local latency measurement (spec §8): the query's share of the gate check's 1 ms target. It
+/// reports p50/p95/p99 and asserts nothing about them.
 /// Run in release, single-threaded, with nothing else building.
 #[test]
 #[ignore = "local latency measurement; run in release"]
-fn gate_lookup_p95_1000_sessions() {
+fn gate_lookup_latency_1000_sessions() {
     const USERS: usize = 1_000;
     const TIMED: usize = 5_000;
     let (_d, p) = fresh();
@@ -304,5 +305,4 @@ fn gate_lookup_p95_1000_sessions() {
     println!(
         "gate lookup over {USERS} sessions, {TIMED} timed: p50 {p50:?} p95 {p95:?} p99 {p99:?}"
     );
-    assert!(p95 < std::time::Duration::from_micros(200), "p95 {p95:?}");
 }

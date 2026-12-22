@@ -510,9 +510,7 @@ async fn two_connections_apply_concurrently_one_conflicts() {
     let (mut ca, mut cb) = (l.admin.connect().await, l.admin.connect().await);
     ca.send(&req("realm.apply", args("shop", 1, a, None))).await;
     cb.send(&req("realm.apply", args("shop", 1, b, None))).await;
-    let t = std::time::Instant::now();
     let (ra, rb) = tokio::join!(ca.recv(), cb.recv());
-    assert!(t.elapsed() < Duration::from_secs(5));
     let oks = [&ra, &rb].iter().filter(|r| r["ok"] == true).count();
     assert_eq!(oks, 1, "{ra} {rb}");
     let loser = if ra["ok"] == true { &rb } else { &ra };

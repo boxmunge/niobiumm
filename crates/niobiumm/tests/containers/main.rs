@@ -13,7 +13,7 @@ mod containment;
 #[path = "../support/containment_flow.rs"]
 mod containment_flow;
 mod enrol;
-mod gate_p95;
+mod gate_latency;
 mod rss;
 mod seccomp;
 mod stack;

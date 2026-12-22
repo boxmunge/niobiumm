@@ -14,7 +14,7 @@
 // argv[2] follows the 12 bytes of "healthcheck\0". For privacy, an argument is read only when it
 // starts before arg_end, so nothing past argv (the environment) is ever read; missing
 // arguments are counted in @unknown_noargs / @unknown_hc_norole instead.
-// argv[0] not ending in "niobiumm" at <argv0-length>: @bad_argv_zero. Other values:
+// argv[0] not ending in "/niobiumm" at <argv0-length>: @bad_argv_zero. Other values:
 // @unknown[argv1] or @unknown_hc[argv2] (collect.sh prints them only as lengths).
 // @role is keyed by pid (the thread-group id), which an execve keeps even when a non-leader
 // thread calls it, and is deleted when the process exits, so a reused pid starts clean.
@@ -30,8 +30,8 @@ tracepoint:syscalls:sys_exit_execve /args->ret == 0/ {
     if ($1 < 9 || $base + $1 >= $end) {
       @bad_argv_zero = count();
     } else {
-      $tail = str(uptr($base + $1 - 9));
-      if ($tail != "niobiumm") {
+      $tail = str(uptr($base + $1 - 9));   // "/niobiumm" is 9 bytes
+      if ($tail != "/niobiumm") {
         @bad_argv_zero = count();
       } else {
         if ($base + $1 + 1 >= $end) {

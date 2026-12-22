@@ -11,7 +11,7 @@ publish = false
 description = "Dev-only test helpers: contract schema assertions, the process harness, realm views. Only ever a dev-dependency."
 
 [dependencies]
-jsonschema = { version = "0.30", default-features = false }
+jsonschema = { version = "0.66", default-features = false }
 rusqlite.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

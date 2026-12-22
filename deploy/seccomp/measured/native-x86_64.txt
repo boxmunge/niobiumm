@@ -41,6 +41,7 @@ sys admin mremap
 sys admin munmap
 sys admin nanosleep
 sys admin open
+sys admin openat
 sys admin poll
 sys admin prctl
 sys admin pread64
@@ -62,6 +63,7 @@ sys admin socketpair
 sys admin stat
 sys admin tkill
 sys admin unlink
+sys admin unlinkat
 sys admin write
 sys front accept4
 sys front access
@@ -107,6 +109,7 @@ sys front readlink
 sys front recvfrom
 sys front rt_sigaction
 sys front rt_sigprocmask
+sys front rt_sigreturn
 sys front sched_getaffinity
 sys front sendto
 sys front set_tid_address
@@ -163,6 +166,7 @@ sys signer recvfrom
 sys signer rename
 sys signer rt_sigaction
 sys signer rt_sigprocmask
+sys signer rt_sigreturn
 sys signer sched_getaffinity
 sys signer sendto
 sys signer set_tid_address

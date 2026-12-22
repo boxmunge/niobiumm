@@ -11,6 +11,7 @@ sys front rt_sigreturn
 sys front statx
 sys signer fstatfs
 sys signer openat2
+sys signer prctl
 sys signer readlinkat
 sys signer rt_sigreturn
 sys signer statx

@@ -85,6 +85,7 @@
         "time",
         "tkill",
         "unlink",
+        "unlinkat",
         "write"
       ],
       "action": "SCMP_ACT_ALLOW"

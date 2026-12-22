@@ -20,6 +20,7 @@ mod error;
 pub mod families;
 pub mod gate;
 mod heap;
+mod hot_journal;
 pub mod invite_token;
 pub mod limits;
 pub mod member_admin;

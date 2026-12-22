@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
 mod common;
 use common::*;
 use nbm_store::{create_store, meta, open_store, outbox, Head, OpenMode, StoreError};
@@ -292,4 +297,30 @@ fn oversized_outbox_row_errors_for_admin() {
     let mut s = admin(&path);
     let r = s.write_tx(|tx| outbox::read(tx, 10));
     assert!(matches!(r, Err(StoreError::Sqlite { .. })), "{r:?}");
+}
+
+/// A journal SQLite would treat as hot: a valid header and no page records.
+fn plant_journal(path: &std::path::Path) -> std::path::PathBuf {
+    let mut j = vec![0u8; 512];
+    j[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
+    j[16..20].copy_from_slice(&1u32.to_be_bytes());
+    j[20..24].copy_from_slice(&512u32.to_be_bytes());
+    j[24..28].copy_from_slice(&4096u32.to_be_bytes());
+    let mut p = path.as_os_str().to_os_string();
+    p.push("-journal");
+    std::fs::write(&p, j).unwrap();
+    p.into()
+}
+
+#[test]
+fn rollback_journal_beside_the_store_is_refused_in_both_modes() {
+    for mode in [OpenMode::Admin, OpenMode::Front] {
+        let (_d, path) = fresh();
+        let before = std::fs::read(&path).unwrap();
+        let journal = plant_journal(&path);
+        let r = open_store(&path, &realm(), mode);
+        assert!(matches!(r, Err(StoreError::Tampered(_))), "{mode:?}: {r:?}");
+        assert!(journal.exists(), "{mode:?}: the journal was played back");
+        assert_eq!(std::fs::read(&path).unwrap(), before, "{mode:?}");
+    }
 }

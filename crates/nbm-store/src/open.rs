@@ -259,6 +259,28 @@ const CANTOPEN_SYMLINK: i32 = 1550;
 /// unbounded blobs.
 const ADMIN_LENGTH_LIMIT: i32 = 1 << 20;
 
+/// How long `admin` waits for a realm store's write lock before it reports the store busy.
+pub const ADMIN_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// `admin` retries a locked store every millisecond, for up to [`ADMIN_BUSY_WAIT`]. SQLite's
+/// own handler backs off to 100 ms between tries, so a writer that releases the lock only
+/// briefly between back-to-back transactions could make it miss every chance; polling
+/// this often takes the first gap.
+fn admin_busy_wait(conn: &mut Connection) -> Result<(), StoreError> {
+    let mut since = std::time::Instant::now();
+    conn.busy_handler(Some(move |count: i32| {
+        if count == 0 {
+            since = std::time::Instant::now();
+        }
+        if since.elapsed() >= ADMIN_BUSY_WAIT {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    }))
+    .map_err(|e| StoreError::sqlite(conn, e))
+}
+
 /// In Admin mode, turns a failure to open into something actionable: a symlinked path
 /// component is named as such, and any other open failure re-runs the regular-file checks
 /// (a `-wal`/`-shm` may have been swapped for a symlink after the first check).
@@ -304,12 +326,13 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
         path: path.to_path_buf(),
         source: e,
     };
-    let conn = Connection::open_with_flags(path, flags())
+    let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {
         if mode == OpenMode::Admin {
+            admin_busy_wait(&mut conn)?;
             conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, ADMIN_LENGTH_LIMIT)
                 .map_err(|e| StoreError::sqlite(&conn, e))?;
             verify(&conn, &realm_id, &[])?;

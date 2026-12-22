@@ -3,6 +3,7 @@
 use crate::chain::{ChainState, Kind};
 use crate::error::JournalError;
 use crate::line::{parse_line, Event, JournalLine, LineError, ZERO_HASH};
+use crate::tail::{self, Verified};
 use nbm_store::Head;
 use nbm_types::RealmId;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -21,7 +22,8 @@ pub const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The result of reading a file from the start.
 pub(crate) struct Scan {
-    pub(crate) state: ChainState,
+    /// The chain state after the last complete line, with where that line is.
+    pub(crate) verified: Verified,
     /// Where a trailing partial line starts, if there is one.
     pub(crate) torn_at: Option<u64>,
 }
@@ -36,7 +38,7 @@ pub(crate) fn scan(
     let io_err = |e| JournalError::io(path, e);
     let mut reader = BufReader::new(file);
     reader.seek(SeekFrom::Start(0)).map_err(io_err)?;
-    let mut state = ChainState::new(kind);
+    let mut verified = Verified::new(kind);
     let mut buf = Vec::new();
     let mut offset: u64 = 0;
     let mut line_no: u64 = 0;
@@ -59,11 +61,13 @@ pub(crate) fn scan(
                 ));
             }
             return Ok(Scan {
-                state,
+                verified,
                 torn_at: Some(offset),
             });
         }
         line_no = line_no.saturating_add(1);
+        #[cfg(test)]
+        crate::tail::tests::LINES_READ.with(|c| c.set(c.get().saturating_add(1)));
         let (line, hash) = parse_line(body).map_err(|e| match e {
             LineError::TooNew(jv) => JournalError::TooNew {
                 path: path.to_path_buf(),
@@ -72,16 +76,18 @@ pub(crate) fn scan(
             },
             LineError::Bad(r) => JournalError::corrupt(path, line_no, r),
         })?;
-        state
+        verified
+            .state
             .accept_hashed(&line, hash)
             .map_err(|r| JournalError::corrupt(path, line_no, r))?;
         each(&line, body)?;
         let n =
             u64::try_from(n).map_err(|_| JournalError::corrupt(path, line_no, "line length"))?;
+        verified.saw(&line, offset, n);
         offset = offset.saturating_add(n);
     }
     Ok(Scan {
-        state,
+        verified,
         torn_at: None,
     })
 }
@@ -94,7 +100,7 @@ fn scan_complete(path: &Path, kind: Kind) -> Result<ChainState, JournalError> {
             path: path.to_path_buf(),
             offset,
         }),
-        None => Ok(s.state),
+        None => Ok(s.verified.state),
     }
 }
 
@@ -152,7 +158,8 @@ fn scan_failure(e: JournalError) -> io::Error {
 pub struct JournalFile {
     path: PathBuf,
     file: File,
-    state: ChainState,
+    /// The verified chain state and where the last complete line is.
+    v: Verified,
     torn_at: Option<u64>,
     /// An append failed part-way: the cached head may be wrong until `reconcile_tail`.
     poisoned: bool,
@@ -259,12 +266,22 @@ impl JournalFile {
             }
             Err(TryLockError::Error(e)) => return Err(JournalError::io(path, e)),
         }
-        let s = scan(path, &file, kind, |_, _| Ok(()))?;
+        // A file unchanged since this process last verified it needs no second pass.
+        let (v, torn_at) = match tail::lookup(path, &file, kind) {
+            Some(v) => (v, None),
+            None => {
+                let s = scan(path, &file, kind, |_, _| Ok(()))?;
+                if s.torn_at.is_none() {
+                    tail::record(path, &file, &s.verified);
+                }
+                (s.verified, s.torn_at)
+            }
+        };
         Ok(Self {
             path: path.to_path_buf(),
             file,
-            state: s.state,
-            torn_at: s.torn_at,
+            v,
+            torn_at,
             poisoned: false,
         })
     }
@@ -272,13 +289,13 @@ impl JournalFile {
     /// The last complete line's `seq` and hash (`seq` 0 and zero hash when empty).
     #[must_use]
     pub fn head(&self) -> Head {
-        self.state.head
+        self.v.state.head
     }
 
     /// The realm named by the journal's lines; `None` while it is empty.
     #[must_use]
     pub fn realm_id(&self) -> Option<&RealmId> {
-        self.state.realm_id.as_ref()
+        self.v.state.realm_id.as_ref()
     }
 
     /// The byte offset of a trailing partial line, if the file has one.
@@ -306,8 +323,13 @@ impl JournalFile {
         &self.file
     }
 
+    /// An append failed part-way and the file must be reconciled before the next one.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     pub(crate) fn chain_state(&self) -> &ChainState {
-        &self.state
+        &self.v.state
     }
 
     /// Verifies a realm journal's whole chain without locking it, returning its head.
@@ -324,7 +346,7 @@ impl JournalFile {
     /// # Errors
     /// `Io`, `TooNew` or `Corrupt`.
     pub fn summarise(path: &Path) -> Result<Summary, JournalError> {
-        Self::pass(path, None).map(|(s, _, _)| s)
+        Self::pass(path, None, true).map(|(s, _, _)| s)
     }
 
     /// As [`JournalFile::summarise`], plus, with a `witness`,
@@ -336,32 +358,51 @@ impl JournalFile {
         path: &Path,
         witness: Option<Head>,
     ) -> Result<(Summary, Option<Result<Head, JournalError>>), JournalError> {
-        let (s, torn_at, found) = Self::pass(path, witness.map(|w| w.seq))?;
+        let (s, torn_at, found) = Self::pass(path, witness.map(|w| w.seq), true)?;
         let verdict = witness.map(|w| verdict(path, &s, torn_at, found, w));
         Ok((s, verdict))
     }
 
     /// One read: the summary, a torn tail's offset, and the hash of the line at seq `at`.
-    fn pass(path: &Path, at: Option<u64>) -> Result<Pass, JournalError> {
+    /// With `cached`, a file unchanged since this process last verified it is not read
+    /// again when that is enough to answer.
+    fn pass(path: &Path, at: Option<u64>, cached: bool) -> Result<Pass, JournalError> {
         let file = File::open(path).map_err(|e| JournalError::io(path, e))?;
-        let mut last_at = None;
-        let mut last_refused_at = None;
+        if cached {
+            if let Some(v) = tail::lookup(path, &file, Kind::Realm) {
+                let head = v.state.head;
+                let found = match at {
+                    None => Some(None),
+                    Some(0) => Some(Some(ZERO_HASH)),
+                    Some(seq) if seq == head.seq => Some(Some(head.hash)),
+                    Some(_) => None,
+                };
+                if let Some(found) = found {
+                    let summary = Summary {
+                        head,
+                        last_at: v.last_at,
+                        torn: false,
+                        last_refused_at: v.last_refused_at,
+                    };
+                    return Ok((summary, None, found));
+                }
+            }
+        }
         let mut found = (at == Some(0)).then_some(ZERO_HASH);
         let s = scan(path, &file, Kind::Realm, |line, _| {
-            last_at = Some(line.at);
-            if line.event == Event::JournalRefused {
-                last_refused_at = Some(line.at);
-            }
             if Some(line.seq) == at {
                 found = Some(line.head().hash);
             }
             Ok(())
         })?;
+        if cached && s.torn_at.is_none() {
+            tail::record(path, &file, &s.verified);
+        }
         let summary = Summary {
-            head: s.state.head,
-            last_at,
+            head: s.verified.state.head,
+            last_at: s.verified.last_at,
             torn: s.torn_at.is_some(),
-            last_refused_at,
+            last_refused_at: s.verified.last_refused_at,
         };
         Ok((summary, s.torn_at, found))
     }
@@ -390,7 +431,7 @@ impl JournalFile {
     /// # Errors
     /// As [`JournalFile::verify_chain`], plus `BehindWitness` or `WitnessMismatch`.
     pub fn verify_against_witness(path: &Path, witness: Head) -> Result<Head, JournalError> {
-        let (s, torn_at, found) = Self::pass(path, Some(witness.seq))?;
+        let (s, torn_at, found) = Self::pass(path, Some(witness.seq), false)?;
         verdict(path, &s, torn_at, found, witness)
     }
 
@@ -418,16 +459,19 @@ impl JournalFile {
                 ),
             ));
         }
-        let mut next = self.state.clone();
+        let mut next = self.v.clone();
         let mut bytes = Vec::new();
         for line in lines {
-            next.accept(line).map_err(|r| {
+            next.state.accept(line).map_err(|r| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("line seq {} can't be appended: {r}", line.seq),
                 )
             })?;
-            bytes.extend_from_slice(&line.to_line_bytes());
+            let one = line.to_line_bytes();
+            let (offset, len) = (next.end(), u64::try_from(one.len()).unwrap_or(u64::MAX));
+            next.saw(line, offset, len);
+            bytes.extend_from_slice(&one);
         }
         if bytes.is_empty() {
             return Ok(());
@@ -438,11 +482,21 @@ impl JournalFile {
             .and_then(|()| self.file.sync_data());
         match written {
             Ok(()) => {
-                self.state = next;
+                self.v = next;
+                tail::record(&self.path, &self.file, &self.v);
                 Ok(())
             }
             Err(e) => {
-                self.poisoned = true;
+                // A write that left the file exactly as it was (a full disk refuses the first
+                // byte) changes nothing; anything else needs `reconcile_tail`.
+                let untouched = self
+                    .file
+                    .metadata()
+                    .is_ok_and(|m| m.len() == self.v.end());
+                if !untouched {
+                    self.poisoned = true;
+                    tail::forget(&self.path);
+                }
                 Err(e)
             }
         }
@@ -458,7 +512,8 @@ impl JournalFile {
     pub fn reconcile_tail(&mut self, expected: &[JournalLine]) -> io::Result<()> {
         let first = expected.first().map_or(u64::MAX, |l| l.seq);
         let mut present: Vec<(u64, Vec<u8>)> = Vec::new();
-        let s = scan(&self.path, &self.file, self.state.kind, |line, bytes| {
+        tail::forget(&self.path);
+        let s = scan(&self.path, &self.file, self.v.state.kind, |line, bytes| {
             if line.seq >= first {
                 present.push((line.seq, bytes.to_vec()));
             }
@@ -469,12 +524,12 @@ impl JournalFile {
             self.file.set_len(offset)?;
             self.file.sync_all()?;
         }
-        self.state = s.state;
+        self.v = s.verified;
         self.torn_at = None;
         self.poisoned = false;
 
         let last = expected.last().map_or(0, |l| l.seq);
-        if self.state.head.seq > last && !expected.is_empty() {
+        if self.v.state.head.seq > last && !expected.is_empty() {
             return Err(other(format!(
                 "{} has lines after seq {last}, the end of the recorded lines",
                 self.path.display()
@@ -493,9 +548,11 @@ impl JournalFile {
                 )));
             }
         }
-        let head = self.state.head.seq;
+        let head = self.v.state.head.seq;
         let missing: Vec<JournalLine> = expected.iter().filter(|l| l.seq > head).cloned().collect();
-        self.append(&missing)
+        self.append(&missing)?;
+        tail::record(&self.path, &self.file, &self.v);
+        Ok(())
     }
 }
 

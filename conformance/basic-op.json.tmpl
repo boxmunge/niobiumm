@@ -1,0 +1,52 @@
+{
+  "alias": "niobiumm",
+  "description": "Niobiumm, OpenID Connect Basic OP (manually dispatched conformance job)",
+  "server": { "discoveryUrl": "@ISSUER@/.well-known/openid-configuration" },
+  "client": { "client_id": "@CLIENT1_ID@", "client_secret": "@CLIENT1_SECRET@" },
+  "client2": { "client_id": "@CLIENT2_ID@", "client_secret": "@CLIENT2_SECRET@" },
+  "browser": [
+    {
+      "comment": "front signs the browser in itself (--conformance-autologin): the redirect goes straight back to the suite",
+      "match": "@ISSUER@/authorize*",
+      "tasks": [
+        {
+          "task": "Verify Complete",
+          "match": "*/test/*/callback*",
+          "commands": [["wait", "id", "submission_complete", 10]]
+        }
+      ]
+    }
+  ],
+  "override": {
+    "oidcc-ensure-registered-redirect-uri": {
+      "browser": [
+        {
+          "comment": "a redirect_uri that is not registered is never redirected to: the broken-link page",
+          "match": "@ISSUER@/authorize*",
+          "tasks": [
+            {
+              "task": "Expect the broken-link page",
+              "match": "@ISSUER@/authorize*",
+              "commands": [["wait", "css", "main[data-page='authorize-broken']", 10, ".", "update-image-placeholder"]]
+            }
+          ]
+        }
+      ]
+    },
+    "oidcc-ensure-request-object-with-redirect-uri": {
+      "browser": [
+        {
+          "comment": "the redirect_uri outside the request object is not registered: the broken-link page",
+          "match": "@ISSUER@/authorize*",
+          "tasks": [
+            {
+              "task": "Expect the broken-link page",
+              "match": "@ISSUER@/authorize*",
+              "commands": [["wait", "css", "main[data-page='authorize-broken']", 10, ".", "update-image-placeholder"]]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

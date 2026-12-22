@@ -1,0 +1,198 @@
+//! The maintenance tick (spec §2.6): every ten minutes, for each realm, in this order:
+//! retry an unfinished intent, flush the journal, then (for a `ready` realm) retire, prune
+//! and rotate keys and check keys and the journal head; and, once, check the registry and
+//! scan for stray stores. Every run is idempotent. The realm's other checks (signable
+//! admins, pending lines) are derived by `health` from the store each time it is asked.
+//!
+//! Not here: keeping a `next` key (a `ready` realm always has one, and every rotation makes
+//! a new one).
+use crate::ctx::Ctx;
+use crate::flush::{flush_realm, log_flush, Flush};
+use crate::ops::health::{keys_consistent, unknown_store_names};
+use crate::recover::{recover_realm, Outcome};
+use crate::registry;
+use crate::state::{inspect, RealmState};
+use crate::tick_keys;
+use nbm_store::purge::{purge_expired, Purged};
+use nbm_store::{open_store, OpenMode};
+use nbm_types::{NbmError, RealmId};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::task::JoinHandle;
+
+/// How often the tick runs.
+pub const TICK_EVERY: Duration = Duration::from_secs(600);
+
+/// What one run found and did.
+#[derive(Debug, Default)]
+pub struct TickReport {
+    /// Realms whose unfinished intent this run finished (or discarded).
+    pub recovered: Vec<RealmId>,
+    /// Realms whose store failed its check and went to `awaiting_finalise` now.
+    pub refused: Vec<RealmId>,
+    pub rotated: Vec<RealmId>,
+    /// Keys retired (and their private keys deleted), per realm.
+    pub retired: Vec<(RealmId, Vec<String>)>,
+    /// Rows purged, per realm that had any (store only, not journaled).
+    pub purged: Vec<(RealmId, Purged)>,
+    /// Realms whose configuration lost retired keys.
+    pub pruned: Vec<RealmId>,
+    /// Realms whose configuration and signer disagree about the unretired keys.
+    pub keys_inconsistent: Vec<RealmId>,
+    /// Realms whose journal doesn't reach their witness head.
+    pub journal_head_bad: Vec<RealmId>,
+    pub unknown_stores: Vec<String>,
+    pub registry_rebuilt: bool,
+    /// Steps that failed, with why; each is retried on the next run.
+    pub failures: Vec<(RealmId, String)>,
+}
+
+fn fail<T>(
+    report: &mut TickReport,
+    id: RealmId,
+    step: &str,
+    r: Result<T, nbm_types::NbmError>,
+) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            eprintln!(
+                "admin: tick: {step} of {id} failed: {} ({})",
+                e.message, e.fix
+            );
+            report.failures.push((id, format!("{step}: {}", e.message)));
+            None
+        }
+    }
+}
+
+async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
+    match recover_realm(ctx, id).await {
+        Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
+        Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {
+            report.failures.push((id, format!("{op}: {}", e.message)));
+        }
+        None => {}
+    }
+    match flush_realm(ctx, id).await {
+        Ok(Flush::Refused) => report.refused.push(id),
+        other => log_flush(id, other),
+    }
+    let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
+    let found = ctx.pool.run(move || inspect(&paths, &id, false, now)).await;
+    if found.state != RealmState::Ready {
+        return;
+    }
+    if found.journal_head_ok == Some(false) {
+        eprintln!("admin: tick: the journal of {id} does not reach its witness head");
+        report.journal_head_bad.push(id);
+        return;
+    }
+    if found.intent_open {
+        // Recovery's retry (above) reports why; every op would only be refused meanwhile.
+        return;
+    }
+    let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
+    let purge = ctx
+        .pool
+        .run(move || -> Result<Purged, NbmError> {
+            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            Ok(store.write_tx(|tx| purge_expired(tx, now))?)
+        })
+        .await;
+    if let Some(p) = fail(report, id, "purge", purge).filter(|p| *p != Purged::default()) {
+        report.purged.push((id, p));
+    }
+    if let Some(done) = fail(
+        report,
+        id,
+        "key retirement",
+        tick_keys::retire(ctx, id).await,
+    ) {
+        if !done.is_empty() {
+            report.retired.push((id, done));
+        }
+    }
+    if fail(report, id, "key pruning", tick_keys::prune(ctx, id).await) == Some(true) {
+        report.pruned.push(id);
+    }
+    if fail(report, id, "key rotation", tick_keys::rotate(ctx, id).await) == Some(true) {
+        report.rotated.push(id);
+    }
+    let paths = ctx.paths.clone();
+    let config = ctx
+        .pool
+        .run(move || nbm_store::read_config(&paths.config(&id), &id))
+        .await;
+    if let Some(cfg) = fail(report, id, "reading the configuration", config) {
+        if keys_consistent(ctx, id, &cfg).await == Some(false) {
+            eprintln!("admin: tick: the keys of {id} differ from the signer's; nothing is changed");
+            report.keys_inconsistent.push(id);
+        }
+    }
+}
+
+/// What the tick remembers between runs, so a standing condition is logged once.
+#[derive(Default)]
+pub struct TickMemory {
+    unknown_stores: BTreeSet<String>,
+}
+
+/// One run of the tick over every known realm, with no memory of earlier runs.
+pub async fn run_tick_once(ctx: &Ctx) -> TickReport {
+    run_tick(ctx, &mut TickMemory::default()).await
+}
+
+/// One run of the tick; a stray store is logged the first time `memory` sees it.
+pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
+    let mut report = TickReport::default();
+    let (realms, too_new) = ctx.realms.all();
+    if too_new {
+        eprintln!("admin: tick: the instance journal is too new; nothing is done");
+        return report;
+    }
+    for id in realms.keys() {
+        realm(ctx, *id, &mut report).await;
+    }
+    let paths = ctx.paths.clone();
+    let known: BTreeSet<String> = realms.keys().map(ToString::to_string).collect();
+    let (p, r) = (paths.clone(), realms.clone());
+    let rebuilt = ctx.pool.run(move || registry::refresh(&p, &r)).await;
+    match rebuilt {
+        Ok(changed) => report.registry_rebuilt = changed,
+        Err(e) => {
+            eprintln!("admin: tick: the registry was not rebuilt, the previous one is kept: {e}")
+        }
+    }
+    report.unknown_stores = ctx
+        .pool
+        .run(move || unknown_store_names(&paths, &known))
+        .await;
+    for name in &report.unknown_stores {
+        if memory.unknown_stores.insert(name.clone()) {
+            eprintln!(
+                "admin: tick: {name} in the data directory belongs to no known realm; ignored"
+            );
+        }
+    }
+    report
+}
+
+/// Runs the tick every `every`, the first time one interval from now.
+pub fn spawn_tick(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now()
+                .checked_add(every)
+                .unwrap_or_else(tokio::time::Instant::now),
+            every,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut memory = TickMemory::default();
+        loop {
+            ticker.tick().await;
+            run_tick(&ctx, &mut memory).await;
+        }
+    })
+}

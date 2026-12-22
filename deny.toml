@@ -1,0 +1,32 @@
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+
+[licenses]
+version = 2
+allow = ["Apache-2.0", "MIT", "MIT-0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"]
+# webauthn-rs (decision D5) is MPL-2.0: file-level copyleft, used unmodified.
+# Named exceptions only, so no other MPL crate slips in unreviewed.
+exceptions = [
+    { crate = "webauthn-rs", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-core", allow = ["MPL-2.0"] },
+    { crate = "webauthn-rs-proto", allow = ["MPL-2.0"] },
+    { crate = "webauthn-attestation-ca", allow = ["MPL-2.0"] },
+    { crate = "crypto-glue", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+deny = [
+  { name = "openssl" },
+  { name = "openssl-sys" },
+  { name = "ring" },
+  { name = "aws-lc-rs" },
+  { name = "native-tls" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

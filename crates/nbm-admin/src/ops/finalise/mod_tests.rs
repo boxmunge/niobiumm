@@ -1,0 +1,41 @@
+//! The epoch choice and the superseded-name check.
+use super::*;
+
+#[test]
+fn epoch_differs_from_the_restored_stores_own() {
+    const NOW: i64 = 1_766_140_800;
+    assert_eq!(new_epoch(NOW, None), NOW);
+    assert_eq!(new_epoch(NOW, Some(NOW - 9)), NOW);
+    assert_eq!(
+        new_epoch(NOW, Some(NOW)),
+        NOW + 1,
+        "the collision moves on a second"
+    );
+    assert_eq!(
+        new_epoch(NOW, Some(NOW + 1)),
+        NOW,
+        "a later restored epoch differs already"
+    );
+}
+
+#[test]
+fn taken_superseded_name_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Paths::new(dir.path().to_path_buf());
+    std::fs::create_dir_all(p.journal_dir()).unwrap();
+    let name = "rlm_01jf0000000000000000000000.jsonl.superseded-20261222T050000Z";
+    name_free(&p, Some(name), "shop").unwrap();
+    name_free(&p, None, "shop").unwrap();
+    std::fs::write(p.journal_dir().join(name), b"").unwrap();
+    let e = name_free(&p, Some(name), "shop").unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_deref()),
+        (ErrorCode::Conflict, Some("/args/realm"))
+    );
+    let msg =
+        format!("The superseded journal name {name} of shop is taken; try again in a second.");
+    assert_eq!(
+        (e.message, e.fix.as_str()),
+        (msg, "Run restore.finalise again in a second.")
+    );
+}

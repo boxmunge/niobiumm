@@ -1,0 +1,192 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+mod common;
+use common::views::*;
+use common::*;
+use nbm_store::{write_registry, Registry, RegistryEntry, RegistryState};
+use nbm_types::{Host, RealmSlug};
+use serde_json::{json, Value};
+use std::io::Write;
+use std::time::Duration;
+
+const LONG: Duration = Duration::from_secs(30);
+
+// ---- §9.1 states ----
+
+#[tokio::test]
+async fn witness_generation_missing_or_mismatched_is_awaiting_finalise() {
+    let (env, _s) = two_realms().await;
+    std::fs::remove_file(env.lib(&format!("witness/{SHOP}.gen"))).unwrap();
+    nbm_journal::write_gen(&env.lib("witness"), &rid(BLOG), [8; 32]).unwrap();
+    let admin = env.start_admin(LONG).await;
+    for slug in ["shop", "blog"] {
+        let r = status_of(&admin, slug).await;
+        assert_eq!(r["state"], "awaiting_finalise", "{slug}");
+        // The store is still readable, so its counts are reported.
+        assert_eq!(
+            r["users"],
+            json!({"active": 0, "disabled": 0, "invited": 0})
+        );
+    }
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(health_realm(&h, "shop")["state"], "awaiting_finalise");
+    let list = ok("realm.list", &admin.call("realm.list", json!({})).await);
+    assert!(list["realms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["state"] == "awaiting_finalise"));
+}
+
+#[tokio::test]
+async fn store_behind_the_witness_head_is_awaiting_finalise() {
+    let (env, _s) = two_realms().await;
+    let mut store = nbm_store::open_store(
+        &env.store_path(SHOP),
+        &rid(SHOP),
+        nbm_store::OpenMode::Admin,
+    )
+    .unwrap();
+    store
+        .write_tx(|tx| {
+            nbm_store::meta::set_journal_head(
+                tx,
+                nbm_store::Head {
+                    seq: 1,
+                    hash: [1; 32],
+                },
+            )
+        })
+        .unwrap();
+    drop(store);
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(
+        status_of(&admin, "shop").await["state"],
+        "awaiting_finalise"
+    );
+    assert_eq!(status_of(&admin, "blog").await["state"], "ready");
+}
+
+#[tokio::test]
+async fn a_missing_store_or_config_is_awaiting_finalise_with_nulls() {
+    let (env, _s) = two_realms().await;
+    std::fs::remove_file(env.store_path(SHOP)).unwrap();
+    std::fs::remove_file(env.lib(&format!("config/{BLOG}.json"))).unwrap();
+    let admin = env.start_admin(LONG).await;
+    let shop = status_of(&admin, "shop").await;
+    assert_eq!(shop["state"], "awaiting_finalise");
+    assert_eq!(shop["users"], Value::Null);
+    assert_eq!(
+        shop["display_name"], "shop realm",
+        "the configuration is still readable"
+    );
+    let blog = status_of(&admin, "blog").await;
+    assert_eq!(blog["state"], "awaiting_finalise");
+    assert_eq!(blog["display_name"], Value::Null);
+    assert_eq!(
+        blog["issuer"], "https://auth.example.com/r/blog",
+        "never null, derived from the journal"
+    );
+    assert_eq!(blog["keys"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_tampered_store_is_awaiting_finalise_with_a_health_warning() {
+    let (env, _s) = two_realms().await;
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    raw.execute_batch("CREATE TRIGGER evil AFTER INSERT ON users BEGIN SELECT 1; END;")
+        .unwrap();
+    drop(raw);
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(
+        status_of(&admin, "shop").await["state"],
+        "awaiting_finalise"
+    );
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let shop = health_realm(&h, "shop");
+    assert_eq!(shop["store_schema"], Value::Null);
+    assert!(codes(&shop["warnings"]).contains(&"store_schema_tampered"));
+}
+
+#[tokio::test]
+async fn a_newer_store_schema_is_store_too_new() {
+    let (env, _s) = two_realms().await;
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    raw.pragma_update(None, "user_version", 99).unwrap();
+    drop(raw);
+    let admin = env.start_admin(LONG).await;
+    let r = status_of(&admin, "shop").await;
+    assert_eq!(r["state"], "store_too_new");
+    assert_eq!(r["users"], Value::Null);
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(health_realm(&h, "shop")["state"], "store_too_new");
+}
+
+#[tokio::test]
+async fn a_newer_journal_line_is_journal_too_new() {
+    let (env, _s) = two_realms().await;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.journal_path(SHOP))
+        .unwrap();
+    f.write_all(b"{\"jv\":2,\"future\":true}\n").unwrap();
+    drop(f);
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(status_of(&admin, "shop").await["state"], "journal_too_new");
+    assert_eq!(status_of(&admin, "blog").await["state"], "ready");
+    assert!(!admin.ctx.realms.all().1);
+}
+
+#[tokio::test]
+async fn a_newer_instance_journal_makes_every_realm_journal_too_new() {
+    let (env, _s) = two_realms().await;
+    let mut slugs = Registry::default();
+    for (id, slug) in [(SHOP, "shop"), (BLOG, "blog")] {
+        slugs.slugs.insert(
+            RealmSlug::parse(slug).unwrap(),
+            RegistryEntry {
+                realm_id: rid(id),
+                auth_host: Host::parse("auth.example.com").unwrap(),
+                state: RegistryState::JournalTooNew,
+            },
+        );
+    }
+    write_registry(&env.lib("config"), &slugs).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.lib("journal/instance.jsonl"))
+        .unwrap();
+    f.write_all(b"{\"jv\":2}\n").unwrap();
+    drop(f);
+    let registry = std::fs::read_to_string(env.lib("config/registry.json")).unwrap();
+    let admin = env.start_admin(LONG).await;
+    // Start-up must not rewrite the registry from a realm set it could not read.
+    assert_eq!(
+        std::fs::read_to_string(env.lib("config/registry.json")).unwrap(),
+        registry
+    );
+    for slug in ["shop", "blog"] {
+        assert_eq!(
+            status_of(&admin, slug).await["state"],
+            "journal_too_new",
+            "{slug}"
+        );
+    }
+    let list = ok("realm.list", &admin.call("realm.list", json!({})).await);
+    assert_eq!(list["realms"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn derive_state_matches_what_the_ops_report() {
+    let (env, _s) = two_realms().await;
+    std::fs::remove_file(env.lib(&format!("witness/{SHOP}.gen"))).unwrap();
+    let admin = env.start_admin(LONG).await;
+    let ctx = &admin.ctx;
+    assert_eq!(
+        nbm_admin::state::derive_state(ctx, &rid(SHOP)).await,
+        nbm_admin::RealmState::AwaitingFinalise
+    );
+    assert_eq!(
+        nbm_admin::state::derive_state(ctx, &rid(BLOG)).await,
+        nbm_admin::RealmState::Ready
+    );
+}

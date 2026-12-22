@@ -1,0 +1,162 @@
+[package]
+name = "nbm-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[lib]
+name = "nbm_fuzz"
+path = "src/lib.rs"
+
+[dependencies]
+libfuzzer-sys = "0.4"
+axum = { version = "0.8", default-features = false }
+base64 = "0.23"
+form_urlencoded = "1.2"
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
+serde_json = "1"
+tempfile = "3"
+nbm-admin = { path = "../crates/nbm-admin" }
+nbm-front = { path = "../crates/nbm-front" }
+nbm-journal = { path = "../crates/nbm-journal" }
+nbm-jws = { path = "../crates/nbm-jws" }
+nbm-store = { path = "../crates/nbm-store" }
+nbm-types = { path = "../crates/nbm-types" }
+
+# Not part of the main workspace: built only with nightly and cargo-fuzz.
+[workspace]
+
+[[bin]]
+name = "socket_line"
+path = "fuzz_targets/socket_line.rs"
+test = false
+doc = false
+bench = false
+[[bin]]
+name = "authorize_query"
+path = "fuzz_targets/authorize_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "end_session_query"
+path = "fuzz_targets/end_session_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token_form"
+path = "fuzz_targets/token_form.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redirect_uri"
+path = "fuzz_targets/redirect_uri.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cookie_header"
+path = "fuzz_targets/cookie_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "txn_cookie"
+path = "fuzz_targets/txn_cookie.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "form_token"
+path = "fuzz_targets/form_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "jws"
+path = "fuzz_targets/jws.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "realm_apply"
+path = "fuzz_targets/realm_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_file"
+path = "fuzz_targets/config_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_line"
+path = "fuzz_targets/journal_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_line_diff"
+path = "fuzz_targets/journal_line_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_file"
+path = "fuzz_targets/journal_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "staged_event"
+path = "fuzz_targets/staged_event.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "intent_record"
+path = "fuzz_targets/intent_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_open"
+path = "fuzz_targets/store_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_history"
+path = "fuzz_targets/journal_history.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "finalise_args"
+path = "fuzz_targets/finalise_args.rs"
+test = false
+doc = false
+bench = false

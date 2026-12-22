@@ -1,0 +1,262 @@
+//! Classification on a temp root: complete, a start in a superseded file, a raw
+//! copy, a missing journal; and the gap refusals.
+use super::*;
+use crate::timefmt::rfc3339;
+use nbm_journal::{
+    commit, history::superseded_name, reanchor, write_head, Actor, Anchor, CommitCtx, IntentExtra,
+    JournalFile, OpCommit, Origin,
+};
+use nbm_store::{create_store, meta::set_snapshot_identity};
+use nbm_types::Clock;
+use serde_json::json;
+
+const NOW: i64 = 1_766_140_800;
+const SNAP_GEN: [u8; 32] = [7; 32];
+
+struct Fixed;
+impl Clock for Fixed {
+    fn now(&self) -> i64 {
+        NOW
+    }
+}
+
+struct Root {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    id: RealmId,
+    /// The attested head, and the journal head after `snapshot.taken`.
+    attested: Head,
+    head: Head,
+}
+
+/// A realm with `realm.created`, `realm.applied` and a `snapshot.taken` of the store at
+/// line 2; the store carries the snapshot's identity (`attest`) or none (a raw copy).
+fn root(attest: bool) -> Root {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = Paths::new(dir.path().canonicalize().unwrap());
+    for d in [paths.stores_dir(), paths.journal_dir(), paths.witness_dir()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+    create_store(&paths.store(&id), &id, [1; 32]).unwrap();
+    let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin).unwrap();
+    let mut jf = JournalFile::create(&paths.realm_journal(&id)).unwrap();
+    let mut c = CommitCtx {
+        journal: &mut jf,
+        realm_id: &id,
+        witness_dir: &paths.witness_dir(),
+        clock: &Fixed,
+        actor: Actor::System,
+    };
+    let mut lines = |lines: Vec<(Event, Value)>| {
+        let op = OpCommit {
+            name: "test",
+            store_effects: &|_| Ok(()),
+            admin_lines: lines.into_iter().map(|(e, s)| (e, s, json!({}))).collect(),
+            intent_extra: IntentExtra::default(),
+            after_intent: None,
+            finalise: false,
+            lines_from_effects: None,
+        };
+        commit(&mut c, &mut store, Some(op)).unwrap()
+    };
+    let attested = lines(vec![
+        (
+            Event::RealmCreated,
+            json!({"slug": "shop", "auth_host": "auth.example.com"}),
+        ),
+        (
+            Event::RealmApplied,
+            json!({"revision": 1, "config": {"roles": []}}),
+        ),
+    ]);
+    let taken = json!({
+        "generation_sha256": hex32(&Sha256::digest(SNAP_GEN).into()),
+        "head": head_to_value(attested),
+    });
+    let head = lines(vec![(Event::SnapshotTaken, taken)]);
+    let identity = if attest {
+        (SNAP_GEN, Some(attested))
+    } else {
+        ([1; 32], None)
+    };
+    store
+        .write_tx(|tx| set_snapshot_identity(tx, identity.0, identity.1))
+        .unwrap();
+    Root {
+        _dir: dir,
+        paths,
+        id,
+        attested,
+        head,
+    }
+}
+
+fn args(accept: bool) -> Args {
+    serde_json::from_value(json!({"realm": "shop", "accept_journal_gap": accept})).unwrap()
+}
+
+fn run(r: &Root, accept: bool) -> Result<Coverage, NbmError> {
+    check(&r.paths, &r.id, "shop", &args(accept))
+}
+
+/// The gap refusal's message and fix.
+fn refusal(r: &Root) -> (String, String) {
+    let e = run(r, false).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_deref()),
+        (ErrorCode::Conflict, Some("/args/accept_journal_gap"))
+    );
+    (e.message, e.fix)
+}
+
+fn fix(time: &str) -> String {
+    format!("Put back the newest off-box copy of the journal, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.")
+}
+
+#[test]
+fn verified_head_in_current_file_is_complete() {
+    let r = root(true);
+    let want = Coverage {
+        mode: Mode::Complete,
+        start: Some(r.attested),
+        old: Some(r.head),
+        prior_epoch: None,
+        generation: SNAP_GEN,
+    };
+    assert_eq!(run(&r, false).unwrap(), want);
+    assert_eq!(Mode::Complete.as_str(), "complete");
+}
+
+#[test]
+fn verified_head_in_superseded_file_is_gap_with_start() {
+    let r = root(true);
+    let a = Anchor::plan(&r.id, Some(r.head), "20251220T000000Z", NOW, json!({})).unwrap();
+    let anchored = reanchor(&r.paths.journal_dir(), &r.id, &a).unwrap();
+    write_head(&r.paths.witness_dir(), &r.id, anchored).unwrap();
+    let want = Coverage {
+        mode: Mode::Gap,
+        start: Some(r.attested),
+        old: Some(anchored),
+        prior_epoch: None,
+        generation: SNAP_GEN,
+    };
+    assert_eq!(run(&r, true).unwrap(), want);
+    let t = rfc3339(NOW).unwrap();
+    let msg = format!("This backup of shop was taken before its revocation journal was re-anchored, so revocations between {t} and the re-anchor are unknown.");
+    assert_eq!(refusal(&r), (msg, fix(&t)));
+}
+
+#[test]
+fn raw_copy_is_gap_without_start() {
+    let r = root(false);
+    let want = Coverage {
+        mode: Mode::Gap,
+        start: None,
+        old: Some(r.head),
+        prior_epoch: None,
+        generation: [1; 32],
+    };
+    assert_eq!(run(&r, true).unwrap(), want);
+    let msg = "The restored store of shop has no attested journal head (a raw copy, not an export.snapshot).";
+    assert_eq!(refusal(&r), (msg.into(), fix("this backup was taken")));
+    assert_eq!(Mode::Gap.as_str(), "gap");
+}
+
+#[test]
+fn no_current_file_is_missing() {
+    let r = root(true);
+    std::fs::remove_file(r.paths.realm_journal(&r.id)).unwrap();
+    std::fs::remove_file(nbm_journal::witness_head_path(
+        &r.paths.witness_dir(),
+        &r.id,
+    ))
+    .unwrap();
+    let want = Coverage {
+        mode: Mode::Missing,
+        start: None,
+        old: None,
+        prior_epoch: None,
+        generation: SNAP_GEN,
+    };
+    assert_eq!(run(&r, true).unwrap(), want);
+    let msg = "Realm shop has no revocation journal, so revocations made after this backup can't be re-applied.";
+    assert_eq!(refusal(&r), (msg.into(), fix("this backup was taken")));
+    assert_eq!(Mode::Missing.as_str(), "missing");
+}
+
+/// Replaces the first `from` in line `n` (1-based) of `path`.
+fn edit_line(path: &std::path::Path, n: usize, from: &str, to: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let line = &mut lines[n.checked_sub(1).unwrap()];
+    assert!(line.contains(from), "{line}");
+    *line = line.replacen(from, to, 1);
+    std::fs::write(
+        path,
+        lines.iter().map(|l| format!("{l}\n")).collect::<String>(),
+    )
+    .unwrap();
+}
+
+/// The entry number N: `first_seq + line - 1` in a superseded file, `line` for a bad first line,
+/// and the linking line's seq for a broken link.
+#[test]
+fn damage_entry_in_superseded_file() {
+    let r = root(true);
+    let dir = r.paths.journal_dir();
+    let oldest = dir.join(superseded_name(&r.id, "20251220T000000Z"));
+    let a = Anchor::plan(&r.id, Some(r.head), "20251220T000000Z", NOW, json!({})).unwrap();
+    let started = reanchor(&dir, &r.id, &a).unwrap();
+    let subject = json!({"revision": 2, "config": {"roles": []}});
+    let next = JournalLine::seal(
+        started,
+        NOW,
+        Origin::Admin,
+        &r.id,
+        Event::RealmApplied,
+        subject,
+        json!({}),
+        json!({}),
+    )
+    .unwrap();
+    let cur = r.paths.realm_journal(&r.id);
+    let mut bytes = std::fs::read(&cur).unwrap();
+    bytes.extend(next.to_line_bytes());
+    std::fs::write(&cur, bytes).unwrap();
+    let b = Anchor::plan(&r.id, Some(next.head()), "20251221T000000Z", NOW, json!({})).unwrap();
+    write_head(
+        &r.paths.witness_dir(),
+        &r.id,
+        reanchor(&dir, &r.id, &b).unwrap(),
+    )
+    .unwrap();
+    let mid = dir.join(superseded_name(&r.id, "20251221T000000Z"));
+    let entry = |r: &Root| {
+        let e = run(r, true).unwrap_err();
+        assert_eq!(
+            (e.code, e.field.as_deref()),
+            (ErrorCode::Conflict, Some("/args/realm"))
+        );
+        e.message
+    };
+    let damaged =
+        |n: u64| format!("The revocation journal for shop is damaged or was changed at entry {n}.");
+    let clean = std::fs::read(&mid).unwrap();
+    edit_line(&mid, 2, "\"revision\":2", "\"revision\":3");
+    assert_eq!(entry(&r), damaged(5));
+    std::fs::write(&mid, &clean).unwrap();
+    edit_line(
+        &mid,
+        1,
+        "\"superseded_last_seq\":3",
+        "\"superseded_last_seq\":9",
+    );
+    assert_eq!(entry(&r), damaged(1));
+    std::fs::write(&mid, &clean).unwrap();
+    // The oldest file loses its last line: still a valid chain, but not the link's end.
+    let text = std::fs::read_to_string(&oldest).unwrap();
+    let kept: Vec<&str> = text.lines().take(2).collect();
+    std::fs::write(&oldest, format!("{}\n", kept.join("\n"))).unwrap();
+    assert_eq!(entry(&r), damaged(4));
+}

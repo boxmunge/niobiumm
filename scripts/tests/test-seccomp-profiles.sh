@@ -1,0 +1,156 @@
+#!/bin/sh
+# shellcheck disable=SC2015 # ok/bad never fail, so `a && bad || ok` is if/else here.
+# Tests scripts/seccomp/collect.sh and scripts/seccomp-profiles.sh against fixtures.
+# Run: sh scripts/tests/test-seccomp-profiles.sh
+set -u
+here=$(cd "$(dirname "$0")" && pwd)
+fx="$here/seccomp-fixtures"
+collect="$here/../seccomp/collect.sh"
+gen="$here/../seccomp-profiles.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+fail=0
+ok() { echo "ok   - $1"; }
+bad() { echo "FAIL - $1"; fail=1; }
+NBM_SYS_RESOLVER="sh $fx/resolver/resolve.sh"
+export NBM_SYS_RESOLVER
+
+# A fixture repo root for the generator: measured lists, test-only.txt, compose.yaml.
+mkroot() {
+  rm -rf "$1"
+  mkdir -p "$1/deploy/seccomp/measured"
+  cp "$fx"/measured/*.txt "$1/deploy/seccomp/measured/"
+  cp "$fx/test-only.txt" "$1/deploy/seccomp/test-only.txt"
+  cp "$fx/compose.yaml" "$1/deploy/compose.yaml"
+}
+gen_in() { r=$1; shift; NBM_SECCOMP_ROOT="$r" sh "$gen" "$@"; }
+
+# --- native lane ---
+# trace.bt keys counts by role in the kernel: the healthcheck signer process and the
+# reused pid re-exec'd as admin arrive as signer and admin entries.
+out=$(sh "$collect" native "$fx/bpftrace.out" x86_64 "$tmp/native.txt" 2>&1); rc=$?
+if [ "$rc" = 0 ] && cmp -s "$tmp/native.txt" "$fx/expected-native-x86_64.txt"; then
+  ok native_attributes_roles
+else bad "native_attributes_roles (rc $rc): $out"; fi
+
+case $out in *"dropped unknown-argv processes: 6"*) ok native_drops_unknown_argv ;; *) bad "native_drops_unknown_argv: $out" ;; esac
+# Privacy: only role, subcommand and flag values are printed; anything else as its length.
+case $out in *"argv[1], argv[2] = <other:5 bytes>, <none>: 1"*"= <other:20 bytes>, <none>: 1"*"= <none>, <none>: 1"*"= healthcheck, <none>: 1"*"= healthcheck, <other:6 bytes>: 2"*)
+  case $out in *bogus* | *s3cr3t* | *nobody*) bad "native_redacts_unknown_argv: raw value printed: $out" ;; *) ok native_redacts_unknown_argv ;; esac ;;
+  *) bad "native_redacts_unknown_argv: $out" ;;
+esac
+grep -q bogus "$tmp/native.txt" && bad "native_drops_unknown_argv: bogus is in the measured lines"
+printf '@calls[bogus, 0]: 3\n' >> "$tmp/bad-role.out"
+cat "$fx/bpftrace.out" >> "$tmp/bad-role.out"
+out=$(sh "$collect" native "$tmp/bad-role.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_rejects_unknown_role: passed" \
+  || case $out in *"unknown role"*) ok native_rejects_unknown_role ;; *) bad "native_rejects_unknown_role: $out" ;; esac
+
+{ cat "$fx/bpftrace.out"; printf '@clone_ns[front]: 2\n'; } > "$tmp/clone.out"
+out=$(sh "$collect" native "$tmp/clone.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_fails_on_clone_namespace_flags: passed" \
+  || case $out in *"front called clone with namespace flags"*) ok native_fails_on_clone_namespace_flags ;; *) bad "native_fails_on_clone_namespace_flags: $out" ;; esac
+
+{ cat "$fx/bpftrace.out"; printf '@calls[front, 999]: 1\n'; } > "$tmp/unres.out"
+out=$(sh "$collect" native "$tmp/unres.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_fails_on_unresolvable: passed" \
+  || case $out in *"cannot resolve x86_64 syscall 999"*) ok native_fails_on_unresolvable ;; *) bad "native_fails_on_unresolvable: $out" ;; esac
+
+{ cat "$fx/bpftrace.out"; printf '@unknown[]: 2\n'; } > "$tmp/noargv.out"
+out=$(sh "$collect" native "$tmp/noargv.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_fails_on_unread_argv: passed" \
+  || case $out in *"2 processes with an empty argv[1]"*) ok native_fails_on_unread_argv ;; *) bad "native_fails_on_unread_argv: $out" ;; esac
+{ cat "$fx/bpftrace.out"; printf '@bad_argv_zero: 4\n'; } > "$tmp/argv0.out"
+out=$(sh "$collect" native "$tmp/argv0.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_fails_on_argv0_mismatch: passed" \
+  || case $out in *"4 niobiumm execs had an argv[0] that is not the measured binary path"*) ok native_fails_on_argv0_mismatch ;; *) bad "native_fails_on_argv0_mismatch: $out" ;; esac
+
+printf 'Attaching 9 probes...\nready\n' > "$tmp/empty.out"
+sh "$collect" native "$tmp/empty.out" x86_64 "$tmp/x.txt" >/dev/null 2>&1 && bad "native_fails_on_empty_trace: passed" || ok native_fails_on_empty_trace
+
+# --- test executables ---
+exes="$here/../seccomp/test-exes.sh"
+out=$(sh "$exes" "$fx/cargo-build.json" x86_64-unknown-linux-musl 2>&1); rc=$?
+want="/src/target/x86_64-unknown-linux-musl/debug/deps/roles-e2d222b3ad74e843
+/src/target/x86_64-unknown-linux-musl/debug/deps/niobiumm-e5f5de267d44f1d7"
+[ "$rc" = 0 ] && [ "$out" = "$want" ] && ok test_exes_lists_test_builds_only || bad "test_exes_lists_test_builds_only (rc $rc): $out"
+out=$(sh "$exes" "$fx/cargo-build.json" aarch64-unknown-linux-musl 2>&1) && bad "test_exes_rejects_other_triple: passed" \
+  || case $out in *"is not built for aarch64-unknown-linux-musl"*) ok test_exes_rejects_other_triple ;; *) bad "test_exes_rejects_other_triple: $out" ;; esac
+out=$(sh "$exes" --bin "$fx/cargo-build.json" x86_64-unknown-linux-musl 2>&1)
+[ "$out" = /src/target/x86_64-unknown-linux-musl/debug/niobiumm ] && ok test_exes_bin_prints_the_binary || bad "test_exes_bin_prints_the_binary: $out"
+grep -v 'debug/niobiumm"' "$fx/cargo-build.json" > "$tmp/nobin.json"
+sh "$exes" "$tmp/nobin.json" x86_64-unknown-linux-musl >/dev/null 2>&1 && bad "test_exes_requires_the_binary: passed" || ok test_exes_requires_the_binary
+
+# --- container lane ---
+out=$(sh "$collect" container "$fx/ausearch.raw" x86_64 "$tmp/container.txt" 2>&1); rc=$?
+if [ "$rc" = 0 ] && cmp -s "$tmp/container.txt" "$fx/expected-container-x86_64.txt"; then
+  case $out in *"dropped other-uid records: 1"*) ok container_maps_uids_and_ignores_others ;; *) bad "container_maps_uids_and_ignores_others: $out" ;; esac
+else bad "container_maps_uids_and_ignores_others (rc $rc): $out"; fi
+
+sed '1s/compat=0/compat=1/' "$fx/ausearch.raw" > "$tmp/compat.raw"
+out=$(sh "$collect" container "$tmp/compat.raw" x86_64 "$tmp/x.txt" 2>&1) && bad "container_fails_on_compat: passed" \
+  || case $out in *"compat syscall from front"*) ok container_fails_on_compat ;; *) bad "container_fails_on_compat: $out" ;; esac
+
+sed '1s/syscall=232/syscall=41/' "$fx/ausearch.raw" > "$tmp/socket.raw"
+out=$(sh "$collect" container "$tmp/socket.raw" x86_64 "$tmp/x.txt" 2>&1) && bad "container_fails_on_logged_socket: passed" \
+  || case $out in *"front logged socket"*) ok container_fails_on_logged_socket ;; *) bad "container_fails_on_logged_socket: $out" ;; esac
+
+out=$(sh "$collect" container "$fx/ausearch.raw" aarch64 "$tmp/x.txt" 2>&1) && bad "container_fails_on_wrong_arch: passed" \
+  || case $out in *"is not the runner arch c00000b7"*) ok container_fails_on_wrong_arch ;; *) bad "container_fails_on_wrong_arch: $out" ;; esac
+
+# --- generator ---
+mkroot "$tmp/r1"
+gen_in "$tmp/r1" generate "$tmp/g1" && gen_in "$tmp/r1" generate "$tmp/g2"
+if cmp -s "$tmp/g1/front.json" "$fx/golden/front.json" && cmp -s "$tmp/g1/front.json" "$tmp/g2/front.json" \
+  && cmp -s "$tmp/g1/signer.json" "$tmp/g2/signer.json"; then
+  ok generate_is_deterministic_and_matches_golden
+else bad "generate_is_deterministic_and_matches_golden: $(diff "$fx/golden/front.json" "$tmp/g1/front.json" 2>&1 | head -20)"; fi
+n=$(grep -c '"value": [0-9]*,$' "$tmp/g1/signer.json")
+grep -q '"value": 1,' "$tmp/g1/signer.json" && [ "$n" = 1 ] && ! grep -q '"value": 2,' "$tmp/g1/signer.json" \
+  && ok generate_signer_unix_only || bad "generate_signer_unix_only: $(cat "$tmp/g1/signer.json")"
+
+# The fixed entries the measurement can't see are in every role's allow list.
+fixed_ok=1
+for r in front signer admin; do
+  for n in execve clock_gettime clock_getres gettimeofday time getcpu restart_syscall clock_nanosleep tkill rt_sigreturn; do
+    grep -q "\"$n\"" "$tmp/g1/$r.json" || { fixed_ok=0; echo "  $r lacks $n"; }
+  done
+done
+[ "$fixed_ok" = 1 ] && ok generate_adds_fixed_entries || bad generate_adds_fixed_entries
+# No allow-all log twins are generated for deployment.
+[ ! -e "$tmp/g1/log" ] && ok generate_writes_no_log_twins || bad generate_writes_no_log_twins
+
+mkroot "$tmp/r2"
+echo 'sys front memfd_create' >> "$tmp/r2/deploy/seccomp/measured/native-x86_64.txt"
+out=$(gen_in "$tmp/r2" generate "$tmp/g3" 2>&1) && bad "generate_fails_on_banned: passed" \
+  || case $out in *"banned syscall memfd_create measured for front: remove the call"*) ok generate_fails_on_banned ;; *) bad "generate_fails_on_banned: $out" ;; esac
+
+mkroot "$tmp/r3"
+echo 'front write # cfg(feature = "test-hooks") only: example' >> "$tmp/r3/deploy/seccomp/test-only.txt"
+if gen_in "$tmp/r3" generate "$tmp/g4" && ! grep -q '"write"' "$tmp/g4/front.json" && grep -q '"read"' "$tmp/g4/front.json"; then
+  echo 'front futex # seen in the container lane' >> "$tmp/r3/deploy/seccomp/test-only.txt"
+  out=$(gen_in "$tmp/r3" generate "$tmp/g5" 2>&1) && bad "generate_honours_test_only: container name accepted" \
+    || case $out in *"seen in the container lane, so it is not test-only"*) ok generate_honours_test_only ;; *) bad "generate_honours_test_only: $out" ;; esac
+else bad "generate_honours_test_only: write not dropped"; fi
+
+gen_in "$tmp/r1" log "$tmp/logmode" "$fx/measured/native-x86_64.txt" \
+  && grep -q '"defaultAction": "SCMP_ACT_LOG",' "$tmp/logmode/front.json" && ! grep -q defaultErrnoRet "$tmp/logmode/front.json" \
+  && ok log_mode_default_is_log || bad log_mode_default_is_log
+
+mkdir -p "$tmp/fresh1" "$tmp/fresh2"
+{ cat "$fx/measured/native-x86_64.txt"; echo 'sys front newcall'; } > "$tmp/fresh1/native-x86_64.txt"
+out=$(gen_in "$tmp/r1" drift "$tmp/fresh1" 2>&1) && bad "drift_detects_new_line: passed" \
+  || case $out in *"drift: native-x86_64.txt: sys front newcall"*) ok drift_detects_new_line ;; *) bad "drift_detects_new_line: $out" ;; esac
+head -n 3 "$fx/measured/native-x86_64.txt" > "$tmp/fresh2/native-x86_64.txt"
+gen_in "$tmp/r1" drift "$tmp/fresh2" >/dev/null 2>&1 && ok drift_passes_on_subset || bad drift_passes_on_subset
+
+mkroot "$tmp/r4"
+gen_in "$tmp/r4" generate >/dev/null 2>&1
+if gen_in "$tmp/r4" check >/dev/null 2>&1; then
+  sed 's/"read"/"readv"/' "$tmp/r4/deploy/seccomp/front.json" > "$tmp/edited" && mv "$tmp/edited" "$tmp/r4/deploy/seccomp/front.json"
+  out=$(gen_in "$tmp/r4" check 2>&1) && bad "check_detects_hand_edit: passed" \
+    || case $out in *"front.json differs"*) ok check_detects_hand_edit ;; *) bad "check_detects_hand_edit: $out" ;; esac
+else bad "check_detects_hand_edit: clean copy fails check"; fi
+gen_in "$tmp/r4" generate >/dev/null 2>&1
+gen_in "$tmp/r4" generate >/dev/null 2>&1
+grep -v 'signer.json' "$fx/compose.yaml" > "$tmp/r4/deploy/compose.yaml"
+out=$(gen_in "$tmp/r4" check 2>&1) && bad "check_requires_compose_profiles: passed" \
+  || case $out in *"applies a seccomp profile 2 times"*) ok check_requires_compose_profiles ;; *) bad "check_requires_compose_profiles: $out" ;; esac
+
+[ "$fail" = 0 ] && echo "seccomp profile tests ok"
+exit $fail

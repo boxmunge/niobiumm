@@ -1,0 +1,92 @@
+[
+  {
+    "test-name": "oidcc-userinfo-post-body",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "UserInfoEndpointWithAccessTokenInBodyNotSupported",
+    "expected-result": "warning",
+    "comment": "contract v2 \u00a74.1 and \u00a74.6: userinfo takes the bearer token in the Authorization header only"
+  },
+  {
+    "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "CheckDiscEndpointRequestParameterSupported",
+    "expected-result": "warning",
+    "comment": "contract v2 \u00a74.2 and \u00a74.3: request_parameter_supported is false; `request` is refused"
+  },
+  {
+    "test-name": "oidcc-unsigned-request-object-supported-correctly-or-rejected-as-unsupported",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "CheckIfAuthorizationEndpointError",
+    "expected-result": "failure",
+    "comment": "contract v2 \u00a74.3: `request` is refused with invalid_request, not request_not_supported"
+  },
+  {
+    "test-name": "oidcc-request-uri-unsigned-supported-correctly-or-rejected-as-unsupported",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "CheckDiscEndpointRequestUriParameterSupported",
+    "expected-result": "warning",
+    "comment": "contract v2 \u00a74.2 and \u00a74.3: request_uri_parameter_supported is false; `request_uri` is refused"
+  },
+  {
+    "test-name": "oidcc-request-uri-unsigned-supported-correctly-or-rejected-as-unsupported",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "CheckIfAuthorizationEndpointError",
+    "expected-result": "failure",
+    "comment": "contract v2 \u00a74.3: `request_uri` is refused with invalid_request, not request_uri_not_supported"
+  },
+  {
+    "test-name": "oidcc-claims-essential",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "CheckIfAuthorizationEndpointError",
+    "expected-result": "failure",
+    "comment": "contract v2 \u00a74.2 and \u00a74.3: claims_parameter_supported is false; `claims` is refused"
+  },
+  {
+    "test-name": "oidcc-ensure-post-request-succeeds",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "ExpectRedirectUriHasBeenCalled",
+    "expected-result": "warning",
+    "comment": "contract v2 \u00a74.1: the authorization endpoint takes GET only"
+  },
+  {
+    "test-name": "oidcc-idtoken-signature",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "EnsureIdTokenSignatureIsRS256",
+    "expected-result": "failure",
+    "comment": "contract v2 \u00a74.5: every token is signed with ES256"
+  },
+  {
+    "test-name": "oidcc-discovery-endpoint-verification",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "OIDCCCheckDiscEndpointIdTokenSigningAlgValuesSupported",
+    "expected-result": "failure",
+    "comment": "contract v2 \u00a74.2: id_token_signing_alg_values_supported is [\"ES256\"]"
+  },
+  {
+    "test-name": "oidcc-codereuse-30seconds",
+    "variant": "*",
+    "configuration-filename": "*",
+    "current-block": "*",
+    "condition": "EnsureHttpStatusCodeIs4xx",
+    "expected-result": "warning",
+    "comment": "contract v2 \u00a74.4: a reused code answers invalid_grant; the events that end a refresh family do not include it"
+  }
+]

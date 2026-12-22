@@ -1,0 +1,3 @@
+#!/bin/sh
+# Runs the denylist check on the staged content. Needs NBM_DENYLIST in the environment.
+exec sh "$(git rev-parse --show-toplevel)/scripts/denylist-check.sh" --cached

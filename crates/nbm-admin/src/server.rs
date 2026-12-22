@@ -1,0 +1,423 @@
+//! The admin socket: binding, framing (contract §6.1) and one task per connection.
+use crate::ctx::{Ctx, RealmTable, SignerHandle};
+use crate::envelope::{parse_request, refusal};
+use crate::locks::RealmLocks;
+use crate::ops::dispatch;
+use crate::paths::Paths;
+use crate::recover::RecoveryReport;
+use crate::{fault_point, AdminConfig};
+use nbm_store::Pool;
+use nbm_types::{Clock, ErrorCode, NbmError, SystemClock};
+use serde_json::Value;
+use std::future::Future;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{unix::OwnedWriteHalf, UnixListener, UnixStream};
+
+/// The longest request line, without its newline (contract §6.1).
+pub const MAX_LINE: usize = 524_288;
+/// How long to keep reading a refused oversize request so the refusal reaches the client.
+const DRAIN: Duration = Duration::from_secs(1);
+
+pub struct Server {
+    listener: UnixListener,
+    ctx: Arc<Ctx>,
+    idle: Duration,
+    tick: Duration,
+    flush_poll: Duration,
+    recovery: RecoveryReport,
+}
+
+fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!("{what} {}: {e}", path.display()),
+        "Check the run directory is mounted and writable by admin.",
+    )
+}
+
+fn clock() -> Result<Arc<dyn Clock + Send + Sync>, NbmError> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(v) = std::env::var("NBM_TEST_CLOCK_OFFSET") {
+        let secs = v.parse().map_err(|_| {
+            NbmError::invalid(
+                "NBM_TEST_CLOCK_OFFSET is not an integer",
+                "set whole seconds",
+            )
+        })?;
+        return Ok(Arc::new(nbm_types::OffsetClock::new(secs)));
+    }
+    Ok(Arc::new(SystemClock))
+}
+
+/// Removes a stale socket; refuses to touch anything else at the path.
+fn clear_socket_path(path: &std::path::Path) -> Result<(), NbmError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => {
+            std::fs::remove_file(path).map_err(|e| io_fail("cannot remove stale socket", path, &e))
+        }
+        Ok(_) => Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!("{} exists and is not a socket", path.display()),
+            "Remove or move that file; admin will not overwrite it.",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_fail("cannot inspect", path, &e)),
+    }
+}
+
+/// The group `front` and `admin` share (contract §2.2).
+const SHARED_GID: u32 = 64100;
+
+/// Refuses an existing marker directory whose mode isn't 2770 or (outside tests, which
+/// don't run in the shared group) whose group isn't the shared one.
+fn check_marker_dir(dir: &std::path::Path, m: &std::fs::Metadata) -> Result<(), NbmError> {
+    use std::os::unix::fs::MetadataExt;
+    let mode = m.permissions().mode() & 0o7777;
+    let group_ok = cfg!(feature = "test-hooks") || m.gid() == SHARED_GID;
+    if mode == 0o2770 && group_ok {
+        return Ok(());
+    }
+    Err(NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!(
+            "{} has mode {mode:o} and group {}; it must be mode 2770 in group {SHARED_GID}",
+            dir.display(),
+            m.gid()
+        ),
+        "Run chgrp 64100 and chmod 2770 on that directory (or remove it so admin recreates it), then start admin again.",
+    ))
+}
+
+/// Makes sure `data/outbox-pending/` exists, where `front` touches its flush markers: a
+/// missing directory is created at mode 2770 in the shared group, so `front` can add
+/// markers and each one inherits the group. An existing directory must already have that
+/// mode and group: admin never quietly serves with a marker directory `front` can't use.
+///
+/// # Errors
+/// `internal` when the path is something other than a directory, an existing directory has
+/// another mode or group, or the directory can't be created, put in the shared group or
+/// given its mode.
+fn ensure_outbox_pending(paths: &Paths) -> Result<(), NbmError> {
+    let dir = paths.outbox_pending_dir();
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => return check_marker_dir(&dir, &m),
+        Ok(_) => {
+            return Err(NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("{} exists and is not a directory", dir.display()),
+                "Remove or move that file; admin creates the marker directory there.",
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_fail("cannot inspect", &dir, &e)),
+    }
+    create_shared_dir(&dir)
+}
+
+/// Makes sure `data/realms/` exists: a fresh mount root has only `data` (contract §2.3), and
+/// `realm.apply` creates each store there. A missing directory is created like the marker
+/// directory (2770, shared group: `front` adds `-wal` and `-shm` files beside each store); an
+/// existing one is left as it is, since a restore may have placed stores in it.
+///
+/// # Errors
+/// `internal` when the path is something other than a directory or can't be created.
+fn ensure_stores_dir(paths: &Paths) -> Result<(), NbmError> {
+    let dir = paths.stores_dir();
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!("{} exists and is not a directory", dir.display()),
+            "Remove or move that file; admin creates the store directory there.",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_shared_dir(&dir),
+        Err(e) => Err(io_fail("cannot inspect", &dir, &e)),
+    }
+}
+
+/// Creates `dir` at mode 2770 in the shared group.
+fn create_shared_dir(dir: &std::path::Path) -> Result<(), NbmError> {
+    std::fs::create_dir_all(dir).map_err(|e| io_fail("cannot create", dir, &e))?;
+    match std::os::unix::fs::chown(dir, None, Some(SHARED_GID)) {
+        Ok(()) => {}
+        // Tests do not run in the shared group; production must.
+        #[cfg(feature = "test-hooks")]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!(
+                "admin: test-hooks: cannot chgrp {} to {SHARED_GID}: {e}",
+                dir.display()
+            );
+        }
+        Err(e) => {
+            return Err(io_fail(
+                &format!("cannot set group {SHARED_GID} on"),
+                dir,
+                &e,
+            ))
+        }
+    }
+    // Set explicitly: mkdir's mode is cut by the umask and may drop the setgid bit.
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2770))
+        .map_err(|e| io_fail("cannot chmod", dir, &e))
+}
+
+impl Server {
+    /// Opens the realm set, connects to the signer (retrying for 30 s), finishes every
+    /// interrupted operation, flushes every realm, and only then binds the socket at mode
+    /// 0600 (spec §2.6).
+    ///
+    /// # Errors
+    /// Any reason admin must refuse to start, each naming the path.
+    pub async fn bind(cfg: AdminConfig) -> Result<Self, NbmError> {
+        Self::bind_unless(cfg, std::future::pending())
+            .await?
+            .ok_or_else(|| {
+                NbmError::new(
+                    ErrorCode::Internal,
+                    None,
+                    "admin start-up stopped with no stop requested",
+                    "report this as a bug",
+                )
+            })
+    }
+
+    /// As [`Server::bind`], but `None` when `stop` resolves while admin still waits for the
+    /// signer: a stop during start-up ends it at once, before anything was recovered.
+    ///
+    /// # Errors
+    /// As [`Server::bind`].
+    pub async fn bind_unless(
+        cfg: AdminConfig,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Option<Self>, NbmError> {
+        let root = std::fs::canonicalize(&cfg.root)
+            .map_err(|e| io_fail("cannot resolve", &cfg.root, &e))?;
+        let paths = Paths::new(root);
+        ensure_outbox_pending(&paths)?;
+        ensure_stores_dir(&paths)?;
+        let realms = RealmTable::load(&paths)?;
+        let signer = tokio::select! {
+            s = SignerHandle::connect(paths.clone(), cfg.signer_uid, cfg.signer_window) => s?,
+            () = stop => return Ok(None),
+        };
+        let ctx = Arc::new(Ctx {
+            config_lock: tokio::sync::Mutex::new(()),
+            paths,
+            signer,
+            clock: clock()?,
+            realms,
+            locks: RealmLocks::default(),
+            pool: Pool::new(),
+        });
+        let swept = crate::export_file::sweep_partials(&ctx.paths.export_dir())?;
+        if swept > 0 {
+            eprintln!("admin: removed {swept} partial export file(s)");
+        }
+        crate::migrate_stores::migrate_all(&ctx).await;
+        let recovery = crate::recover::recover_all(&ctx).await?;
+        // A crash after an op's last commit step but before its registry rebuild leaves no
+        // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
+        // instance with no registry file keeps none). A too-new instance journal leaves the
+        // registry as the only realm set admin has, so it is never rewritten then.
+        let (reg_paths, (reg_realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
+        let has_registry = reg_paths.config_dir().join("registry.json").exists();
+        if !too_new && (!reg_realms.is_empty() || has_registry) {
+            ctx.pool
+                .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
+                .await;
+        }
+        crate::flush::flush_all(&ctx).await;
+        let sock = ctx.paths.admin_sock();
+        if let Some(dir) = sock.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| io_fail("cannot create", dir, &e))?;
+        }
+        clear_socket_path(&sock)?;
+        let listener = UnixListener::bind(&sock).map_err(|e| io_fail("cannot bind", &sock, &e))?;
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| io_fail("cannot chmod", &sock, &e))?;
+        Ok(Some(Self {
+            listener,
+            ctx,
+            idle: cfg.idle,
+            tick: cfg.tick,
+            flush_poll: cfg.flush_poll,
+            recovery,
+        }))
+    }
+
+    /// What start-up recovery did.
+    #[must_use]
+    pub fn recovery(&self) -> &RecoveryReport {
+        &self.recovery
+    }
+
+    #[must_use]
+    pub fn ctx(&self) -> Arc<Ctx> {
+        Arc::clone(&self.ctx)
+    }
+
+    /// Accepts connections forever.
+    ///
+    /// # Errors
+    /// `internal` if the listener fails.
+    pub async fn serve(self) -> Result<(), NbmError> {
+        self.serve_until(std::future::pending()).await
+    }
+
+    /// Accepts connections until `shutdown` resolves, then runs one final, bounded flush of
+    /// every realm's staged events (the same flush as the poll's), so an event staged in the
+    /// last seconds before the containers stop reaches the journal.
+    ///
+    /// # Errors
+    /// `internal` if the listener fails, or if the final flush fails or times out.
+    pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> Result<(), NbmError> {
+        let background = [
+            crate::flusher::spawn_flusher(Arc::clone(&self.ctx), self.flush_poll),
+            crate::tick::spawn_tick(Arc::clone(&self.ctx), self.tick),
+        ];
+        tokio::select! {
+            r = self.accept_loop() => return r,
+            () = shutdown => (),
+        }
+        // Stop the poll and the tick so nothing new starts; the final flush takes each
+        // realm's lock behind whatever is running.
+        for task in &background {
+            task.abort();
+        }
+        eprintln!("admin: shutting down; flushing staged events");
+        final_flush(&self.ctx).await
+    }
+
+    async fn accept_loop(&self) -> Result<(), NbmError> {
+        loop {
+            let (stream, _) = self.listener.accept().await.map_err(|e| {
+                NbmError::new(
+                    ErrorCode::Internal,
+                    None,
+                    format!("accepting on the admin socket failed: {e}"),
+                    "Restart admin.",
+                )
+            })?;
+            tokio::spawn(connection(Arc::clone(&self.ctx), stream, self.idle));
+        }
+    }
+}
+
+/// How long the shutdown flush may take, so a stuck store can't hang the stop.
+const FINAL_FLUSH: Duration = Duration::from_secs(5);
+
+async fn final_flush(ctx: &Ctx) -> Result<(), NbmError> {
+    let failed = tokio::time::timeout(FINAL_FLUSH, crate::flush::flush_all(ctx))
+        .await
+        .map_err(|_| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!(
+                    "The final journal flush did not finish in {FINAL_FLUSH:?}; staged events may be unjournaled."
+                ),
+                "Check the store and journal, then restart admin; the start-up flush journals what is staged.",
+            )
+        })?;
+    if failed > 0 {
+        return Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!("The final journal flush failed for {failed} realm(s); staged events may be unjournaled."),
+            "Check the admin log above, then restart admin; the start-up flush journals what is staged.",
+        ));
+    }
+    Ok(())
+}
+
+enum Frame {
+    Line(Vec<u8>),
+    TooLarge,
+    Closed,
+}
+
+/// Reads one request line, bounded by `MAX_LINE` and the idle timeout.
+async fn read_frame(r: &mut BufReader<tokio::net::unix::OwnedReadHalf>, idle: Duration) -> Frame {
+    let mut buf = Vec::new();
+    let limit = u64::try_from(MAX_LINE)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let read = tokio::time::timeout(idle, r.take(limit).read_until(b'\n', &mut buf)).await;
+    match read {
+        Ok(Ok(n)) if n > 0 => {}
+        // Idle for too long, a read error, or the peer closed: nothing more to answer.
+        _ => return Frame::Closed,
+    }
+    if buf.pop() == Some(b'\n') {
+        return Frame::Line(buf);
+    }
+    // No newline: the peer closed mid-line, or the line is longer than the limit.
+    if buf.len().saturating_add(1) >= usize::try_from(limit).unwrap_or(usize::MAX) {
+        Frame::TooLarge
+    } else {
+        Frame::Closed
+    }
+}
+
+async fn write_line(w: &mut OwnedWriteHalf, body: &Value) -> bool {
+    let mut line = body.to_string().into_bytes();
+    line.push(b'\n');
+    fault_point!("admin.before_reply");
+    w.write_all(&line).await.is_ok()
+}
+
+async fn connection(ctx: Arc<Ctx>, stream: UnixStream, idle: Duration) {
+    let (read, mut write) = stream.into_split();
+    let mut read = BufReader::new(read);
+    loop {
+        let line = match read_frame(&mut read, idle).await {
+            Frame::Line(l) => l,
+            Frame::Closed => return,
+            Frame::TooLarge => {
+                let e = NbmError::new(
+                    ErrorCode::RequestTooLarge,
+                    None,
+                    format!("The request line is longer than {MAX_LINE} bytes."),
+                    "Send smaller requests.",
+                );
+                write_line(&mut write, &refusal(None, &e)).await;
+                let _ = write.shutdown().await;
+                // Let the client finish sending so closing doesn't reset the connection
+                // before it has read the refusal.
+                let _ =
+                    tokio::time::timeout(DRAIN, tokio::io::copy(&mut read, &mut tokio::io::sink()))
+                        .await;
+                return;
+            }
+        };
+        // The op runs in its own task: a client that disconnects mid-op can't cancel it.
+        let task_ctx = Arc::clone(&ctx);
+        let reply = tokio::spawn(async move {
+            match parse_request(&line) {
+                Ok(req) => dispatch(&task_ctx, req).await,
+                Err(r) => refusal(r.id.as_deref(), &r.error),
+            }
+        })
+        .await;
+        let body = reply.unwrap_or_else(|e| {
+            let err = NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("The operation failed unexpectedly ({e}); nothing was changed."),
+                "Report this as a bug.",
+            );
+            refusal(None, &crate::envelope::with_reference(err))
+        });
+        if !write_line(&mut write, &body).await {
+            return;
+        }
+    }
+}

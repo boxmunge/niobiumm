@@ -1,0 +1,21 @@
+# The reverse proxy in front of the box, as contract §3 asks of it: /r/* only, the proxy
+# token added, and X-Forwarded-For overwritten with the one client address.
+{
+	admin off
+}
+
+auth.example.com {
+	tls internal
+
+	handle /r/* {
+		reverse_proxy host.docker.internal:7441 {
+			header_up X-Idp-Proxy {$NBM_PROXY_TOKEN}
+			header_up X-Forwarded-For {client_ip}
+			header_up X-Forwarded-Proto https
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}

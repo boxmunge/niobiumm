@@ -1,0 +1,23 @@
+# Weekly, one grouped PR per ecosystem: each PR costs a full CI run, so updates batch up.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directories: [/, /fuzz] # the fuzz crate keeps its own Cargo.lock
+    schedule: { interval: weekly, day: monday }
+    groups:
+      cargo: { patterns: ["*"] }
+  - package-ecosystem: docker
+    directories: [/, /conformance]
+    schedule: { interval: weekly, day: monday }
+    groups:
+      docker: { patterns: ["*"] }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups:
+      github-actions: { patterns: ["*"] }
+  - package-ecosystem: npm
+    directory: /e2e/browser
+    schedule: { interval: weekly, day: monday }
+    groups:
+      npm: { patterns: ["*"] }

@@ -1,0 +1,102 @@
+//! What the configuration ops after `realm.apply` share: resolving and locking the realm,
+//! reading its ready configuration, and the open-intent guard.
+use super::apply::not_ready;
+use super::read::resolve;
+use crate::ctx::Ctx;
+use crate::paths::Paths;
+use crate::state::{inspect, Inspection, RealmState};
+use nbm_journal::{witness_intent_path, RealmEntry};
+use nbm_store::RealmConfig;
+use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
+use std::collections::BTreeMap;
+use tokio::sync::{MutexGuard, OwnedMutexGuard};
+
+/// The configuration lock and the realm's op lock, held until dropped, with the realm set
+/// as it was when they were taken.
+pub(crate) struct Held<'a> {
+    _config: MutexGuard<'a, ()>,
+    _realm: OwnedMutexGuard<()>,
+    pub id: RealmId,
+    pub realms: BTreeMap<RealmId, RealmEntry>,
+}
+
+/// Takes the configuration lock, then the realm's lock (the order every config op uses).
+///
+/// # Errors
+/// `realm_not_found`, `realm_tombstoned`, or `realm_not_ready` when the instance journal
+/// is too new to change anything.
+pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>, NbmError> {
+    let config = ctx.config_lock.lock().await;
+    let (id, _, too_new) = resolve(ctx, slug)?;
+    held(ctx, config, id, too_new, slug.as_str()).await
+}
+
+/// [`hold`] for a caller that already knows the realm id (the maintenance tick).
+///
+/// # Errors
+/// `realm_not_ready` when the instance journal is too new; `conflict` while an intent is open.
+pub(crate) async fn hold_id(ctx: &Ctx, id: RealmId) -> Result<Held<'_>, NbmError> {
+    let config = ctx.config_lock.lock().await;
+    let too_new = ctx.realms.all().1;
+    held(ctx, config, id, too_new, &id.to_string()).await
+}
+
+async fn held<'a>(
+    ctx: &'a Ctx,
+    config: MutexGuard<'a, ()>,
+    id: RealmId,
+    too_new: bool,
+    name: &str,
+) -> Result<Held<'a>, NbmError> {
+    if too_new {
+        return Err(not_ready("journal_too_new"));
+    }
+    let realm = ctx.locks.lock(&id).await;
+    no_open_intent(&ctx.paths, &id, name)?;
+    Ok(Held {
+        _config: config,
+        _realm: realm,
+        id,
+        realms: ctx.realms.all().0,
+    })
+}
+
+/// The realm's configuration and what else one read found, for a realm that is `ready`.
+///
+/// # Errors
+/// `realm_not_ready` for any other state.
+pub(crate) fn ready(
+    paths: &Paths,
+    id: &RealmId,
+    now: i64,
+) -> Result<(RealmConfig, Inspection), NbmError> {
+    let found = inspect(paths, id, false, now);
+    match (found.state, found.config.clone()) {
+        (RealmState::Ready, Some(cfg)) => Ok((cfg, found)),
+        (state, _) => Err(not_ready(state.as_str())),
+    }
+}
+
+/// Refuses a mutating op while an interrupted operation on the realm is unfinished: start-up
+/// recovery (or a later retry) still has to finish it from its intent record.
+///
+/// # Errors
+/// `conflict` when `witness/<realm_id>.intent` exists.
+pub(crate) fn no_open_intent(paths: &Paths, id: &RealmId, realm: &str) -> Result<(), NbmError> {
+    if witness_intent_path(&paths.witness_dir(), id).exists() {
+        return Err(intent_conflict(realm));
+    }
+    Ok(())
+}
+
+/// The `conflict` [`no_open_intent`] refuses with.
+pub(crate) fn intent_conflict(realm: &str) -> NbmError {
+    NbmError::new(
+        ErrorCode::Conflict,
+        Some("/args/realm".into()),
+        format!(
+            "An interrupted operation on realm {realm} is still being finished; it is retried automatically."
+        ),
+        "Retry shortly; health shows the realm's intent_open warning until it is finished.",
+    )
+}

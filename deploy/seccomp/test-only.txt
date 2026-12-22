@@ -1,0 +1,4 @@
+# Names measured only in the native lane whose call site is test-hooks-only.
+# Format: <role> <syscall> # <reason citing a #[cfg(feature = "test-hooks")] path>
+# A name seen in the container lane, or reached by a NBM_FAULT abort (panic = "abort"
+# makes the same calls in production), never belongs here. This file may stay empty.

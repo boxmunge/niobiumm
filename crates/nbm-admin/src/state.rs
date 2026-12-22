@@ -1,0 +1,217 @@
+//! Realm state derivation (contract §9.1) and everything one read of a realm learns on the
+//! way. Blocking: callers run it on the store pool.
+use crate::ctx::Ctx;
+use crate::keys::key_info;
+use crate::paths::Paths;
+use nbm_journal::witness::{read_gen, read_head, witness_intent_path};
+use nbm_journal::{JournalError, JournalFile, Summary};
+use nbm_store::stats::{realm_stats, RealmStats};
+use nbm_store::{
+    meta, open_store, read_config, Head, Meta, OpenMode, RealmConfig, StoreError, STORE_SCHEMA,
+};
+use nbm_types::RealmId;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RealmState {
+    Ready,
+    AwaitingFinalise,
+    StoreTooNew,
+    /// The store is below this binary's schema: start-up migration failed (health: `migration_failed`).
+    StoreNotMigrated,
+    JournalTooNew,
+}
+
+impl RealmState {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::AwaitingFinalise => "awaiting_finalise",
+            Self::StoreTooNew => "store_too_new",
+            Self::StoreNotMigrated => "store_not_migrated",
+            Self::JournalTooNew => "journal_too_new",
+        }
+    }
+}
+
+/// What one read of a realm found. Fields are `None` where that part could not be read.
+#[derive(Debug)]
+pub struct Inspection {
+    pub state: RealmState,
+    /// The store failed the defensive open (health: `store_schema_tampered`).
+    pub tampered: bool,
+    pub config: Option<RealmConfig>,
+    pub meta: Option<Meta>,
+    pub stats: Option<RealmStats>,
+    pub journal: Option<Summary>,
+    /// `None` when the journal can't be checked against the witness head.
+    pub journal_head_ok: Option<bool>,
+    pub intent_open: bool,
+    pub missing_assets: Vec<String>,
+}
+
+fn witnessed(witness: Option<Head>, read: &JournalRead) -> Option<bool> {
+    witness?;
+    match read {
+        // A realm journal that has vanished no longer extends any witness head.
+        Err(JournalError::Io { source, .. }) => {
+            (source.kind() == std::io::ErrorKind::NotFound).then_some(false)
+        }
+        Ok((_, Some(Ok(_)))) => Some(true),
+        Err(JournalError::Corrupt { .. })
+        | Ok((
+            _,
+            Some(Err(JournalError::BehindWitness { .. } | JournalError::WitnessMismatch { .. })),
+        )) => Some(false),
+        _ => None,
+    }
+}
+
+/// One pass over a realm journal: its summary and, with a witness head, its verdict on it.
+type JournalRead = Result<(Summary, Option<Result<Head, JournalError>>), JournalError>;
+
+/// §9.1: the store is not what the witness last saw: the generation differs (or is unreadable),
+/// or the store is behind the witness head, or no head file exists yet the store has commits.
+fn store_is_restored<E>(
+    gen: Option<[u8; 32]>,
+    witness: &Result<Option<Head>, E>,
+    m: &Meta,
+) -> bool {
+    if gen != Some(m.data_generation) {
+        return true;
+    }
+    match witness {
+        Ok(Some(w)) => m.journal_head.seq < w.seq,
+        // No head file is only legitimate before the first journal commit.
+        Ok(None) => m.journal_head.seq != 0,
+        Err(_) => true,
+    }
+}
+
+/// This store is a restore awaiting `restore.finalise` (so start-up must not migrate it).
+/// An unreadable generation or head counts as restored.
+pub(crate) fn restored(paths: &Paths, id: &RealmId, meta: &Meta) -> bool {
+    let witness_dir = paths.witness_dir();
+    let gen = read_gen(&witness_dir, id).ok().flatten();
+    store_is_restored(gen, &read_head(&witness_dir, id), meta)
+}
+
+enum StoreRead {
+    Read(Box<(Meta, RealmStats)>),
+    TooNew,
+    NotMigrated(Box<Meta>),
+    Unreadable { tampered: bool },
+}
+
+fn read_store(paths: &Paths, id: &RealmId, now: i64) -> StoreRead {
+    // Below this binary's schema the stats queries would fail on missing columns, so the
+    // schema is checked first and the realm is not ready until a migration succeeds.
+    let opened = open_store(&paths.store(id), id, OpenMode::Admin).and_then(|store| {
+        store.read_tx(|tx| {
+            let m = meta::get(tx)?;
+            if m.store_schema < STORE_SCHEMA {
+                return Ok(Err(Box::new(m)));
+            }
+            Ok(Ok(Box::new((m, realm_stats(tx, now)?))))
+        })
+    });
+    match opened {
+        Ok(Ok(read)) => StoreRead::Read(read),
+        Ok(Err(m)) => StoreRead::NotMigrated(m),
+        Err(StoreError::TooNew(_)) => StoreRead::TooNew,
+        Err(StoreError::Tampered(_) | StoreError::SymlinkedPath(_)) => {
+            StoreRead::Unreadable { tampered: true }
+        }
+        Err(_) => StoreRead::Unreadable { tampered: false },
+    }
+}
+
+/// Reads everything about one realm and derives its state. `instance_too_new` makes every
+/// realm `journal_too_new` without touching its files.
+#[must_use]
+pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) -> Inspection {
+    let mut out = Inspection {
+        state: RealmState::Ready,
+        tampered: false,
+        config: None,
+        meta: None,
+        stats: None,
+        journal: None,
+        journal_head_ok: None,
+        intent_open: false,
+        missing_assets: Vec::new(),
+    };
+    if instance_too_new {
+        out.state = RealmState::JournalTooNew;
+        return out;
+    }
+    let witness_dir = paths.witness_dir();
+    let witness = read_head(&witness_dir, id);
+    let w = witness.as_ref().ok().copied().flatten();
+    let read = JournalFile::summarise_against(&paths.realm_journal(id), w);
+    if matches!(read, Err(JournalError::TooNew { .. })) {
+        out.state = RealmState::JournalTooNew;
+        return out;
+    }
+    out.journal_head_ok = witnessed(w, &read);
+    out.journal = read.ok().map(|(s, _)| s);
+    out.intent_open = witness_intent_path(&witness_dir, id).exists();
+    out.config = read_config(&paths.config(id), id).ok();
+    if let Some(cfg) = &out.config {
+        out.missing_assets = cfg
+            .realm
+            .brand
+            .image_hashes()
+            .into_iter()
+            .filter(|h| !nbm_store::assets::path(&paths.config_dir(), id, h).exists())
+            .map(|h| h.as_str().to_owned())
+            .collect();
+    }
+    // Anything but exactly the stored generation (missing, malformed, different) is a restore.
+    let gen = read_gen(&witness_dir, id).ok().flatten();
+    // A configuration with no usable key set can't serve tokens, and health could not report
+    // such a realm as ready (contract §6.16 forbids a null `active_kid` there).
+    let keyless = out.config.as_ref().is_some_and(|c| key_info(c).is_err());
+    let mut awaiting = out.config.is_none() || gen.is_none() || keyless;
+    match read_store(paths, id, now) {
+        StoreRead::TooNew => {
+            out.state = RealmState::StoreTooNew;
+            return out;
+        }
+        StoreRead::NotMigrated(m) => {
+            // A restored older store waits for finalise, which migrates it.
+            out.state = if restored(paths, id, &m) {
+                RealmState::AwaitingFinalise
+            } else {
+                RealmState::StoreNotMigrated
+            };
+            out.meta = Some(*m);
+            return out;
+        }
+        StoreRead::Unreadable { tampered } => {
+            out.tampered = tampered;
+            awaiting = true;
+        }
+        StoreRead::Read(read) => {
+            let (meta, stats) = *read;
+            awaiting |= store_is_restored(gen, &witness, &meta);
+            out.meta = Some(meta);
+            out.stats = Some(stats);
+        }
+    }
+    if awaiting {
+        out.state = RealmState::AwaitingFinalise;
+    }
+    out
+}
+
+/// The state of one realm, read on the store pool.
+pub async fn derive_state(ctx: &Ctx, realm_id: &RealmId) -> RealmState {
+    let (paths, id, now) = (ctx.paths.clone(), *realm_id, ctx.clock.now());
+    let too_new = ctx.realms.all().1;
+    ctx.pool
+        .run(move || inspect(&paths, &id, too_new, now).state)
+        .await
+}

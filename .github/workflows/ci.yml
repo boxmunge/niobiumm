@@ -1,0 +1,338 @@
+name: ci
+# One run per change: every pull request, plus release tags, manual dispatch and the nightly
+# run on main (nightly.yml calls this workflow). There is no push-to-main run: the PR run
+# already tested the change, and the nightly run catches what two merged PRs break together.
+# The heavy jobs run on a pull request only when their inputs change (the `changes` job);
+# every other event runs them all. `ci-ok` is the one check to require in branch protection.
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    tags: ["v[0-9]*", "m[0-9]*"]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # Only a newer push to the same PR supersedes a run; nightly, tag and dispatch runs queue.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read # the PR's changed-file list
+    # Outside a pull request every heavy job runs. On a PR the filter compares the whole PR
+    # with its base, so a job whose inputs changed in any earlier push still runs.
+    outputs:
+      image: ${{ github.event_name != 'pull_request' || steps.filter.outputs.image == 'true' }}
+      fuzz: ${{ github.event_name != 'pull_request' || steps.filter.outputs.fuzz == 'true' }}
+      browser: ${{ github.event_name != 'pull_request' || steps.filter.outputs.browser == 'true' }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          # Each job's real inputs. When in doubt a path belongs here: a missed input lets a
+          # regression merge untested. The Rust build inputs are shared by all three.
+          filters: |
+            rust: &rust
+              - Cargo.toml
+              - Cargo.lock
+              - rust-toolchain.toml
+              - clippy.toml
+              - .cargo/**
+              - crates/**
+              - contract/**
+              - .github/workflows/ci.yml
+            image:
+              - *rust
+              - Dockerfile
+              - .dockerignore
+              - LICENSE
+              - deploy/**
+              - scripts/sbom.sh
+              - scripts/check-static-binary.sh
+              - scripts/*image*
+              - scripts/tests/test-check-static-binary.sh
+              - scripts/tests/test-image-default-user.sh
+            fuzz:
+              - *rust
+              - fuzz/**
+              - scripts/check-fuzz-inventory.sh
+              - scripts/tests/test-fuzz-runner.sh
+            browser:
+              - *rust
+              - e2e/**
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --features test-hooks,containment-demo -- -D warnings
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo test --workspace --features test-hooks,containment-demo
+      # The production-shaped build: tests gated on the absence of test-hooks run only here.
+      - run: cargo test -p niobiumm --bins
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          fallback: none
+          tool: cargo-deny
+      - run: cargo deny check
+  budgets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: tokei-cache
+        with:
+          path: ~/.cargo/bin/tokei
+          key: tokei-15.0.0-${{ runner.os }}
+      - if: steps.tokei-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked tokei --version 15.0.0
+      - run: sh scripts/check-budgets.sh
+      - run: sh scripts/check-ci-config.sh
+      - run: sh scripts/check-old-names.sh
+      - run: sh scripts/tests/test-check-old-names.sh
+      - run: sh scripts/tests/test-seccomp-profiles.sh
+      - run: sh scripts/seccomp-profiles.sh check
+  boundary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - run: sh scripts/check-deps-boundary.sh
+  denylist:
+    # A fork PR gets no secrets, so the job runs only where the secret can exist; when it
+    # runs, an empty secret still fails.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Scan tracked files against the denylist
+        env:
+          NBM_DENYLIST_CONTENT: ${{ secrets.NBM_DENYLIST }}
+        run: |
+          if [ -z "$NBM_DENYLIST_CONTENT" ]; then
+            echo "secret NBM_DENYLIST is empty or missing" >&2
+            exit 1
+          fi
+          list=$(mktemp)
+          trap 'rm -f "$list"' EXIT
+          printf '%s\n' "$NBM_DENYLIST_CONTENT" | tr -d '\r' > "$list"
+          NBM_DENYLIST="$list" sh scripts/denylist-check.sh
+  fuzz-build:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The cheap checks first, so a broken inventory or runner fails before the build.
+      - run: sh scripts/check-fuzz-inventory.sh
+      - run: sh scripts/tests/test-fuzz-runner.sh
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: nightly
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cargo-fuzz-cache
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-${{ runner.os }}
+      - if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
+        run: cargo install --locked cargo-fuzz --version 0.13.2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        env:
+          RUSTUP_TOOLCHAIN: nightly # key on the toolchain that builds the targets
+        with:
+          workspaces: fuzz
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: cargo +nightly fuzz build -a --target x86_64-unknown-linux-gnu
+      # The harness self-checks: every target's seeds once (the fixture loads first, scratch
+      # is reset per input), then txn_wrap_round_trips (every wrapped-valid seed must open).
+      - run: sh fuzz/run.sh seeds
+      - run: NBM_FUZZ_EXPECT_SOME=1 sh fuzz/run.sh seeds txn_cookie
+  release-feature-guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: sh scripts/check-release-feature-guard.sh
+  contract-schemas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test
+          save-if: false # the test job saves the shared dev-test cache
+      - run: cargo test -p niobiumm --test contract_schemas
+      - run: cargo test -p niobiumm --features test-hooks --test contract_vectors
+  image:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test
+          save-if: false # the test job saves the shared dev-test cache
+      - run: sh scripts/tests/test-check-static-binary.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - id: version
+        run: |
+          id=$(cargo pkgid -p niobiumm)
+          echo "value=${id##*[#@]}" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          outputs: type=docker,rewrite-timestamp=true
+          tags: niobiumm:ci
+          build-args: |
+            NBM_VERSION=${{ steps.version.outputs.value }}
+            SOURCE_DATE_EPOCH=${{ steps.version.outputs.epoch }}
+          cache-from: type=gha,scope=image-amd64
+          cache-to: type=gha,scope=image-amd64,mode=max
+      - name: image_default_user_is_not_root
+        run: sh scripts/tests/test-image-default-user.sh niobiumm:ci
+      - name: image_license_readable_by_any_uid
+        run: sh scripts/tests/test-image-license.sh niobiumm:ci
+      - name: Prepare mounts and assert ownership, modes and proxy token
+        run: |
+          set -eu
+          root="$RUNNER_TEMP/mounts-check"
+          sudo -n sh deploy/prepare-mounts.sh "$root"
+          expect() {
+            got=$(sudo stat -c '%a %u:%g' "$root/$2")
+            if [ "$got" != "$1" ]; then
+              echo "FAIL: $2 is '$got', expected '$1'" >&2
+              exit 1
+            fi
+          }
+          expect '755 0:0' ''
+          for p in var var/lib var/lib/niobiumm run run/niobiumm etc etc/niobiumm; do
+            expect '755 0:0' "$p"
+          done
+          expect '2770 64103:64100' var/lib/niobiumm/data
+          expect '2750 64103:64100' var/lib/niobiumm/config
+          expect '2750 64103:64100' var/lib/niobiumm/witness
+          expect '700 64103:64103' var/lib/niobiumm/journal
+          expect '700 64103:64103' var/lib/niobiumm/export
+          expect '700 64102:64102' var/lib/niobiumm/keys
+          expect '750 64102:64100' run/niobiumm/signer
+          expect '700 64103:64103' run/niobiumm/admin
+          expect '440 0:64100' etc/niobiumm/proxy-token
+          token="$root/etc/niobiumm/proxy-token"
+          [ "$(sudo cat "$token" | wc -c)" -eq 65 ] || { echo "FAIL: proxy-token is not 65 bytes" >&2; exit 1; }
+          sudo grep -Eq '^[0-9a-f]{64}$' "$token" || { echo "FAIL: proxy-token is not 64 lowercase hex" >&2; exit 1; }
+          sudo rm -rf "$root"
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
+        with:
+          fallback: none
+          tool: cargo-cyclonedx@0.5.10
+      - run: sh scripts/sbom.sh x86_64-unknown-linux-musl "$RUNNER_TEMP/sbom"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-amd64
+          path: ${{ runner.temp }}/sbom
+          if-no-files-found: error
+      # The idle memory budgets and the containment proof run in proofs.yml (nightly, dispatch).
+      - run: NBM_IMAGE=niobiumm:ci NBM_SECCOMP_DIR="$GITHUB_WORKSPACE/deploy/seccomp" cargo test -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1 --skip idle_rss_within_budget_64_realms --skip containment_proof_in_containers
+  browser-smoke:
+    needs: changes
+    if: needs.changes.outputs.browser == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: e2e/browser
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: dev-test
+          save-if: false # the test job saves the shared dev-test cache
+      - name: Build the box the browser drives
+        run: cargo test -p niobiumm --features test-hooks --test browser_box --no-run
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: e2e/browser/package-lock.json
+      - run: npm ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('e2e/browser/package-lock.json') }}
+      - run: npx playwright install --with-deps chromium
+      - run: npx playwright test
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-smoke-report
+          path: |
+            e2e/browser/playwright-report
+            e2e/browser/test-results
+          if-no-files-found: ignore
+  # The one check for branch protection to require: every job passed or was skipped by its
+  # filter (or, for denylist, by a fork PR). A failed `changes` job fails this too, so a
+  # filter that breaks never turns the heavy jobs into a silent pass.
+  ci-ok:
+    if: always()
+    needs: [changes, lint, test, deny, budgets, boundary, denylist, fuzz-build, release-feature-guard, contract-schemas, image, browser-smoke]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          printf '%s\n' "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          printf '%s\n' "$NEEDS" | jq -e 'all(.[]; .result == "success" or .result == "skipped")' > /dev/null

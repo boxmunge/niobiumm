@@ -1,0 +1,78 @@
+//! Op dispatch (contract §6.4). Each op parses its own arguments and runs to completion
+//! before its reply is written.
+pub(crate) mod apply;
+mod asset;
+mod audit_export;
+pub(crate) mod commit_op;
+mod export_snapshot;
+mod families;
+pub(crate) mod finalise;
+pub(crate) mod health;
+mod invite;
+mod journal_export;
+pub(crate) mod key_change;
+pub(crate) mod keys_rotate;
+pub(crate) mod member_effects;
+mod member_list;
+mod member_state;
+mod prune;
+mod read;
+pub(crate) mod realm_op;
+mod reinvite;
+mod rotate;
+pub(crate) mod signer_ops;
+mod status;
+pub(crate) mod tombstone;
+
+use crate::ctx::Ctx;
+use crate::envelope::{self, Op, Request};
+use nbm_types::NbmError;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Arguments of an op that takes none: only `{}` is accepted.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoArgs {}
+
+/// Runs one validated request and returns the response line body.
+pub async fn dispatch(ctx: &Ctx, req: Request) -> Value {
+    let id = req.id.clone();
+    match run(ctx, &req).await {
+        Ok(result) => envelope::success(&id, result),
+        Err(e) => envelope::refusal(Some(&id), &envelope::with_reference(e)),
+    }
+}
+
+async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
+    match req.op {
+        Op::Ping => {
+            envelope::parse_args::<NoArgs>(&req.args)?;
+            Ok(read::ping())
+        }
+        Op::Health => {
+            envelope::parse_args::<NoArgs>(&req.args)?;
+            Ok(health::health(ctx).await)
+        }
+        Op::RealmList => {
+            envelope::parse_args::<NoArgs>(&req.args)?;
+            read::realm_list(ctx).await
+        }
+        Op::RealmStatus => status::realm_status(ctx, &req.args).await,
+        Op::RealmApply => apply::realm_apply(ctx, req).await,
+        Op::AssetPut => asset::asset_put(ctx, req).await,
+        Op::RealmPrune => prune::realm_prune(ctx, req).await,
+        Op::RealmTombstone => tombstone::realm_tombstone(ctx, req).await,
+        Op::ClientRotate => rotate::client_rotate(ctx, req).await,
+        Op::KeysRotate => keys_rotate::keys_rotate(ctx, req).await,
+        Op::InviteCreate => invite::invite_create(ctx, req).await,
+        Op::MemberList => member_list::member_list(ctx, &req.args).await,
+        Op::MemberDisable => member_state::member_disable(ctx, req).await,
+        Op::MemberEnable => member_state::member_enable(ctx, req).await,
+        Op::MemberReinvite => reinvite::member_reinvite(ctx, req).await,
+        Op::ExportSnapshot => export_snapshot::export_snapshot(ctx, req).await,
+        Op::AuditExport => audit_export::audit_export(ctx, &req.args).await,
+        Op::JournalExport => journal_export::journal_export(ctx, req).await,
+        Op::RestoreFinalise => finalise::restore_finalise(ctx, req).await,
+    }
+}

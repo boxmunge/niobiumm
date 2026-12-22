@@ -1,0 +1,473 @@
+//! The journal commit (spec §4.3 steps 1-9): the only way a line enters a realm journal.
+//!
+//! The commit numbers lines from the journal file's own head, cached by [`JournalFile`]. It
+//! never reads a journal position, time or origin from the store.
+use crate::chain::ChainState;
+use crate::error::JournalError;
+use crate::fault_point;
+use crate::file::JournalFile;
+use crate::intent::{read_intent, remove_intent, write_intent, IntentRecord};
+use crate::line::{Actor, Event, JournalLine, Origin};
+use crate::staged::{Refusal, StagedEvent, MAX_STAGED_BYTES};
+use crate::subject::{check, Scope};
+use crate::witness::{read_head, witness_intent_path, write_head};
+use nbm_store::{meta, outbox, Head, Store, StoreError};
+use nbm_types::{Clock, ErrorCode, NbmError, RealmId};
+use rusqlite::types::ValueRef;
+use rusqlite::Transaction;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Spec §4.3 step 2: outbox rows read per commit.
+pub const OUTBOX_BATCH: usize = 10_000;
+
+/// The intent's `op` for a plain flush; `front` reads it to tell a flush from other ops.
+const FLUSH: &str = nbm_store::witness::FLUSH_INTENT_OP;
+
+pub struct CommitCtx<'a> {
+    /// The realm journal, locked and verified: opened for this commit, never a handle kept
+    /// from earlier. The witness check trusts its verified head (it re-reads the file only
+    /// when that head is not the witness head), so its open must be this commit's.
+    pub journal: &'a mut JournalFile,
+    pub realm_id: &'a RealmId,
+    pub witness_dir: &'a Path,
+    /// `admin`'s clock: the `at` of every line.
+    pub clock: &'a dyn Clock,
+    /// The actor of `admin`-origin lines.
+    pub actor: Actor<'a>,
+}
+
+/// Intent fields only the op knows (spec §10).
+#[derive(Debug, Clone, Default)]
+pub struct IntentExtra {
+    pub args_redacted: Value,
+    pub target_config: Option<Value>,
+    pub kids: Vec<String>,
+    /// Store rows recovery can't re-derive from the lines (secret hashes only).
+    pub rows: Option<Value>,
+}
+
+/// A journaled admin op's part of the commit.
+pub struct OpCommit<'a> {
+    pub name: &'a str,
+    /// Step 3: the op's store changes, in the commit's transaction.
+    pub store_effects: &'a dyn Fn(&Transaction) -> Result<(), StoreError>,
+    /// The op's own lines: `(event, subject, details)`, appended after `front`'s.
+    pub admin_lines: Vec<(Event, Value, Value)>,
+    pub intent_extra: IntentExtra,
+    /// Runs after the intent holds the lines (step 5) and before they are appended (step 6),
+    /// inside the open store transaction: a configuration op writes its configuration file
+    /// and does its signer steps here (spec §10 steps 8-9).
+    pub after_intent: Option<&'a dyn Fn() -> Result<(), NbmError>>,
+    /// Reserved for `restore.finalise`'s sealing commit; nothing else may set it.
+    /// It commits onto a restored store that is behind the witness by design (for every
+    /// other op that is a rollback, and the commit refuses: spec §4.3, contract §9.1). It
+    /// reads no staged rows (finalise cleared the outbox; anything staged since is from an
+    /// untrusted store), and it leaves the intent at `witness_written` for finalise's tail.
+    pub finalise: bool,
+    /// Extra admin lines computed inside the commit's transaction, after `store_effects`
+    /// and after `admin_lines` (e.g. one `family.revoked` per family the effects revoked).
+    pub lines_from_effects: Option<&'a EffectLines<'a>>,
+}
+
+/// Computes lines from what the transaction's effects just changed.
+pub type EffectLines<'a> =
+    dyn Fn(&Transaction) -> Result<Vec<(Event, Value, Value)>, StoreError> + 'a;
+
+fn internal(message: String, fix: &str) -> NbmError {
+    NbmError::new(ErrorCode::Internal, None, message, fix)
+}
+
+fn io_failed(path: &Path, e: &std::io::Error) -> NbmError {
+    internal(
+        format!("{}: {e}", path.display()),
+        "Check the journal and witness directories (permissions, disk space), then restart admin to recover.",
+    )
+}
+
+/// Refuses to start over an intent recovery hasn't finished. An op may have written its own
+/// intent (no lines yet) before calling the commit (spec §10 step 6).
+fn check_open_intent(ctx: &CommitCtx<'_>, op: Option<&OpCommit<'_>>) -> Result<(), NbmError> {
+    let Some(open) = read_intent(ctx.witness_dir, ctx.realm_id)? else {
+        return Ok(());
+    };
+    let own = op.is_some_and(|o| o.name == open.op) && open.lines.is_empty();
+    if own {
+        return Ok(());
+    }
+    Err(internal(
+        format!(
+            "{} records an interrupted {} at step {}; it must be recovered before the next journal commit",
+            witness_intent_path(ctx.witness_dir, ctx.realm_id).display(),
+            open.op,
+            open.step
+        ),
+        "Restart admin: start-up recovery finishes every open intent.",
+    ))
+}
+
+/// Builds sealed lines on from the journal's head, checking each against the chain rules.
+struct Builder {
+    state: ChainState,
+    realm_id: RealmId,
+    at: i64,
+    actor: Value,
+    lines: Vec<JournalLine>,
+}
+
+impl Builder {
+    fn push(
+        &mut self,
+        origin: Origin,
+        event: Event,
+        subject: Value,
+        actor: Value,
+        details: Value,
+    ) -> Result<(), NbmError> {
+        let fail = |r: String| {
+            internal(
+                format!("journal line {} can't be built: {r}", event.as_str()),
+                "Report this: admin built an invalid journal line; nothing was written.",
+            )
+        };
+        let line = JournalLine::seal(
+            self.state.head,
+            self.at,
+            origin,
+            &self.realm_id,
+            event,
+            subject,
+            actor,
+            details,
+        )
+        .ok_or_else(|| fail("seq overflows".into()))?;
+        self.state.accept(&line).map_err(fail)?;
+        self.lines.push(line);
+        Ok(())
+    }
+}
+
+fn is_finalise(op: Option<&OpCommit<'_>>) -> bool {
+    op.is_some_and(|o| o.finalise)
+}
+
+/// Inside the commit's transaction, before anything is written: a store whose journal head
+/// is behind the witness head is an older copy put back (a rollback). Without a witness
+/// head, only a genesis store (seq 0) may proceed. The numbering never uses the store's head.
+fn check_store_not_behind(
+    ctx: &CommitCtx<'_>,
+    tx: &Transaction,
+    op: Option<&OpCommit<'_>>,
+) -> Result<(), Failure> {
+    if is_finalise(op) {
+        return Ok(());
+    }
+    let store = meta::get(tx)?.journal_head;
+    let witness = read_head(ctx.witness_dir, ctx.realm_id)?;
+    let behind = match witness {
+        Some(w) => store.seq < w.seq,
+        None => store.seq != 0,
+    };
+    if !behind {
+        return Ok(());
+    }
+    let witness_seq = witness.map_or_else(
+        || "no witness head".to_owned(),
+        |w| format!("witness head seq {}", w.seq),
+    );
+    Err(Failure::Other(NbmError::new(
+        ErrorCode::RealmNotReady,
+        None,
+        format!(
+            "the store of {} looks older than its journal (store journal head seq {}, {witness_seq}); nothing was written",
+            ctx.realm_id, store.seq
+        ),
+        "Restore the realm from a snapshot and run restore.finalise.",
+    )))
+}
+
+/// Before anything is written: the journal file must extend the witness head (its line at the
+/// witness `seq` carries the witness hash). A truncated or replaced journal would otherwise be
+/// papered over by the new lines. With no witness head only an empty journal may proceed.
+/// Nothing bypasses this, `finalise` included. A journal whose verified, locked head (its
+/// open's whole-chain pass plus this handle's own appends) is the witness head extends it
+/// as it is, while the path still names the file the handle holds; otherwise the file at the
+/// path is read again.
+fn check_journal_extends_witness(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
+    match read_head(ctx.witness_dir, ctx.realm_id)? {
+        Some(w) if w == ctx.journal.head() && ctx.journal.is_at_path() => Ok(()),
+        Some(w) => JournalFile::verify_against_witness(ctx.journal.path(), w)
+            .map(drop)
+            .map_err(NbmError::from),
+        None if ctx.journal.head().seq == 0 => Ok(()),
+        None => Err(NbmError::new(
+            ErrorCode::RealmNotReady,
+            None,
+            format!(
+                "{} has lines but the realm has no witness head; nothing was written",
+                ctx.journal.path().display()
+            ),
+            "Put back the newest off-box journal copy, then run restore.finalise.",
+        )),
+    }
+}
+
+/// One outbox row: its `staging_id` and the parsed event or the refusal.
+type StagedRow = (i64, Result<StagedEvent, Refusal>);
+
+/// Spec §4.3 step 2: up to `OUTBOX_BATCH` rows in staging order. A row over
+/// `MAX_STAGED_BYTES`, or not text or blob, is refused without loading its bytes.
+fn read_staged(tx: &Transaction) -> Result<Vec<StagedRow>, StoreError> {
+    let sq = |e| StoreError::Sqlite {
+        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
+        source: e,
+    };
+    let limit =
+        i64::try_from(OUTBOX_BATCH).map_err(|_| StoreError::Tampered("batch size".into()))?;
+    let max =
+        i64::try_from(MAX_STAGED_BYTES).map_err(|_| StoreError::Tampered("row limit".into()))?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT staging_id, CASE WHEN typeof(event_json) IN ('text', 'blob') \
+             AND octet_length(event_json) <= ?2 THEN event_json END, \
+             typeof(event_json) IN ('text', 'blob') \
+             FROM journal_outbox ORDER BY staging_id LIMIT ?1",
+        )
+        .map_err(sq)?;
+    let rows = stmt
+        .query_map(rusqlite::params![limit, max], |r| {
+            let id: i64 = r.get(0)?;
+            let typed: bool = r.get(2)?;
+            let parsed = match r.get_ref(1)? {
+                ValueRef::Text(b) | ValueRef::Blob(b) => StagedEvent::parse(b),
+                _ if typed => Err(Refusal::TooLarge),
+                _ => Err(Refusal::BadJson),
+            };
+            Ok((id, parsed))
+        })
+        .map_err(sq)?;
+    rows.map(|r| r.map_err(sq)).collect()
+}
+
+/// Steps 2-4: the outbox rows, the op's effects, and the lines.
+fn build_lines(
+    ctx: &CommitCtx<'_>,
+    tx: &Transaction,
+    op: Option<&OpCommit<'_>>,
+) -> Result<(Vec<JournalLine>, Vec<i64>), Failure> {
+    let rows = if is_finalise(op) {
+        Vec::new()
+    } else {
+        read_staged(tx)?
+    };
+    let mut accepted = Vec::new();
+    let mut reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut ids = Vec::with_capacity(rows.len());
+    for (id, parsed) in rows {
+        ids.push(id);
+        match parsed {
+            Ok(e) => accepted.push(e),
+            Err(r) => {
+                let n = reasons.entry(r.reason()).or_insert(0);
+                *n = n.saturating_add(1);
+            }
+        }
+    }
+    if let Some(op) = op {
+        (op.store_effects)(tx)?;
+    }
+    let mut b = Builder {
+        state: ctx.journal.chain_state().clone(),
+        realm_id: *ctx.realm_id,
+        at: ctx.clock.now(),
+        actor: ctx.actor.to_value(),
+        lines: Vec::new(),
+    };
+    for e in accepted {
+        let details = e.details();
+        b.push(
+            Origin::Front,
+            e.event,
+            e.subject,
+            json!({"kind": "front"}),
+            details,
+        )?;
+    }
+    let refused: u64 = reasons.values().fold(0, |a, n| a.saturating_add(*n));
+    if refused > 0 {
+        let subject = json!({"count": refused, "reasons": reasons});
+        b.push(
+            Origin::Admin,
+            Event::JournalRefused,
+            subject,
+            b.actor.clone(),
+            json!({}),
+        )?;
+    }
+    let mut admin_lines = op.map(|o| o.admin_lines.clone()).unwrap_or_default();
+    if let Some(f) = op.and_then(|o| o.lines_from_effects) {
+        admin_lines.extend(f(tx)?);
+    }
+    for (event, subject, details) in admin_lines {
+        check(Scope::Realm, event, &subject).map_err(|r| {
+            internal(
+                format!("admin line {}: {r}", event.as_str()),
+                "Report this: admin built an invalid journal line; nothing was written.",
+            )
+        })?;
+        b.push(Origin::Admin, event, subject, b.actor.clone(), details)?;
+    }
+    Ok((b.lines, ids))
+}
+
+/// A failure inside the store transaction: a store error, or anything else.
+enum Failure {
+    Store(StoreError),
+    Other(NbmError),
+}
+
+impl From<StoreError> for Failure {
+    fn from(e: StoreError) -> Self {
+        Failure::Store(e)
+    }
+}
+
+impl From<JournalError> for Failure {
+    fn from(e: JournalError) -> Self {
+        Failure::Other(e.into())
+    }
+}
+
+impl From<NbmError> for Failure {
+    fn from(e: NbmError) -> Self {
+        Failure::Other(e)
+    }
+}
+
+/// Steps 5-7 (before the store commit): intent, append, store head and outbox.
+fn write_through(
+    ctx: &mut CommitCtx<'_>,
+    tx: &Transaction,
+    op: Option<&OpCommit<'_>>,
+    lines: Vec<JournalLine>,
+    ids: Vec<i64>,
+) -> Result<(Head, Option<IntentRecord>), Failure> {
+    let head_before = ctx.journal.head();
+    if lines.is_empty() && op.is_none() {
+        // Nothing to journal. Still rewrite the store's head from the file: front may have
+        // moved it (spec §4.3 consequences).
+        meta::set_journal_head(tx, head_before)?;
+        return Ok((head_before, None));
+    }
+    let extra = op.map(|o| o.intent_extra.clone()).unwrap_or_default();
+    let mut intent = IntentRecord {
+        op: op.map_or(FLUSH, |o| o.name).to_owned(),
+        args_redacted: extra.args_redacted,
+        target_config: extra.target_config,
+        head_before,
+        lines,
+        staging_ids: ids,
+        step: "lines_built".into(),
+        kids: extra.kids,
+        rows: extra.rows,
+    };
+    let intent_path = witness_intent_path(ctx.witness_dir, ctx.realm_id);
+    write_intent(ctx.witness_dir, ctx.realm_id, &intent)
+        .map_err(|e| io_failed(&intent_path, &e))?;
+    fault_point!("commit.intent_written");
+    if let Some(hook) = op.and_then(|o| o.after_intent) {
+        hook()?;
+        // Recovery can tell the hook's effects (config file, signer steps) happened.
+        intent.step = "effects_done".into();
+        write_intent(ctx.witness_dir, ctx.realm_id, &intent)
+            .map_err(|e| io_failed(&intent_path, &e))?;
+    }
+    ctx.journal
+        .append(&intent.lines)
+        .map_err(|e| io_failed(ctx.journal.path(), &e))?;
+    fault_point!("commit.appended");
+    intent.step = "appended".into();
+    write_intent(ctx.witness_dir, ctx.realm_id, &intent)
+        .map_err(|e| io_failed(&intent_path, &e))?;
+    let head = ctx.journal.head();
+    meta::set_journal_head(tx, head)?;
+    outbox::delete(tx, &intent.staging_ids)?;
+    Ok((head, Some(intent)))
+}
+
+/// Runs one journal commit (spec §4.3 steps 1-9) and returns the new head.
+///
+/// The caller holds the realm's op lock; `ctx.journal` holds the journal's `flock`. If
+/// anything fails after the intent is written, the intent stays for start-up recovery and
+/// every later commit refuses until it has run.
+///
+/// # Errors
+/// An open intent from another op; a store failure (step 1's schema re-check included); an
+/// invalid admin line; any journal, intent or witness I/O error.
+pub fn commit(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    op: Option<OpCommit<'_>>,
+) -> Result<Head, NbmError> {
+    if let Some(r) = ctx.journal.realm_id() {
+        if r != ctx.realm_id {
+            return Err(internal(
+                format!(
+                    "{} belongs to {r}, not {}",
+                    ctx.journal.path().display(),
+                    ctx.realm_id
+                ),
+                "Report this: admin opened the wrong journal file.",
+            ));
+        }
+    }
+    if let Some(offset) = ctx.journal.torn_tail() {
+        return Err(JournalError::Torn {
+            path: ctx.journal.path().to_path_buf(),
+            offset,
+        }
+        .into());
+    }
+    check_open_intent(ctx, op.as_ref())?;
+    check_journal_extends_witness(ctx)?;
+
+    let mut failure = None;
+    let committed = store.write_tx(|tx| {
+        let run = check_store_not_behind(ctx, tx, op.as_ref())
+            .and_then(|()| build_lines(ctx, tx, op.as_ref()))
+            .and_then(|(lines, ids)| write_through(ctx, tx, op.as_ref(), lines, ids));
+        run.map_err(|f| match f {
+            Failure::Store(e) => e,
+            Failure::Other(e) => {
+                failure = Some(e);
+                // Any error rolls the transaction back; the real one is in `failure`.
+                StoreError::Migration("journal commit aborted".into())
+            }
+        })
+    });
+    let (head, intent) = match (committed, failure) {
+        (_, Some(e)) => return Err(e),
+        (Err(e), None) => return Err(e.into()),
+        (Ok(v), None) => v,
+    };
+    let Some(mut intent) = intent else {
+        return Ok(head);
+    };
+    fault_point!("commit.store_committed");
+    let intent_path = witness_intent_path(ctx.witness_dir, ctx.realm_id);
+    intent.step = "store_committed".into();
+    write_intent(ctx.witness_dir, ctx.realm_id, &intent)
+        .map_err(|e| io_failed(&intent_path, &e))?;
+    write_head(ctx.witness_dir, ctx.realm_id, head).map_err(|e| io_failed(ctx.witness_dir, &e))?;
+    fault_point!("commit.witness_written");
+    if is_finalise(op.as_ref()) {
+        // Finalise's tail (generation, registry) runs next and removes the intent itself.
+        intent.step = "witness_written".into();
+        write_intent(ctx.witness_dir, ctx.realm_id, &intent)
+            .map_err(|e| io_failed(&intent_path, &e))?;
+    } else {
+        remove_intent(ctx.witness_dir, ctx.realm_id).map_err(|e| io_failed(&intent_path, &e))?;
+    }
+    Ok(head)
+}

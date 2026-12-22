@@ -1,0 +1,234 @@
+//! Finalise step 11: one sealing journal commit, then the new
+//! generation; or, on a resume, the commit an intent with lines records, finished.
+use super::{
+    bad_intent, journal_changed, remove_rec, seal_abandoned, state_of, store_changed,
+    FinaliseState, ZERO_HEAD,
+};
+use crate::fault_point;
+use crate::ops::commit_op::{entry, internal, write_config_copy};
+use crate::paths::Paths;
+use crate::recover::forward::{
+    committed, reconcile, sq, target_config, witness_io, write_config_if_differs,
+};
+use crate::recover::Fail;
+use nbm_journal::witness::read_head;
+use nbm_journal::{
+    commit, write_gen, write_head, CommitCtx, Event, IntentExtra, IntentRecord, JournalError,
+    JournalFile, JournalLine, OpCommit,
+};
+use nbm_store::audit::{append, AuditEntry};
+use nbm_store::witness::{head_to_value, hex32, parse_hex32};
+use nbm_store::{meta, open_store, ClientKind, Head, OpenMode, RealmConfig, StoreError};
+use nbm_types::{Clock, NbmError, RealmId};
+use rusqlite::Transaction;
+use serde_json::{json, Value};
+
+/// Whether this is still the store checks 1–3 passed and steps 6–7 reset.
+fn bound(tx: &Transaction, st: &FinaliseState) -> Result<bool, StoreError> {
+    let m = meta::get(tx)?;
+    Ok(hex32(&m.data_generation) == st.store_generation
+        && m.restore_epoch == Some(st.restore_epoch))
+}
+
+/// The bound-store check before a resume appends or writes anything: unless the seal's store transaction
+/// committed, the seal an intent records goes on only on the bound store; otherwise the
+/// intent goes.
+pub(super) fn check_bound(
+    paths: &Paths,
+    id: &RealmId,
+    slug: &str,
+    rec: &IntentRecord,
+) -> Result<(), Fail> {
+    let st = state_of(rec)?;
+    let last = rec
+        .lines
+        .last()
+        .map(JournalLine::head)
+        .ok_or_else(|| bad_intent("lines"))?;
+    let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st)?))? {
+        return Ok(());
+    }
+    remove_rec(paths, id)?;
+    Err(Fail::Ended(seal_abandoned(slug)))
+}
+
+/// The store effects of sealing, behind the store check.
+fn effects(
+    tx: &Transaction,
+    slug: &str,
+    st: &FinaliseState,
+    target: &RealmConfig,
+    generation: [u8; 32],
+    record: &AuditEntry,
+) -> Result<(), StoreError> {
+    if !bound(tx, st)? {
+        return Err(StoreError::Refused(store_changed(slug)));
+    }
+    tx.execute("DELETE FROM journal_outbox", [])
+        .map_err(|e| sq(tx, e))?;
+    write_config_copy(tx, target, record.at)?;
+    meta::set_snapshot_identity(tx, generation, None)?;
+    append(tx, record).map(drop)
+}
+
+/// Finishes the sealing commit an intent with lines records: the journal tail, the
+/// configuration file, the store effects unless they committed, the witness head, `.gen` = G′
+/// and the intent removed. The caller has redone the keys and rebuilds the registry.
+///
+/// # Errors
+/// A differing journal tail (`Tamper`) or a store put back under the intent (`Ended`)
+/// ends the finalise: the intent goes, and the next call starts from the checks.
+pub(crate) fn finish_recorded(
+    paths: &Paths,
+    id: &RealmId,
+    slug: &str,
+    rec: &IntentRecord,
+    now: i64,
+) -> Result<(), Fail> {
+    let st = state_of(rec)?;
+    let target = target_config(id, rec)?.ok_or_else(|| bad_intent("target configuration"))?;
+    let generation = parse_hex32(&st.generation).ok_or_else(|| bad_intent("generation"))?;
+    let last = match reconcile(paths, id, rec) {
+        Err(Fail::Tamper(e)) => {
+            remove_rec(paths, id)?;
+            return Err(Fail::Tamper(journal_changed(slug, &e.message)));
+        }
+        last => last?,
+    };
+    write_config_if_differs(paths, &target)?;
+    let details = summary(&st, &target)?;
+    let record = entry(&st.requester, id, now, "restore.finalised", details);
+    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let done = store.write_tx(|tx| {
+        if committed(tx, last)? {
+            return Ok(());
+        }
+        effects(tx, slug, &st, &target, generation, &record)?;
+        meta::set_journal_head(tx, last)
+    });
+    match done {
+        Err(StoreError::Refused(_)) => {
+            remove_rec(paths, id)?;
+            return Err(Fail::Ended(seal_abandoned(slug)));
+        }
+        done => done?,
+    }
+    let dir = paths.witness_dir();
+    write_head(&dir, id, last).map_err(|e| witness_io(&dir, &e))?;
+    write_gen(&dir, id, generation).map_err(|e| witness_io(&dir, &e))?;
+    Ok(remove_rec(paths, id)?)
+}
+
+/// The sealing commit (finalise flag set: it commits onto the restored store, reads no
+/// staged rows and leaves the intent at `witness_written`), then `.gen` = G′.
+///
+/// # Errors
+/// A journal that no longer extends the witness head the anchor wrote (replaced or cut
+/// since the checks) ends the finalise (`Tamper`, as `bound` does before `anchored`).
+/// Anything else the commit refuses, or a `.gen` that can't be written, is `Retry`: the
+/// intent stays.
+pub(crate) fn seal(
+    paths: &Paths,
+    clock: &dyn Clock,
+    id: &RealmId,
+    slug: &str,
+    rec: &IntentRecord,
+    st: &FinaliseState,
+    target: &RealmConfig,
+) -> Result<Head, Fail> {
+    let generation = parse_hex32(&st.generation).ok_or_else(|| bad_intent("generation"))?;
+    let snapshot_head = st.start.clone().unwrap_or_else(|| head_to_value(ZERO_HEAD));
+    let mut lines = Vec::new();
+    if !st.rejected.is_empty() {
+        let subject = json!({"after_seq": st.until, "rejected": st.rejected});
+        lines.push((Event::JournalRejected, subject, json!({})));
+    }
+    let applied = json!({"revision": target.realm.revision, "config": target.journal_view()?});
+    let skeleton = st.configuration.as_deref() == Some(super::replay::REQUIRES_APPLY);
+    let marker = skeleton.then(|| json!({"configuration": super::replay::REQUIRES_APPLY}));
+    lines.push((Event::RealmApplied, applied, marker.unwrap_or(json!({}))));
+    let done = json!({"restore_epoch": st.restore_epoch, "snapshot_head": snapshot_head});
+    lines.push((Event::RestoreFinalised, done, json!({})));
+    let now = clock.now();
+    let record = entry(
+        &st.requester,
+        id,
+        now,
+        "restore.finalised",
+        summary(st, target)?,
+    );
+    let effects = |tx: &Transaction| effects(tx, slug, st, target, generation, &record);
+    let write_file = || write_config_if_differs(paths, target);
+    let as_value = |v: Result<Value, serde_json::Error>| {
+        v.map_err(|e| internal(format!("finalise state: {e}"), "Report this as a bug."))
+    };
+    let op = OpCommit {
+        name: "restore.finalise",
+        store_effects: &effects,
+        admin_lines: lines,
+        intent_extra: IntentExtra {
+            args_redacted: rec.args_redacted.clone(),
+            target_config: Some(as_value(serde_json::to_value(target))?),
+            kids: rec.kids.clone(),
+            rows: Some(as_value(serde_json::to_value(st))?),
+        },
+        after_intent: Some(&write_file),
+        finalise: true,
+        lines_from_effects: None,
+    };
+    let mut journal = JournalFile::open(&paths.realm_journal(id))?;
+    let witness_dir = paths.witness_dir();
+    if let Some(w) = read_head(&witness_dir, id)?.filter(|w| *w != journal.head()) {
+        match JournalFile::verify_against_witness(journal.path(), w) {
+            Err(JournalError::BehindWitness { .. } | JournalError::WitnessMismatch { .. }) => {
+                remove_rec(paths, id)?;
+                let detail = "it no longer extends the head restore.finalise checked.";
+                return Err(Fail::Tamper(journal_changed(slug, detail)));
+            }
+            r => drop(r?),
+        }
+    }
+    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut ctx = CommitCtx {
+        journal: &mut journal,
+        realm_id: id,
+        witness_dir: &witness_dir,
+        clock,
+        actor: st.requester.journal_actor(),
+    };
+    let head = commit(&mut ctx, &mut store, Some(op))?;
+    fault_point!("finalise.sealed");
+    write_gen(&witness_dir, id, generation).map_err(|e| witness_io(&witness_dir, &e))?;
+    fault_point!("finalise.gen_written");
+    Ok(head)
+}
+
+/// The result's counts and kinds; also the audit record's details.
+pub(super) fn summary(st: &FinaliseState, target: &RealmConfig) -> Result<Value, NbmError> {
+    let (Some(c), Some(ended), Some(retired), Some(configuration)) = (
+        st.counts.as_ref(),
+        st.sessions_ended,
+        st.keys_retired,
+        st.configuration.as_ref(),
+    ) else {
+        return Err(bad_intent("counts"));
+    };
+    let apps = target.clients.iter().filter(|c| c.kind == ClientKind::App);
+    Ok(json!({
+        "journal": st.mode.as_str(),
+        "configuration": configuration,
+        "revision": target.realm.revision,
+        "journal_entries_replayed": c.replayed,
+        "journal_entries_skipped": c.skipped,
+        "journal_entries_rejected": c.rejected,
+        "users_disabled_by_replay": c.users_disabled,
+        "passkeys_removed_by_replay": c.passkeys_removed,
+        "clients_removed_by_replay": c.clients_removed,
+        "users_joined_after_snapshot": c.users_joined,
+        "passkeys_added_after_snapshot": c.passkeys_added,
+        "sessions_ended": ended,
+        "secrets_invalidated": apps.count(),
+        "keys_retired": retired,
+    }))
+}

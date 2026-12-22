@@ -1,0 +1,33 @@
+[package]
+name = "nbm-jws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+description = "ES256 compact JWS signing and verification, JWK and RFC 7638 thumbprints."
+
+[features]
+# Debug-build helpers for tests (lenient verification used for RFC vectors).
+test-hooks = []
+
+[dependencies]
+p256.workspace = true
+sha2.workspace = true
+base64.workspace = true
+zeroize.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+nbm-jws = { path = ".", features = ["test-hooks"] }
+jsonwebtoken.workspace = true
+rand.workspace = true
+p256 = { workspace = true, features = ["pkcs8"] }
+
+[lints]
+workspace = true

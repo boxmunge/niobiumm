@@ -1,0 +1,7 @@
+services:
+  signer:
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?x}/signer.json"]
+  admin:
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?x}/admin.json"]
+  front:
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?x}/front.json"]

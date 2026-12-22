@@ -1,0 +1,215 @@
+//! What an apply writes: the store effects and lines of its journal commit (spec §10
+//! steps 7-10), the brand-image clean-up after it (contract §6.22) and its audit record.
+use super::plan::ApplyPlan;
+use crate::fault_point;
+pub use crate::ops::commit_op::Requester;
+use crate::ops::commit_op::{self, entry, Steps};
+use crate::ops::families;
+use crate::paths::Paths;
+use nbm_journal::{Event, JournalFile};
+use nbm_store::audit::append;
+use nbm_store::{assets, open_store, OpenMode, RealmConfig, StoreError};
+use nbm_types::{ClientId, Clock, NbmError, RealmId, Sha256Hex};
+use rusqlite::Transaction;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+/// The reason recorded on a refresh family revoked because its client was removed.
+const FAMILY_REASON: &str = "client_removed";
+
+/// Removing a client revokes its families (contract §6.5 `remove_clients`), each
+/// journaled as `family.revoked` in the commit's own transaction.
+fn revoke_families(
+    tx: &Transaction,
+    plan: &ApplyPlan,
+    now: i64,
+) -> Result<Vec<(Event, Value, Value)>, StoreError> {
+    let mut lines = Vec::new();
+    for id in &plan.removed_clients {
+        lines.extend(families::revoke_client(tx, id, now, FAMILY_REASON)?);
+    }
+    Ok(lines)
+}
+
+/// The op's own journal lines: `realm.applied` when the revision changed, then
+/// `client.secret_rotated` for a mint. Never a secret or a secret hash.
+///
+/// # Errors
+/// `internal` if the configuration can't be serialised.
+pub fn admin_lines(plan: &ApplyPlan) -> Result<Vec<(Event, Value, Value)>, NbmError> {
+    applied_lines(
+        &plan.target,
+        plan.revision_bumped,
+        plan.minted.as_ref().map(|m| &m.client_id),
+    )
+}
+
+/// The lines of an apply that resulted in `target`: `realm.applied` when the revision
+/// changed, then `client.secret_rotated` for the client whose secret was minted. Start-up
+/// recovery builds an interrupted creation's lines with this too.
+///
+/// # Errors
+/// `internal` if the configuration can't be serialised.
+pub fn applied_lines(
+    target: &RealmConfig,
+    revision_bumped: bool,
+    minted: Option<&ClientId>,
+) -> Result<Vec<(Event, Value, Value)>, NbmError> {
+    let mut lines = Vec::new();
+    if revision_bumped {
+        lines.push((
+            Event::RealmApplied,
+            json!({"revision": target.realm.revision, "config": target.journal_view()?}),
+            json!({}),
+        ));
+    }
+    if let Some(client_id) = minted {
+        lines.push((
+            Event::ClientSecretRotated,
+            json!({"client_id": client_id}),
+            json!({}),
+        ));
+    }
+    Ok(lines)
+}
+
+/// One journaled apply commit. `lead` lines come first (creation's `realm.created`);
+/// `write_file` writes the configuration once the intent holds the lines.
+pub struct Commit<'a> {
+    pub paths: &'a Paths,
+    pub realm_id: RealmId,
+    pub clock: &'a dyn Clock,
+    pub who: &'a Requester,
+    pub op: &'a str,
+    pub args: &'a Value,
+    pub plan: &'a ApplyPlan,
+    pub lead: Vec<(Event, Value, Value)>,
+    pub write_file: bool,
+    pub kids: Vec<String>,
+    /// The stored images the clean-up after this commit will delete, for the audit record.
+    pub to_remove: &'a BTreeSet<Sha256Hex>,
+}
+
+/// Runs the apply's journal commit: store effects, intent, configuration file, lines, head.
+///
+/// # Errors
+/// Anything the commit refuses; the intent then stays for start-up recovery.
+pub fn run_commit(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmError> {
+    let plan = c.plan;
+    let mut lines = c.lead;
+    lines.extend(admin_lines(plan)?);
+    let now = c.clock.now();
+    let revoke_lines = |tx: &Transaction| revoke_families(tx, plan, now);
+    let effects = |_: &Transaction, _: i64| -> Result<(), StoreError> { Ok(()) };
+    commit_op::run(
+        commit_op::Commit {
+            paths: c.paths,
+            realm_id: c.realm_id,
+            clock: c.clock,
+            who: c.who,
+            op: c.op,
+            args: c.args,
+            target: Some(&plan.target),
+            intent_rows: None,
+            lines,
+            effects: &effects,
+            lines_from_effects: Some(&revoke_lines),
+            audit_event: "realm.applied",
+            audit_details: apply_details(plan, c.to_remove),
+            write_file: c.write_file,
+            kids: c.kids,
+            steps: Steps {
+                intent_fault: None,
+                config_fault: "apply.config_written",
+                signer: None,
+                signer_fault: "apply.signer",
+            },
+        },
+        journal,
+    )
+}
+
+/// The clean-up after a successful apply (contract §6.22): deletes the stored images the
+/// resulting brand doesn't name. A failure is logged and returned for the audit record; it
+/// never undoes the apply.
+pub fn collect_assets(paths: &Paths, realm_id: &RealmId, cfg: &RealmConfig) -> assets::GcOutcome {
+    let out = assets::gc(
+        &paths.config_dir(),
+        realm_id,
+        &cfg.realm.brand.image_hashes(),
+    );
+    if let Some(e) = &out.error {
+        eprintln!("admin: brand image clean-up for {realm_id} was incomplete: {e}");
+    }
+    fault_point!("apply.assets_collected");
+    out
+}
+
+/// The apply's audit record: what changed, and the images the clean-up will remove.
+#[must_use]
+pub fn apply_details(plan: &ApplyPlan, to_remove: &BTreeSet<Sha256Hex>) -> Value {
+    json!({
+        "revision": plan.target.realm.revision,
+        "revision_bumped": plan.revision_bumped,
+        "diff": plan.diff.to_json(),
+        "secret_minted_for": plan.minted.as_ref().map(|m| m.client_id.to_string()),
+        "assets_removed": to_remove,
+    })
+}
+
+/// The stored images the target brand doesn't name: what the clean-up will delete.
+///
+/// # Errors
+/// `internal` when the image directory can't be listed.
+pub fn planned_removals(
+    paths: &Paths,
+    realm_id: &RealmId,
+    cfg: &RealmConfig,
+) -> Result<BTreeSet<Sha256Hex>, NbmError> {
+    let keep = cfg.realm.brand.image_hashes();
+    Ok(assets::stored(&paths.config_dir(), realm_id)?
+        .into_iter()
+        .filter(|h| !keep.contains(h))
+        .collect())
+}
+
+/// Appends one audit record to the realm's store in its own transaction.
+///
+/// # Errors
+/// Opening or writing the store.
+pub fn audit(
+    paths: &Paths,
+    realm_id: &RealmId,
+    who: &Requester,
+    at: i64,
+    event: &str,
+    details: Value,
+) -> Result<(), NbmError> {
+    let mut store = open_store(&paths.store(realm_id), realm_id, OpenMode::Admin)?;
+    let record = entry(who, realm_id, at, event, details);
+    store.write_tx(|tx| append(tx, &record).map(drop))?;
+    Ok(())
+}
+
+/// After a clean-up that failed: a follow-up audit record and a log line. The apply
+/// stands either way.
+pub fn audit_cleanup_failure(
+    paths: &Paths,
+    realm_id: &RealmId,
+    who: &Requester,
+    at: i64,
+    gc: &assets::GcOutcome,
+) {
+    let Some(err) = &gc.error else { return };
+    let details = json!({"removed": gc.removed, "error": err.message});
+    if let Err(e) = audit(
+        paths,
+        realm_id,
+        who,
+        at,
+        "brand.asset_cleanup_failed",
+        details,
+    ) {
+        eprintln!("admin: the clean-up failure of {realm_id} was not audited: {e}");
+    }
+}

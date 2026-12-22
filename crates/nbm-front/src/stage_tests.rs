@@ -1,0 +1,401 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+use super::*;
+use crate::cache::fixtures::{realm, sample_config, REALM_A};
+use crate::cache::restore::Opened;
+use crate::cache::store::RealmStores;
+use crate::log::{Captured, Logger};
+use nbm_journal::staged::{StagedEvent, MAX_STAGED_BYTES};
+use nbm_store::witness::write_gen;
+use nbm_store::{create_store, outbox, Pool};
+use nbm_types::paths::Paths;
+use nbm_types::{InviteId, RoleName, SystemClock};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+const GEN: [u8; 32] = [0x5a; 32];
+const USER: &str = "01jf0000000000000000000010";
+
+fn ulid(s: &str) -> Ulid {
+    Ulid::parse(s).unwrap()
+}
+
+fn every_event() -> Vec<FrontEvent> {
+    let user_id = ulid(USER);
+    let cred = CredentialId::parse(&"A".repeat(MAX_CREDENTIAL_ID_CHARS - 1)).unwrap();
+    let role = RoleName::parse("staff").unwrap();
+    let id = ulid("01jf0000000000000000000011");
+    vec![
+        FrontEvent::UserCreated { user_id },
+        FrontEvent::UserDisabled { user_id },
+        FrontEvent::UserEnabled { user_id },
+        FrontEvent::UserReinvited { user_id },
+        FrontEvent::CredentialAdded {
+            user_id,
+            credential_id: cred.clone(),
+        },
+        FrontEvent::CredentialRemoved {
+            user_id,
+            credential_id: cred,
+        },
+        FrontEvent::RoleAssigned {
+            user_id,
+            role: role.clone(),
+        },
+        FrontEvent::RoleUnassigned { user_id, role },
+        FrontEvent::RealmAdminGranted { user_id },
+        FrontEvent::RealmAdminRevoked { user_id },
+        FrontEvent::SessionEnded { user_id, sid: id },
+        FrontEvent::SignoutEverywhere { user_id },
+        FrontEvent::FamilyRevoked {
+            gid: id,
+            reason: RevokeReason::Reuse,
+        },
+        FrontEvent::FamilyRevoked {
+            gid: id,
+            reason: RevokeReason::Revoked,
+        },
+        FrontEvent::FamilyRevoked {
+            gid: id,
+            reason: RevokeReason::ClientMismatch,
+        },
+        FrontEvent::JtiDenied { jti: id },
+        FrontEvent::InviteVoided {
+            invite_id: InviteId::parse("inv_01jf0000000000000000000012").unwrap(),
+        },
+    ]
+}
+
+fn actors() -> [ClaimedActor; 3] {
+    [
+        ClaimedActor::User(ulid(USER)),
+        ClaimedActor::Client(ClientId::parse("cl_01jf0000000000000000000002").unwrap()),
+        ClaimedActor::System,
+    ]
+}
+
+#[test]
+fn every_front_event_accepted_by_admin_parser() {
+    let events = every_event();
+    let names: std::collections::BTreeSet<&str> = events.iter().map(FrontEvent::name).collect();
+    assert_eq!(names.len(), 15, "one instance of each of the 15 events");
+    for event in events {
+        for actor in actors() {
+            let staged = Staged {
+                event: event.clone(),
+                actor,
+            };
+            let row = staged.to_row(1_700_000_000);
+            assert!(row.len() <= MAX_STAGED_BYTES, "{} bytes", row.len());
+            let parsed = StagedEvent::parse(&row)
+                .unwrap_or_else(|r| panic!("{}: refused {r:?}", event.name()));
+            assert_eq!(parsed.event.as_str(), event.name());
+            assert_eq!(parsed.claimed_at, 1_700_000_000);
+            assert_eq!(
+                nbm_types::canonical_json(&serde_json::from_slice(&row).unwrap()),
+                row
+            );
+        }
+    }
+}
+
+#[test]
+fn credential_id_rule() {
+    assert!(CredentialId::parse("").is_err());
+    assert!(CredentialId::parse("A").is_err(), "length 1 mod 4");
+    assert!(CredentialId::parse("AAAAA").is_err(), "length 1 mod 4");
+    assert!(CredentialId::parse("AA").is_ok());
+    assert!(CredentialId::parse("Ab-_").is_ok());
+    assert!(CredentialId::parse("AA=").is_err(), "no padding");
+    assert!(CredentialId::parse("A+/A").is_err(), "base64url only");
+    assert!(CredentialId::parse(&"A".repeat(MAX_CREDENTIAL_ID_CHARS)).is_ok());
+    assert!(CredentialId::parse(&"A".repeat(MAX_CREDENTIAL_ID_CHARS + 3)).is_err());
+}
+
+#[test]
+fn revoke_reasons_match_reason_rule() {
+    for r in [
+        RevokeReason::Reuse,
+        RevokeReason::Revoked,
+        RevokeReason::ClientMismatch,
+    ] {
+        let s = r.as_str();
+        let mut b = s.bytes();
+        assert!(b.next().is_some_and(|c| c.is_ascii_lowercase()) && s.len() <= 32);
+        assert!(b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'));
+    }
+}
+
+struct Env {
+    _root: tempfile::TempDir,
+    paths: Paths,
+    ctx: RealmCtx,
+    cap: Captured,
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+fn env(rt: &tokio::runtime::Runtime) -> Env {
+    let root = tempfile::tempdir().unwrap();
+    let paths = Paths::new(root.path().canonicalize().unwrap());
+    fs::create_dir_all(paths.stores_dir()).unwrap();
+    fs::create_dir_all(paths.witness_dir()).unwrap();
+    fs::create_dir_all(paths.outbox_pending_dir()).unwrap();
+    let id = realm(REALM_A);
+    create_store(&paths.store(&id), &id, GEN).unwrap();
+    write_gen(&paths.witness_dir(), &id, GEN).unwrap();
+    let (logger, cap) = Logger::capture();
+    let stores = RealmStores::new(
+        paths.clone(),
+        Pool::new(),
+        logger.clone(),
+        Duration::from_secs(300),
+    )
+    .unwrap();
+    let (store, opened) = rt.block_on(stores.get(&id)).unwrap();
+    let Opened::Ready {
+        restore_epoch,
+        rate_salt,
+    } = opened
+    else {
+        panic!("not ready: {opened:?}")
+    };
+    let config = sample_config(REALM_A, "shop", "auth.example.com", &[]);
+    let ctx = RealmCtx {
+        realm_id: id,
+        slug: config.realm.slug.clone(),
+        host: config.realm.auth_host.clone(),
+        config: Arc::new(config),
+        store,
+        restore_epoch,
+        rate_salt,
+        clock: Arc::new(SystemClock),
+        logger,
+        browser_failures: Default::default(),
+    };
+    Env {
+        _root: root,
+        paths,
+        ctx,
+        cap,
+    }
+}
+
+impl Env {
+    fn marker(&self) -> PathBuf {
+        self.paths.outbox_pending_dir().join(REALM_A)
+    }
+
+    fn rows(&self, rt: &tokio::runtime::Runtime) -> Vec<Vec<u8>> {
+        rt.block_on(self.ctx.store.read(|tx| outbox::read(tx, 100)))
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect()
+    }
+
+    fn users(&self, rt: &tokio::runtime::Runtime) -> i64 {
+        rt.block_on(self.ctx.store.read(|tx| {
+            tx.query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+                .map_err(|e| StoreError::Tampered(e.to_string()))
+        }))
+        .unwrap()
+    }
+
+    fn events(&self, name: &str) -> usize {
+        self.cap
+            .lines()
+            .iter()
+            .filter(|l| l["event"] == name)
+            .count()
+    }
+}
+
+fn insert_user(tx: &Transaction) -> Result<&'static str, StoreError> {
+    tx.execute(
+        "INSERT INTO users VALUES (?1, zeroblob(16), 'Ann', 'active', 0, 1, 1)",
+        [USER],
+    )
+    .map_err(|e| StoreError::Tampered(e.to_string()))?;
+    Ok("inserted")
+}
+
+fn two_events() -> Vec<Staged> {
+    let user_id = ulid(USER);
+    vec![
+        Staged {
+            event: FrontEvent::UserCreated { user_id },
+            actor: ClaimedActor::System,
+        },
+        Staged {
+            event: FrontEvent::RealmAdminGranted { user_id },
+            actor: ClaimedActor::User(user_id),
+        },
+    ]
+}
+
+#[test]
+fn staged_write_commits_change_and_events_together() {
+    let rt = rt();
+    let e = env(&rt);
+    let out = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap();
+    assert_eq!(out, "inserted");
+    assert_eq!(e.users(&rt), 1);
+    let rows = e.rows(&rt);
+    assert_eq!(rows.len(), 2);
+    let parsed: Vec<_> = rows
+        .iter()
+        .map(|r| StagedEvent::parse(r).unwrap().event.as_str())
+        .collect();
+    assert_eq!(parsed, ["user.created", "realm_admin.granted"]);
+    let meta = fs::metadata(e.marker()).unwrap();
+    assert_eq!(meta.len(), 0);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(meta.permissions().mode() & 0o777, 0o660);
+    // A second touch neither fails nor truncates what is there.
+    fs::write(e.marker(), b"x").unwrap();
+    let events = vec![Staged {
+        event: FrontEvent::SignoutEverywhere {
+            user_id: ulid(USER),
+        },
+        actor: ClaimedActor::System,
+    }];
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), events))
+        .unwrap();
+    assert_eq!(fs::read(e.marker()).unwrap(), b"x");
+    assert_eq!(e.rows(&rt).len(), 3);
+}
+
+#[test]
+fn staged_write_rolls_back_events_when_f_fails() {
+    let rt = rt();
+    let e = env(&rt);
+    let err = rt
+        .block_on(staged_write(
+            &e.ctx,
+            |tx| {
+                insert_user(tx)?;
+                Err::<(), _>(StoreError::Tampered("boom".into()))
+            },
+            two_events(),
+        ))
+        .unwrap_err();
+    assert!(err.message.contains("boom"), "{err:?}");
+    assert_eq!(e.users(&rt), 0);
+    assert!(e.rows(&rt).is_empty());
+    assert!(!e.marker().exists());
+}
+
+#[test]
+fn empty_events_refused() {
+    let rt = rt();
+    let e = env(&rt);
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, Vec::new()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert!(err.fix.contains("RealmStore::write"), "{err:?}");
+    assert_eq!(e.users(&rt), 0, "f never ran");
+    assert!(e.rows(&rt).is_empty());
+    assert!(!e.marker().exists());
+}
+
+#[test]
+fn marker_touch_failure_still_ok() {
+    let rt = rt();
+    let e = env(&rt);
+    let dir = e.paths.outbox_pending_dir();
+    fs::remove_dir(&dir).unwrap();
+    fs::write(&dir, b"").unwrap();
+    rt.block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap();
+    assert_eq!(e.events("marker_touch_failed"), 1);
+    let line = e
+        .cap
+        .lines()
+        .into_iter()
+        .find(|l| l["event"] == "marker_touch_failed")
+        .unwrap();
+    assert_eq!(line["level"], "error");
+    assert_eq!(line["realm"], "shop");
+    assert_eq!(e.users(&rt), 1);
+    assert_eq!(e.rows(&rt).len(), 2);
+}
+
+#[test]
+fn missing_marker_directory_logs_once_and_still_commits() {
+    let rt = rt();
+    let e = env(&rt);
+    fs::remove_dir(e.paths.outbox_pending_dir()).unwrap();
+    rt.block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap();
+    for _ in 0..2 {
+        rt.block_on(staged_write(&e.ctx, |_| Ok(()), two_events()))
+            .unwrap();
+    }
+    assert_eq!(e.events("marker_touch_failed"), 1, "coalesced per realm");
+    assert_eq!(e.rows(&rt).len(), 6, "every write committed");
+}
+
+#[test]
+fn staged_write_with_empty_events_touches_no_marker() {
+    let rt = rt();
+    let e = env(&rt);
+    let out = rt
+        .block_on(staged_write_with(&e.ctx, |tx| {
+            Ok((insert_user(tx)?, Vec::new()))
+        }))
+        .unwrap();
+    assert_eq!(out, "inserted");
+    assert_eq!(e.users(&rt), 1);
+    assert!(e.rows(&rt).is_empty());
+    assert!(!e.marker().exists());
+}
+
+#[test]
+fn staged_write_with_stages_returned_events() {
+    let rt = rt();
+    let e = env(&rt);
+    let out = rt
+        .block_on(staged_write_with(&e.ctx, |tx| {
+            Ok((insert_user(tx)?, two_events()))
+        }))
+        .unwrap();
+    assert_eq!(out, "inserted");
+    assert_eq!(e.rows(&rt).len(), 2);
+    assert!(e.marker().exists());
+}
+
+#[test]
+fn revoke_reasons_match_store_constants() {
+    assert_eq!(
+        RevokeReason::UserDisabled.as_str(),
+        nbm_store::member_admin::REASON_DISABLED
+    );
+    assert_eq!(
+        RevokeReason::UserReinvited.as_str(),
+        nbm_store::member_admin::REASON_REINVITED
+    );
+    // The same word a passkey removal ends its sessions with.
+    assert_eq!(
+        RevokeReason::CredentialRemoved.as_str(),
+        nbm_store::sessions::EndReason::CredentialRemoved.as_str()
+    );
+    assert_eq!(
+        RevokeReason::CredentialRemoved.as_str(),
+        "credential_removed"
+    );
+}

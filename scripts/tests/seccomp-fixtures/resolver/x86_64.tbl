@@ -1,0 +1,7 @@
+0 read
+1 write
+41 socket
+56 clone
+202 futex
+232 epoll_wait
+318 getrandom

@@ -1,0 +1,222 @@
+//! `health` (contract §6.16). It never refuses: whatever can't be checked is reported as
+//! `null` or as a warning.
+use super::read::inspect_all;
+use super::signer_ops::key_list;
+use crate::ctx::Ctx;
+use crate::keys::{key_info, ROTATE_AFTER_SECS};
+use crate::paths::Paths;
+use crate::state::{Inspection, RealmState};
+use crate::timefmt::{rfc3339, rfc3339_u64};
+use nbm_proto::SignerRequest;
+use nbm_store::{KeyState, RealmConfig, STORE_SCHEMA};
+use nbm_types::RealmId;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+fn warning(code: &str, message: impl Into<String>) -> Value {
+    json!({"code": code, "message": message.into()})
+}
+
+/// The signer's ping answer: whether it throttles, and which realms.
+fn parse_ping(v: &Value) -> Option<(bool, BTreeSet<String>)> {
+    let realms = v
+        .get("throttled_realms")?
+        .as_array()?
+        .iter()
+        .map(|r| r.as_str().map(str::to_owned))
+        .collect::<Option<_>>()?;
+    Some((v.get("throttled")?.as_bool()?, realms))
+}
+
+/// `ok` / `throttled` / `unreachable`, plus the realms the signer is throttling.
+async fn signer_status(ctx: &Ctx) -> (&'static str, BTreeSet<String>) {
+    let reply = match ctx.signer.call(SignerRequest::Ping {}).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("admin: health: the signer is unreachable: {e}");
+            return ("unreachable", BTreeSet::new());
+        }
+    };
+    match parse_ping(&reply) {
+        Some((throttled, realms)) => (if throttled { "throttled" } else { "ok" }, realms),
+        None => {
+            eprintln!("admin: health: the signer's ping answer is malformed: {reply}");
+            ("unreachable", BTreeSet::new())
+        }
+    }
+}
+
+/// Whether the non-retired public keys in the configuration are the signer's keys.
+/// `None` when the signer can't say.
+pub(crate) async fn keys_consistent(ctx: &Ctx, id: RealmId, cfg: &RealmConfig) -> Option<bool> {
+    let held = key_list(ctx, id)
+        .await
+        .map_err(|e| eprintln!("admin: health: key.list for {id} failed: {e}"))
+        .ok()?;
+    let configured: BTreeSet<String> = cfg
+        .keys
+        .iter()
+        .filter(|k| k.state != KeyState::Retired)
+        .map(|k| k.kid.clone())
+        .collect();
+    Some(held == configured)
+}
+
+/// A refusal stays in `journal_refused` for 24 hours of admin's clock.
+const REFUSED_WINDOW_SECS: i64 = 86_400;
+
+fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Vec<Value> {
+    let mut w = Vec::new();
+    if f.journal
+        .as_ref()
+        .and_then(|j| j.last_refused_at)
+        .is_some_and(|at| now.saturating_sub(at) < REFUSED_WINDOW_SECS)
+    {
+        w.push(warning(
+            "journal_refused",
+            "Staged journal events were refused in the last 24 hours; they were discarded and recorded.",
+        ));
+    }
+    if f.tampered {
+        w.push(warning(
+            "store_schema_tampered",
+            "The realm's store failed its integrity check, so the realm is awaiting finalise.",
+        ));
+    }
+    if f.state == RealmState::StoreNotMigrated {
+        w.push(migration_failed(id, f));
+    }
+    if f.intent_open {
+        w.push(warning(
+            "intent_open",
+            "An interrupted operation is being resumed.",
+        ));
+    }
+    if throttled {
+        w.push(warning(
+            "signer_throttled",
+            "The signer is rate-limiting signing for this realm.",
+        ));
+    }
+    if f.stats
+        .as_ref()
+        .is_some_and(|s| s.realm_admins_signable == 0)
+    {
+        w.push(warning(
+            "no_signable_admin",
+            "No active realm admin has a passkey, so nobody can administer this realm from its admin page.",
+        ));
+    }
+    if !f.missing_assets.is_empty() {
+        w.push(warning(
+            "brand_asset_missing",
+            format!(
+                "The brand names {} image(s) that are not stored; pages render without them.",
+                f.missing_assets.len()
+            ),
+        ));
+    }
+    w
+}
+
+/// The migration that has not run: the one to the version after the store's own.
+fn migration_failed(id: &RealmId, f: &Inspection) -> Value {
+    let to = f
+        .meta
+        .as_ref()
+        .map_or(0, |m| m.store_schema)
+        .saturating_add(1);
+    let name = nbm_store::compiled_migrations()
+        .iter()
+        .find(|m| m.to == to)
+        .map_or("unknown", |m| m.name);
+    warning(
+        "migration_failed",
+        format!(
+            "The migration of realm {id} to store schema {to} ({name}) failed. The store is unchanged and the realm is not ready; admin retries at every start."
+        ),
+    )
+}
+
+/// Files named like a store that belong to no known realm.
+pub(crate) fn unknown_store_names(paths: &Paths, known: &BTreeSet<String>) -> Vec<String> {
+    let dir = paths.stores_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => {
+            eprintln!("admin: health: cannot scan {}: {e}", dir.display());
+            return Vec::new();
+        }
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.ends_with(".sqlite"))
+        .filter(|n| !known.contains(n.trim_end_matches(".sqlite")))
+        .collect();
+    names.sort();
+    names
+}
+
+fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
+    unknown_store_names(paths, known)
+        .into_iter()
+        .map(|n| {
+            warning(
+                "unknown_store",
+                format!(
+                    "The file {n} in the data directory belongs to no known realm and is ignored."
+                ),
+            )
+        })
+        .collect()
+}
+
+pub async fn health(ctx: &Ctx) -> Value {
+    let (signer, throttled) = signer_status(ctx).await;
+    let found = inspect_all(ctx).await;
+    let now = ctx.clock.now();
+    let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
+    let mut realms = Vec::new();
+    for (id, entry, f) in &found {
+        let keys = f.config.as_ref().and_then(|c| key_info(c).ok());
+        // With the signer down, asking per realm would only repeat the reconnect wait.
+        let consistent = match (&f.config, signer) {
+            (Some(cfg), "ok" | "throttled") => keys_consistent(ctx, *id, cfg).await,
+            _ => None,
+        };
+        let due = keys
+            .as_ref()
+            .and_then(|k| rfc3339_u64(k.active_since.saturating_add(ROTATE_AFTER_SECS)).ok());
+        realms.push(json!({
+            "realm": entry.slug, "realm_id": id, "state": f.state,
+            "store_schema": f.meta.as_ref().map(|m| m.store_schema),
+            "active_kid": keys.as_ref().map(|k| k.active_kid.clone()),
+            "journal_last_seq": f.journal.as_ref().map_or(0, |j| j.head.seq),
+            "journal_last_at": f.journal.as_ref().and_then(|j| j.last_at)
+                .and_then(|at| rfc3339(at).ok()),
+            "journal_pending": f.stats.as_ref().map(|s| s.outbox_pending),
+            "journal_head_ok": f.journal_head_ok,
+            "keys_consistent": consistent,
+            "warnings": realm_warnings(id, f, throttled.contains(&id.to_string()), now),
+            "key_rotation_due_at": due,
+        }));
+    }
+    let paths = ctx.paths.clone();
+    let (journal_writable, unknown) = ctx
+        .pool
+        .run(move || {
+            let writable = std::fs::OpenOptions::new()
+                .append(true)
+                .open(paths.instance_journal())
+                .is_ok();
+            (writable, unknown_stores(&paths, &known))
+        })
+        .await;
+    json!({
+        "version": env!("CARGO_PKG_VERSION"), "contract": 2, "store_schema": STORE_SCHEMA,
+        "signer": signer, "journal_writable": journal_writable,
+        "warnings": unknown, "realms": realms,
+    })
+}

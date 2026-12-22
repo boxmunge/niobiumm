@@ -1,0 +1,141 @@
+//! Store errors and their conversion into the shared error type.
+use nbm_types::{ErrorCode, NbmError};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub enum StoreError {
+    /// The store failed a defensive check; the realm must go to `awaiting_finalise`.
+    Tampered(String),
+    /// The store's schema is newer than this binary (`store_too_new`).
+    TooNew(u32),
+    /// A path component is a symbolic link; the path must be canonical.
+    SymlinkedPath(PathBuf),
+    /// A migration list is inconsistent or a step produced the wrong schema.
+    Migration(String),
+    /// A witness file could not be read, or isn't in its exact format.
+    Witness(crate::witness::WitnessError),
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    Sqlite {
+        path: PathBuf,
+        source: rusqlite::Error,
+    },
+    /// An op's precondition failed inside the transaction, which rolls back. The error
+    /// reaches the caller unchanged.
+    Refused(NbmError),
+}
+
+impl StoreError {
+    pub(crate) fn io(path: &Path, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.to_path_buf(),
+            source,
+        }
+    }
+
+    /// Wraps a SQLite error with the path of the connection it came from.
+    pub(crate) fn sqlite(conn: &rusqlite::Connection, source: rusqlite::Error) -> Self {
+        Self::Sqlite {
+            path: conn.path().map(PathBuf::from).unwrap_or_default(),
+            source,
+        }
+    }
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Tampered(d) => write!(f, "store failed verification: {d}"),
+            Self::TooNew(v) => write!(f, "store schema {v} is newer than this binary"),
+            Self::SymlinkedPath(p) => write!(
+                f,
+                "the store path {} contains a symbolic link; the store path must not contain symbolic links",
+                p.display()
+            ),
+            Self::Migration(d) => write!(f, "migration failed: {d}"),
+            Self::Witness(e) => e.fmt(f),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Sqlite { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Refused(e) => f.write_str(&e.message),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+impl From<crate::witness::WitnessError> for StoreError {
+    fn from(e: crate::witness::WitnessError) -> Self {
+        Self::Witness(e)
+    }
+}
+
+impl From<StoreError> for NbmError {
+    fn from(e: StoreError) -> Self {
+        let msg = e.to_string();
+        if crate::heap::is_nomem(&e) {
+            return NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("{msg}: the store reached its memory limit"),
+                "Retry; if it repeats, report it with the operation that failed.",
+            );
+        }
+        match e {
+            StoreError::Tampered(_) => NbmError::new(
+                ErrorCode::RealmNotReady,
+                None,
+                msg,
+                "Restore the realm from a snapshot (restore.finalise).",
+            ),
+            StoreError::TooNew(_) => NbmError::new(
+                ErrorCode::RealmNotReady,
+                None,
+                msg,
+                "Upgrade the identity service, or restore a snapshot taken by this version.",
+            ),
+            StoreError::SymlinkedPath(_) => NbmError::new(
+                ErrorCode::Internal,
+                None,
+                msg,
+                "Pass a canonical --root (resolve symbolic links once at start-up).",
+            ),
+            StoreError::Migration(_) => NbmError::new(
+                ErrorCode::Internal,
+                None,
+                msg,
+                "Report this: the store stays at its previous schema; check the health warning.",
+            ),
+            StoreError::Witness(w) => w.into(),
+            StoreError::Io { .. } | StoreError::Sqlite { .. } => NbmError::new(
+                ErrorCode::Internal,
+                None,
+                msg,
+                "Check the data directory permissions and disk space, then retry.",
+            ),
+            StoreError::Refused(inner) => inner,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_passes_through_unchanged() {
+        let e = NbmError::new(
+            ErrorCode::Conflict,
+            Some("/args/user_id".into()),
+            "m.",
+            "f.",
+        );
+        assert_eq!(StoreError::Refused(e.clone()).to_string(), "m.");
+        let t: NbmError = StoreError::Refused(e.clone()).into();
+        assert_eq!(
+            (t.code, t.field, t.message, t.fix),
+            (e.code, e.field, e.message, e.fix)
+        );
+    }
+}

@@ -1,0 +1,1 @@
+{"v": 1, "id": "req-2", "op": "realm.status", "actor": "ops@example.com", "args": {"realm": "acme"}}

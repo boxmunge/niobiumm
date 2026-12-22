@@ -1,0 +1,392 @@
+//! The start and finish halves every WebAuthn ceremony shares (spec §5).
+//!
+//! A start is volume-limited per address, then inserted under the open-ceremony caps in one
+//! write. A finish is failure-limited per address; in one transaction it consumes the ceremony
+//! row, takes a savepoint and runs the ceremony's own effects (verification included, on the
+//! blocking pool). A failure rolls back to the savepoint, so the row stays consumed while
+//! nothing else the effects did survives; the failure is then counted against the address.
+pub(crate) use crate::audit_origin::Origin;
+use crate::ceremony::api;
+use crate::http::state::AppState;
+use crate::log::{Level, Line};
+use crate::mw::request_id::{ClientIp, RequestId};
+use crate::rate::{self, Decision, FailureBucket, Levels, RateKey};
+use crate::rate_browser::BrowserKey;
+use crate::realm_ctx::RealmCtx;
+use crate::stage::{staged_write_with, Staged};
+use axum::response::Response;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine as _;
+use nbm_store::audit::{self, AuditEntry};
+use nbm_store::ceremonies::{self, Caps, CeremonyKind, Inserted, NewCeremony, Taken, TakenRow};
+use nbm_store::{credentials, StoreError};
+use nbm_types::{ErrorCode, InviteId, NbmError, Ulid, UserId};
+use rusqlite::Transaction;
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+/// `N` bytes from the OS.
+///
+/// # Errors
+/// `internal` when the OS gives no randomness.
+pub fn random_bytes<const N: usize>() -> Result<[u8; N], NbmError> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|e| {
+        NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!("the OS gave no randomness: {e}"),
+            "Check the host's random source.",
+        )
+    })?;
+    Ok(b)
+}
+
+/// A random ULID.
+///
+/// # Errors
+/// `internal` when the OS gives no randomness.
+pub fn random_ulid() -> Result<Ulid, NbmError> {
+    random_bytes().map(Ulid::from_bytes)
+}
+
+/// A new ceremony id: 32 random bytes as unpadded base64url, with the SHA-256 of that text
+/// (the only form in which it is stored).
+///
+/// # Errors
+/// `internal` when the OS gives no randomness.
+pub fn ceremony_id() -> Result<(String, [u8; 32]), NbmError> {
+    let id = URL_SAFE_NO_PAD.encode(random_bytes::<32>()?);
+    let hash = ceremony_hash(&id);
+    Ok((id, hash))
+}
+
+/// The stored form of a ceremony id.
+#[must_use]
+pub fn ceremony_hash(id: &str) -> [u8; 32] {
+    Sha256::digest(id.as_bytes()).into()
+}
+
+/// The address a ceremony counts against: `sha256(rate_salt || "ceremony" || 0x00 || key)`.
+#[must_use]
+pub fn ip_hash(realm: &RealmCtx, ip: &ClientIp) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(realm.rate_salt);
+    h.update(b"ceremony");
+    h.update([0u8]);
+    h.update(ip.rate_key().as_str().as_bytes());
+    h.finalize().into()
+}
+
+#[derive(Debug)]
+pub enum StartError {
+    /// Over the start rate or an open-ceremony cap: `429` after this many seconds.
+    Throttled(u64),
+    /// The ceremony state is over the stored limit.
+    TooLarge,
+    /// The store failed; `503`.
+    Failed(NbmError),
+}
+
+/// Starts a ceremony bound to `bound_hash` and returns its id.
+///
+/// # Errors
+/// See [`StartError`].
+#[allow(clippy::too_many_arguments)]
+pub async fn start(
+    state: &AppState,
+    realm: &RealmCtx,
+    ip: &ClientIp,
+    kind: CeremonyKind,
+    bound_hash: [u8; 32],
+    user_id: Option<UserId>,
+    invite_id: Option<InviteId>,
+    state_blob: Vec<u8>,
+) -> Result<String, StartError> {
+    let now = realm.clock.now();
+    let key = RateKey::Ip(ip.rate_key());
+    let eff = realm.config.realm.effective_limits();
+    if let Decision::Throttled { retry_after } = state.volume().ceremony_start.allow(
+        &realm.realm_id,
+        &key,
+        now,
+        eff.ceremony_starts_per_ip_per_min,
+    ) {
+        rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
+        return Err(StartError::Throttled(retry_after));
+    }
+    if state_blob.len() > ceremonies::STATE_MAX {
+        return Err(StartError::TooLarge);
+    }
+    let (id, hash) = ceremony_id().map_err(StartError::Failed)?;
+    let row = NewCeremony {
+        hash,
+        kind,
+        bound_cookie_hash: bound_hash,
+        ip_key_hash: ip_hash(realm, ip),
+        user_id,
+        invite_id,
+        state: state_blob,
+    };
+    let caps = Caps::from(&eff);
+    match realm
+        .store
+        .write(move |tx| ceremonies::insert(tx, &row, now, &caps))
+        .await
+    {
+        Ok(Inserted::Ok) => Ok(id),
+        Ok(Inserted::Capped { retry_after, limit }) => {
+            rate::throttled_by(realm, Some(limit));
+            Err(StartError::Throttled(retry_after))
+        }
+        Err(e) => Err(StartError::Failed(e)),
+    }
+}
+
+/// What a successful finish produced, with the journal events and audit records to commit.
+#[derive(Debug)]
+pub struct Done<T> {
+    pub value: T,
+    pub events: Vec<Staged>,
+    pub audit: Vec<AuditEntry>,
+}
+
+/// Why a finish failed. Only the audit record and the log say which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailReason {
+    /// No ceremony with this id for this cookie and kind.
+    Missing,
+    /// Past its lifetime, or started before the realm's restore.
+    Expired,
+    /// The authenticator's answer did not verify; the detail names the check.
+    Verify(&'static str),
+    /// The credential's signature counter went backwards; it is flagged.
+    CounterRegression {
+        row: i64,
+    },
+    UserInactive,
+    InviteGone,
+    /// A verified sign-in whose app enrolment was no longer live inside its transaction.
+    EnrolmentGone,
+    /// The credential is already registered.
+    Duplicate,
+}
+
+impl FailReason {
+    /// The reason as the audit record and the log give it.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Expired => "expired",
+            Self::Verify(detail) => detail,
+            Self::CounterRegression { .. } => "counter_regression",
+            Self::UserInactive => "user_inactive",
+            Self::InviteGone => "invite_gone",
+            Self::EnrolmentGone => "enrolment_gone",
+            Self::Duplicate => "duplicate",
+        }
+    }
+}
+
+/// A failed ceremony, with the user it was about when the effects identified one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub reason: FailReason,
+    pub user_id: Option<UserId>,
+}
+
+fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
+    StoreError::Sqlite {
+        path: tx.path().map(Into::into).unwrap_or_default(),
+        source,
+    }
+}
+
+/// Records a failure inside the open savepoint, after undoing the effects: `signin.failed`
+/// for an authentication, and the flag plus `credential.counter_regression` for a counter that
+/// went backwards.
+fn record(
+    tx: &Transaction,
+    kind: CeremonyKind,
+    f: &Failure,
+    origin: &Origin,
+) -> Result<(), StoreError> {
+    tx.execute_batch("ROLLBACK TO effects")
+        .map_err(|e| sqlite(tx, e))?;
+    // A sign-in has no proven actor; a recent authentication is by the session's own user.
+    let entry = |event: &str, details| match kind {
+        CeremonyKind::Authenticate => origin.claimed(event, f.user_id, details),
+        _ => origin.entry(event, f.user_id, details),
+    };
+    if matches!(
+        kind,
+        CeremonyKind::Authenticate | CeremonyKind::Reauthenticate
+    ) {
+        let details = json!({"reason": f.reason.as_str()});
+        audit::append(tx, &entry("signin.failed", details))?;
+    }
+    if let FailReason::CounterRegression { row } = f.reason {
+        credentials::flag_regression(tx, row)?;
+        let details = json!({"reason": "counter_regression"});
+        audit::append(tx, &entry("credential.counter_regression", details))?;
+    }
+    Ok(())
+}
+
+/// How the finish transaction ended. It commits in every case, so the ceremony stays consumed.
+enum Outcome<T> {
+    Done(T),
+    Failed(FailReason),
+    /// The store failed inside the savepoint; everything but the deletion was undone.
+    StoreFailed(NbmError),
+}
+
+/// Everything after the savepoint: the effects, then either their audit rows or the failure's
+/// records. Any error leaves the savepoint open for the caller to undo.
+fn settle<T>(
+    tx: &Transaction,
+    kind: CeremonyKind,
+    origin: &Origin,
+    outcome: Result<Done<T>, Failure>,
+) -> Result<(Outcome<T>, Vec<Staged>), StoreError> {
+    match outcome {
+        Ok(done) => {
+            for entry in &done.audit {
+                audit::append(tx, entry)?;
+            }
+            Ok((Outcome::Done(done.value), done.events))
+        }
+        Err(f) => {
+            record(tx, kind, &f, origin)?;
+            Ok((Outcome::Failed(f.reason), Vec::new()))
+        }
+    }
+}
+
+/// One coalesced line per realm for a finish the store could not serve, then the `503`.
+pub(crate) fn unavailable(
+    realm: &RealmCtx,
+    route: &'static str,
+    rid: &RequestId,
+    e: &NbmError,
+) -> Response {
+    realm.logger.emit_coalesced(
+        &format!("ceremony_unavailable {}", realm.realm_id),
+        Line::new(
+            Level::Error,
+            "ceremony_unavailable",
+            format!(
+                "a ceremony finish could not be served: {}: {}",
+                e.code.as_str(),
+                e.message
+            ),
+        )
+        .route(route)
+        .realm(&realm.slug)
+        .request_id(rid.0),
+    );
+    api::unavailable()
+}
+
+/// Finishes ceremony `ceremony` of `kind`, bound to `bound_hash`, by running `effects` on its
+/// row; `route` is the endpoint's template, for the log. `Ok(Err(reason))` is a failed
+/// ceremony; the caller answers it with its own uniform copy.
+///
+/// The ceremony row is consumed whatever happens after it is found: a failure or a store error
+/// inside the effects is undone back to the savepoint and the deletion commits. Only a store
+/// that cannot commit at all, or an error that ended the whole transaction, keeps the row.
+///
+/// # Errors
+/// `429` when the address has failed too often; `503` when the store fails.
+#[allow(clippy::too_many_arguments)]
+pub async fn finish<T: Send + 'static>(
+    realm: &RealmCtx,
+    ip: &ClientIp,
+    rid: &RequestId,
+    route: &'static str,
+    kind: CeremonyKind,
+    ceremony: &str,
+    bound_hash: [u8; 32],
+    effects: impl FnOnce(&Transaction, TakenRow) -> Result<Result<Done<T>, Failure>, StoreError>
+        + Send
+        + 'static,
+) -> Result<Result<T, FailReason>, Response> {
+    let (ip_key, browser_key) = (RateKey::Ip(ip.rate_key()), BrowserKey(bound_hash));
+    let levels = Levels {
+        ip: (FailureBucket::CeremonyFinishIp, &ip_key),
+        browser: &browser_key,
+    };
+    match rate::check_levels(realm, &levels).await {
+        Ok(Decision::Allowed) => {}
+        Ok(Decision::Throttled { retry_after }) => return Err(api::throttled(retry_after)),
+        Err(e) => return Err(unavailable(realm, route, rid, &e)),
+    }
+    let hash = ceremony_hash(ceremony);
+    let (now, epoch) = (realm.clock.now(), realm.restore_epoch);
+    let origin = Origin::new(realm, ip, rid);
+    let logger = realm.logger.clone();
+    let outcome = staged_write_with(realm, move |tx| {
+        let row = match ceremonies::take(tx, &hash, &bound_hash, kind, now, epoch)? {
+            Taken::Missing => return Ok((Outcome::Failed(FailReason::Missing), Vec::new())),
+            Taken::Expired => return Ok((Outcome::Failed(FailReason::Expired), Vec::new())),
+            Taken::Live(row) => row,
+        };
+        tx.execute_batch("SAVEPOINT effects")
+            .map_err(|e| sqlite(tx, e))?;
+        let settled = effects(tx, row).and_then(|r| settle(tx, kind, &origin, r));
+        let (done, events) = match settled {
+            Ok(v) => v,
+            // SQLite rolls the whole transaction back on some errors (I/O, a full disk), and
+            // with it the savepoint: hand back that error, which nothing can commit past.
+            Err(e) if tx.is_autocommit() => return Err(e),
+            Err(e) => {
+                // A failed rollback leaves the effects in place: hand back their own error,
+                // so nothing commits, and log the rollback failure beside it.
+                if let Err(r) = tx.execute_batch("ROLLBACK TO effects") {
+                    logger.emit(Line::new(
+                        Level::Error,
+                        "ceremony_rollback_failed",
+                        format!("rolling back a failed ceremony's effects failed too: {r}"),
+                    ));
+                    return Err(e);
+                }
+                (Outcome::StoreFailed(NbmError::from(e)), Vec::new())
+            }
+        };
+        tx.execute_batch("RELEASE effects")
+            .map_err(|e| sqlite(tx, e))?;
+        Ok((done, events))
+    })
+    .await;
+    let failure = match outcome {
+        Ok(Outcome::Done(value)) => return Ok(Ok(value)),
+        Ok(Outcome::Failed(reason)) => {
+            realm.logger.emit(
+                Line::new(
+                    Level::Warn,
+                    "ceremony_failed",
+                    format!("a {} ceremony failed: {}", kind.as_str(), reason.as_str()),
+                )
+                .route(route)
+                .realm(&realm.slug)
+                .request_id(rid.0),
+            );
+            Ok(reason)
+        }
+        Ok(Outcome::StoreFailed(e)) => Err(e),
+        Err(e) => return Err(unavailable(realm, route, rid, &e)),
+    };
+    // Counted in its own short transaction after the finish commits.
+    if let Err(e) = rate::record_levels(realm, &levels).await {
+        return Err(unavailable(realm, route, rid, &e));
+    }
+    match failure {
+        Ok(reason) => Ok(Err(reason)),
+        Err(e) => Err(unavailable(realm, route, rid, &e)),
+    }
+}
+
+#[cfg(test)]
+#[path = "engine_tests.rs"]
+pub(crate) mod tests;

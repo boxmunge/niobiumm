@@ -1,0 +1,4 @@
+sys admin futex
+sys front epoll_wait
+sys front write
+sys signer getrandom

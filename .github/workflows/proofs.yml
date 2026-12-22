@@ -1,0 +1,109 @@
+name: container-proofs
+# The container proofs that are too slow or too costly for every PR: the
+# spec §15 idle memory budgets (one real 390 s idle-close wait on the release image) and the
+# spec §18.4 containment proof (needs the dev-profile containment-demo image). Nightly, and on
+# a manual dispatch before every release. The PR image job skips both tests; to run them on a PR
+# before merge (a dispatch needs the workflow on the default branch), add the PR label
+# `container-proofs` (a labelled run doesn't repeat on new pushes: remove and re-add the label).
+# A scheduled run is skipped cheaply when main hasn't moved since the last successful run.
+on:
+  schedule:
+    - cron: "41 3 * * *"
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+concurrency:
+  # Keyed by label too, so adding an unrelated label never cancels a container-proofs run.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event.label.name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+jobs:
+  changed:
+    if: github.event_name != 'pull_request' || github.event.label.name == 'container-proofs'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ "$GITHUB_EVENT_NAME" != schedule ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow proofs.yml --branch main \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
+          if [ "$last" = "$GITHUB_SHA" ]; then
+            echo "main is still $GITHUB_SHA, already proven by a successful run: skipping"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+  container-proofs:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
+        with:
+          toolchain: 1.98.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+      - id: version
+        run: |
+          id=$(cargo pkgid -p niobiumm)
+          echo "value=${id##*[#@]}" >> "$GITHUB_OUTPUT"
+          echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+      - name: Build the release image (the only one measured)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          outputs: type=docker,rewrite-timestamp=true
+          tags: niobiumm:ci
+          build-args: |
+            NBM_VERSION=${{ steps.version.outputs.value }}
+            SOURCE_DATE_EPOCH=${{ steps.version.outputs.epoch }}
+          cache-from: type=gha,scope=image-amd64
+      - name: Build the containment-demo image (debug only, label niobiumm.build=test)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          outputs: type=docker,rewrite-timestamp=true
+          tags: niobiumm:ci-demo
+          build-args: |
+            NBM_VERSION=${{ steps.version.outputs.value }}
+            SOURCE_DATE_EPOCH=${{ steps.version.outputs.epoch }}
+            CARGO_PROFILE=dev
+            CARGO_FEATURES=containment-demo
+          cache-from: type=gha,scope=image-amd64-demo
+          cache-to: type=gha,scope=image-amd64-demo,mode=max
+      - name: Idle memory budgets and the containment proof
+        env:
+          NBM_IMAGE: niobiumm:ci
+          NBM_DEMO_IMAGE: niobiumm:ci-demo
+          # Docker's runtime default seccomp profile (deploy/compose.runtime-default-
+          # seccomp.yaml), not the per-role allowlists. These proofs are about memory, mount and
+          # network containment, and the demo image's actions (symlinks, foreign sockets) are
+          # outside the measured profiles; seccomp enforcement has its own tests (containers/seccomp.rs).
+          NBM_SECCOMP_DIR: ${{ github.workspace }}/deploy/seccomp
+          NBM_SECCOMP_RUNTIME_DEFAULT: "1"
+        run: |
+          set -o pipefail
+          cargo test -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1 --nocapture --exact \
+            rss::idle_rss_within_budget_64_realms containment::containment_proof_in_containers 2>&1 | tee "$RUNNER_TEMP/proofs.log"
+          # A renamed test would otherwise pass as zero tests run.
+          grep -Fq 'test result: ok. 2 passed' "$RUNNER_TEMP/proofs.log"

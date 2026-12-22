@@ -1,0 +1,24 @@
+[package]
+name = "nbm-types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+description = "Shared types: errors, warnings and wire structs."
+
+[lints]
+workspace = true
+
+[features]
+# Debug builds only; adds OffsetClock. Guarded by a compile_error in lib.rs.
+test-hooks = []
+
+[dependencies]
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+unicode-normalization.workspace = true

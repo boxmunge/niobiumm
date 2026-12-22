@@ -1,0 +1,8 @@
+type=SECCOMP msg=audit(1766400000.100:101): auid=4294967295 uid=64101 gid=64100 ses=4294967295 subj=unconfined pid=4242 comm="niobiumm" exe="/niobiumm" sig=0 arch=c000003e syscall=232 compat=0 ip=0x4a3b2c code=0x7ffc0000
+type=SECCOMP msg=audit(1766400000.200:102): auid=4294967295 uid=64102 gid=64102 ses=4294967295 subj=unconfined pid=4243 comm="niobiumm" exe="/niobiumm" sig=0 arch=c000003e syscall=318 compat=0 ip=0x4a3b2c code=0x7ffc0000
+type=SECCOMP msg=audit(1766400000.300:103): auid=4294967295 uid=64103 gid=64100 ses=4294967295 subj=unconfined pid=4244 comm="niobiumm" exe="/niobiumm" sig=0 arch=c000003e syscall=202 compat=0 ip=0x4a3b2c code=0x7ffc0000
+type=SECCOMP msg=audit(1766400000.400:104): auid=1000 uid=1000 gid=1000 ses=3 subj=unconfined pid=5000 comm="other" exe="/usr/bin/other" sig=0 arch=c000003e syscall=0 compat=0 ip=0x1 code=0x7ffc0000
+type=SECCOMP msg=audit(1766400000.500:105): auid=4294967295 uid=64101 gid=64100 ses=4294967295 subj=unconfined pid=4242 comm="niobiumm" exe="/niobiumm" sig=0 arch=c000003e syscall=0 compat=0 ip=0x4a3b2c code=0x50001
+type=SYSCALL msg=audit(1766400000.600:106): arch=c000003e syscall=0 success=yes exit=0 auid=4294967295 uid=64101 gid=64100 comm="niobiumm" exe="/niobiumm"
+type=SECCOMP msg=audit(1766400000.700:107): auid=4294967295 uid=64101 gid=64100 ses=4294967295 subj=unconfined pid=4242 comm="niobiumm" exe="/niobiumm" sig=0 arch=c000003e syscall=232 compat=0 ip=0x4a3b2c code=0x7ffc0000
+type=SECCOMP msg=audit(1797916260.827:1077): auid=4294967295 uid=64101 gid=64100 ses=4294967295 subj=unconfined pid=15719 comm="runc:[2:INIT]" exe="/runc" sig=0 arch=c000003e syscall=1 compat=0 ip=0x55eb842aba6e code=0x7ffc0000AUID="unset" UID="unknown(64101)" GID="unknown(64100)" ARCH=x86_64 SYSCALL=write

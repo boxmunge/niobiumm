@@ -1,0 +1,350 @@
+//! `grant_type=refresh_token` (contract §4.4). The client's secret is checked
+//! before the token is looked at, so a wrong secret never burns one. Then one staged
+//! transaction runs the refusals in order, the scope check, the rotation and
+//! the session touch. Signing follows the commit; if it fails, a second transaction
+//! undoes the rotation so the client can retry with the same token, or, when that cannot
+//! apply, revokes the family `not_delivered`.
+use super::claims::{self, TOKEN_TTL};
+use super::client_auth::{self, Presented};
+use super::grant::{broken, new_refresh, refresh_hash};
+use super::mint::{self, Minted};
+use super::{invalid_request, no_store_json, oauth_error, unavailable, Form, ROUTE};
+use crate::audit_origin::Origin;
+use crate::ceremony::engine::random_ulid;
+use crate::http::state::AppState;
+use crate::mw::request_id::{ClientIp, RequestId};
+use crate::realm_ctx::RealmCtx;
+use crate::session::idle_seconds;
+use crate::stage::{staged_write_with, ClaimedActor, FrontEvent, RevokeReason, Staged};
+use axum::http::StatusCode;
+use axum::response::Response;
+use nbm_store::families::{self, OFFLINE_IDLE};
+use nbm_store::members::{self, UserState};
+use nbm_store::refresh::{self, RefreshRow};
+use nbm_store::{audit, sessions, StoreError};
+use nbm_types::{ClientId, NbmError, RoleName, Ulid, UserId};
+use rusqlite::Transaction;
+use serde_json::json;
+
+const MISSING: &str = "A refresh_token grant needs refresh_token.";
+const BAD_GRANT: &str = "The refresh token is invalid, expired, revoked or already used, or \
+                         was not issued to this client.";
+const BAD_SCOPE: &str =
+    "The requested scope must include openid and may only narrow the original grant.";
+
+/// Why the transaction refused.
+enum Refusal {
+    Grant,
+    Scope,
+}
+
+/// What a committed rotation hands to signing.
+struct Granted {
+    user: UserId,
+    family_id: Ulid,
+    gid: Ulid,
+    offline: bool,
+    sid: Ulid,
+    auth_time: i64,
+    amr: Vec<String>,
+    roles: Vec<RoleName>,
+    name: Option<String>,
+    scope: String,
+}
+
+type Outcome = Result<Granted, Refusal>;
+
+/// Everything the transaction needs from the request, owned so it can move into the store's
+/// blocking pool.
+struct Ask {
+    old: [u8; 32],
+    new: [u8; 32],
+    client: ClientId,
+    allowed: Vec<RoleName>,
+    active: Vec<RoleName>,
+    scope: Option<String>,
+    epoch: Option<i64>,
+    idle: i64,
+    origin: Origin,
+}
+
+/// Runs the grant for the throttled-but-unverified credentials `p`.
+pub async fn exchange(
+    state: &AppState,
+    realm: &RealmCtx,
+    ip: &ClientIp,
+    rid: &RequestId,
+    p: &Presented,
+    form: &Form,
+) -> Response {
+    run(state, realm, ip, rid, p, form)
+        .await
+        .unwrap_or_else(|r| r)
+}
+
+fn invalid_grant() -> Response {
+    oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", BAD_GRANT)
+}
+
+async fn run(
+    state: &AppState,
+    realm: &RealmCtx,
+    ip: &ClientIp,
+    rid: &RequestId,
+    p: &Presented,
+    form: &Form,
+) -> Result<Response, Response> {
+    let down = |e: NbmError| unavailable(realm, ROUTE, &e);
+    let client = client_auth::verify(realm, ip, ROUTE, p).await?;
+    let text = form
+        .get("refresh_token")
+        .ok_or_else(|| invalid_request(MISSING))?;
+    let Some(old) = refresh_hash(text) else {
+        return Err(invalid_grant());
+    };
+    let (token, new) = new_refresh().map_err(down)?;
+    // Drawn before the rotation commits: no failure between commit and signing may skip the
+    // undo.
+    let jti = random_ulid().map_err(down)?;
+    let origin = Origin::new(realm, ip, rid);
+    let now = origin.at;
+    let ask = Ask {
+        old,
+        new,
+        client: client.client_id,
+        allowed: client.allowed_roles.clone(),
+        active: claims::active_roles(realm),
+        scope: form.get("scope").map(str::to_owned),
+        epoch: realm.restore_epoch,
+        idle: idle_seconds(realm).map_err(down)?,
+        origin,
+    };
+    let g = match staged_write_with(realm, move |tx| decide(tx, &ask))
+        .await
+        .map_err(down)?
+    {
+        Ok(g) => g,
+        Err(Refusal::Grant) => return Err(invalid_grant()),
+        Err(Refusal::Scope) => {
+            return Err(oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                BAD_SCOPE,
+            ))
+        }
+    };
+    let iss = &realm.config.realm.issuer;
+    let cid = client.client_id;
+    let id = claims::id_token(
+        iss,
+        &g.user,
+        &cid,
+        now,
+        g.auth_time,
+        &g.amr,
+        &g.sid,
+        &g.roles,
+        None,
+        g.name.as_deref(),
+    );
+    let sid = (!g.offline).then_some(&g.sid);
+    let at = claims::access_token(
+        iss,
+        &g.user,
+        &cid,
+        now,
+        &jti,
+        &g.scope,
+        g.auth_time,
+        &g.roles,
+        &g.gid,
+        sid,
+    );
+    match mint::sign_both(state, realm, id, at).await {
+        Ok(Minted {
+            id_token,
+            access_token,
+        }) => Ok(no_store_json(
+            StatusCode::OK,
+            &json!({
+                "access_token": access_token, "token_type": "Bearer", "expires_in": TOKEN_TTL,
+                "id_token": id_token, "refresh_token": token, "scope": g.scope,
+            }),
+        )),
+        Err(e) => Err(down(
+            undo(realm, old, new, g.family_id, g.gid, now, e).await,
+        )),
+    }
+}
+
+/// The new token never left the process, so the state before the request is restored.
+/// When the undo does not apply, or its write fails, the family is revoked `not_delivered` in
+/// a transaction of its own, so it never stays rotated and unrevoked. Nothing is staged.
+/// Returns the error to answer with.
+async fn undo(
+    realm: &RealmCtx,
+    old: [u8; 32],
+    new: [u8; 32],
+    family_id: Ulid,
+    gid: Ulid,
+    now: i64,
+    e: NbmError,
+) -> NbmError {
+    let failed = match realm
+        .store
+        .write(move |tx| refresh::undo_rotation(tx, &old, &new, &family_id))
+        .await
+    {
+        Ok(true) => return e,
+        Ok(false) => None,
+        Err(u) => Some(u),
+    };
+    let revoked = realm
+        .store
+        .write(move |tx| members::revoke_family(tx, &gid.to_string(), "not_delivered", now))
+        .await;
+    match (failed, revoked) {
+        (None, Ok(())) => e,
+        (Some(u), Ok(())) => broken(format!(
+            "{}; undoing the undelivered rotation failed, so its family was revoked: {}",
+            e.message, u.message
+        )),
+        (failed, Err(r)) => broken(format!(
+            "{}; the undelivered rotation was neither undone ({}) nor revoked: {}",
+            e.message,
+            failed.map_or_else(|| "not applicable".to_owned(), |u| u.message),
+            r.message
+        )),
+    }
+}
+
+/// The narrowed scope in the family's order, or `None` unless every requested value is in
+/// the family's scope and `openid` is among them. No `scope` keeps the family's.
+fn narrowed(family: &str, requested: Option<&str>) -> Option<String> {
+    let Some(req) = requested else {
+        return Some(family.to_owned());
+    };
+    let want: Vec<&str> = req.split(' ').collect();
+    let granted: Vec<&str> = family.split(' ').collect();
+    (want.contains(&"openid") && want.iter().all(|w| granted.contains(w))).then(|| {
+        let kept: Vec<&str> = granted.into_iter().filter(|g| want.contains(g)).collect();
+        kept.join(" ")
+    })
+}
+
+/// Revokes `row`'s family for `reason`: the `family.revoked` audit row (after
+/// `token.reuse_detected` for a reuse) and the staged event, both claimed by the
+/// authenticated client. The transaction commits with the refusal.
+fn revoke(
+    tx: &Transaction,
+    row: &RefreshRow,
+    reason: RevokeReason,
+    ask: &Ask,
+) -> Result<(Outcome, Vec<Staged>), StoreError> {
+    let gid = row.public_gid.to_string();
+    members::revoke_family(tx, &gid, reason.as_str(), ask.origin.at)?;
+    let entry =
+        |event: &str, details| (ask.origin).client_entry(ask.client, event, gid.clone(), details);
+    if reason == RevokeReason::Reuse {
+        audit::append(tx, &entry("token.reuse_detected", json!({})))?;
+    }
+    audit::append(
+        tx,
+        &entry("family.revoked", json!({"reason": reason.as_str()})),
+    )?;
+    let staged = Staged {
+        event: FrontEvent::FamilyRevoked {
+            gid: row.public_gid,
+            reason,
+        },
+        actor: ClaimedActor::Client(ask.client),
+    };
+    Ok((Err(Refusal::Grant), vec![staged]))
+}
+
+fn tampered(row: &RefreshRow, what: &str) -> StoreError {
+    StoreError::Tampered(format!("families row {}: {what}", row.family_id))
+}
+
+/// The rotation transaction: the refusals in order, then the scope check, then the rotation.
+fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreError> {
+    let now = ask.origin.at;
+    let refuse = |why| Ok((Err(why), Vec::new()));
+    // `find` applies no expiry, revoked or user check: those are checked below.
+    let Some(row) = refresh::find(tx, &ask.old, ask.epoch)? else {
+        return refuse(Refusal::Grant);
+    };
+    if row.client_id != ask.client {
+        if row.revoked {
+            return refuse(Refusal::Grant);
+        }
+        return revoke(tx, &row, RevokeReason::ClientMismatch, ask);
+    }
+    let expired = row.offline && (now >= row.idle_expires_at || now >= row.absolute_expires_at);
+    if row.revoked || expired {
+        return refuse(Refusal::Grant);
+    }
+    if row.used {
+        return revoke(tx, &row, RevokeReason::Reuse, ask);
+    }
+    let facts = members::user_facts(tx, &row.user_id)?;
+    let facts = facts.ok_or_else(|| tampered(&row, "its user does not exist"))?;
+    if facts.state != UserState::Active {
+        return revoke(tx, &row, RevokeReason::UserDisabled, ask);
+    }
+    // A family that names no credential row has none left to check: fail closed.
+    let credential = match row.credential_row {
+        Some(c) => refresh::credential_alive(tx, &row.user_id, c)?,
+        None => false,
+    };
+    if !credential {
+        return revoke(tx, &row, RevokeReason::CredentialRemoved, ask);
+    }
+    if !row.offline {
+        let live = sessions::live(tx, &row.session_hash, now, ask.epoch)?;
+        if !live.is_some_and(|l| l.user_id == row.user_id) {
+            return refuse(Refusal::Grant);
+        }
+    }
+    let Some(scope) = narrowed(&row.scope, ask.scope.as_deref()) else {
+        return refuse(Refusal::Scope);
+    };
+    // Purge keeps the session row while the family lives, ended or not.
+    // A purge from before that rule can have taken the row of a live offline family. Without it
+    // the ID token's `sid` is unknowable, so the family ends: it is revoked and refused,
+    // never left answering 503. The audit row is the loud record.
+    let Some(origin) = refresh::session_origin(tx, &row.session_hash)? else {
+        return revoke(tx, &row, RevokeReason::CredentialRemoved, ask);
+    };
+    let amr: Vec<String> = serde_json::from_str(&origin.amr)
+        .map_err(|_| tampered(&row, "its session's amr is not a JSON list of strings"))?;
+    let idle_until = (row.offline).then(|| {
+        now.saturating_add(OFFLINE_IDLE)
+            .min(row.absolute_expires_at)
+    });
+    if !refresh::rotate(tx, &ask.old, &ask.new, &row.family_id, now, idle_until)? {
+        // A concurrent use won: that is reuse.
+        return revoke(tx, &row, RevokeReason::Reuse, ask);
+    }
+    if !row.offline {
+        sessions::touch(tx, &row.session_hash, now, ask.idle)?;
+    }
+    let profile = scope.split(' ').any(|v| v == "profile");
+    let granted = Granted {
+        user: row.user_id,
+        family_id: row.family_id,
+        gid: row.public_gid,
+        offline: row.offline,
+        sid: origin.public_sid,
+        auth_time: origin.auth_time,
+        amr,
+        roles: families::token_roles(tx, &row.user_id, &ask.allowed, &ask.active)?,
+        name: profile.then_some(facts.display_name),
+        scope,
+    };
+    Ok((Ok(granted), Vec::new()))
+}
+
+#[cfg(test)]
+#[path = "refresh_tests.rs"]
+mod tests;

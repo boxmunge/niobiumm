@@ -1,0 +1,1 @@
+{"actor":{"id":"req-1","kind":"admin_socket"},"at":1700000004,"details":{},"event":"user.reinvited","hash":"b68473b6e13ce6d4f89143f3c0ae60202aa6a726b0c6f0e0043820a8c0f07368","jv":1,"origin":"admin","prev":"5d9bebaa662588390683444a600201826f66797cad368e40c1042f6bf5539408","realm_id":"rlm_01jf0000000000000000000000","seq":5,"subject":{"user_id":"01jf0000000000000000000010"}}

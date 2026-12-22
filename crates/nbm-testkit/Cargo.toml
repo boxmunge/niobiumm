@@ -1,0 +1,27 @@
+[package]
+name = "nbm-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish = false
+description = "Dev-only test helpers: contract schema assertions, the process harness, realm views. Only ever a dev-dependency."
+
+[dependencies]
+jsonschema = { version = "0.30", default-features = false }
+rusqlite.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+nbm-journal = { path = "../nbm-journal" }
+nbm-store = { path = "../nbm-store" }
+nbm-types.workspace = true
+base64.workspace = true
+getrandom.workspace = true
+p256.workspace = true
+
+[dev-dependencies]
+webauthn-rs.workspace = true

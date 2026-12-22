@@ -1,0 +1,26 @@
+Attaching 9 probes...
+ready
+
+
+@af[admin, 1]: 3
+@af[front, 1]: 12
+@af[front, 2]: 40
+@af[signer, 1]: 7
+
+@calls[admin, 0]: 51
+@calls[admin, 202]: 9
+@calls[admin, 41]: 3
+@calls[front, 0]: 880
+@calls[front, 232]: 410
+@calls[front, 41]: 52
+@calls[front, 56]: 4
+@calls[signer, 0]: 77
+@calls[signer, 318]: 6
+@calls[signer, 41]: 7
+
+@unknown[bogus]: 1
+@unknown[s3cr3t-example-value]: 1
+@unknown_noargs: 1
+@unknown_hc_norole: 1
+@unknown_hc[nobody]: 2
+@bad_argv_zero: 0

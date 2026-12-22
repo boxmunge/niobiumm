@@ -1,0 +1,293 @@
+//! Start-up crash recovery (spec §10 "Crash recovery", §4.3 crash safety). Before the socket
+//! is served or any realm flushed, admin finishes every `witness/<realm_id>.intent`, so the
+//! configuration, store, journal and witness agree again. The intent alone decides what
+//! happened: recovery never compares revisions to guess.
+//!
+//! **Which way an intent goes.**
+//! - An intent with lines rolls forward, in the spec's order: (1) write the target
+//!   configuration if the file differs; (2) redo the signer steps; (3) make the journal end
+//!   with exactly the recorded lines; (4) re-apply the store effects, set `journal_head` and
+//!   delete the recorded staging rows in one transaction; (5) write the witness head;
+//!   (6) remove the intent. An intent at `lines_built` rolls forward too: its configuration
+//!   file may already be written, and nothing records that it wasn't, so discarding it could
+//!   leave a configuration no journal line describes. Rolling forward an op whose reply was
+//!   lost is what the control plane already assumes (spec §10).
+//! - A rolled-forward `member.disable` or `member.reinvite` is followed by a sweep: one
+//!   ordinary journaled commit (actor `system`, no guards) that ends what the member gained
+//!   between the crash and the roll-forward (see `sweep`). Its open intent, without lines,
+//!   is resumed rather than discarded.
+//! - An intent without lines stopped before its first visible effect and is discarded: the
+//!   keys the signer made for it are deleted with `key.keep_only` and the kids of the
+//!   configuration in force.
+//! - `realm.create` without lines is decided by its commit point, `realm.created` in the
+//!   instance journal. Present: the realm journal's first commit is run from the recorded
+//!   target. Absent: `realm.drop`, then the configuration, store and witness files go.
+//! - `restore.finalise` is resumed, with or without lines (`ops::finalise::resume`), and
+//!   finished as `system`; one that ends the finalise instead (its intent removed) is
+//!   `Discarded`, or `Refused` when the journal was changed under it.
+//! - `realm.tombstone` is decided by the tombstone in the instance journal. Present: the
+//!   clean-up and `realm.drop` are repeated. Absent: the intent is dropped. The intent goes
+//!   only after `realm.drop` succeeds, so a failed drop is retried at the next start.
+//!
+//! **Store effects.** The intent records no SQL, so recovery derives each op's effects from
+//! the target configuration and the recorded admin lines, in idempotent forms:
+//! `config_copy` is rewritten from the target; `role.purged` deletes that role's
+//! assignments; `family.revoked` (recorded by an apply that removes clients, a rotation
+//! that revokes families, or a member op) revokes that family. A member op's lines redo its
+//! member changes: `user.disabled` and `user.enabled` set the state, `user.disabled` and
+//! `user.reinvited` clear the member's access, `session.ended` ends that session with the
+//! op's reason and `invite.voided` voids that invite. Rows the lines can't carry come from
+//! the intent's `rows` (hashes only): `member.reinvite` deletes exactly the passkeys it
+//! recorded (ids only, so one enrolled after the crash survives) and inserts its new bound
+//! invite, which must be bound to the user of its `user.reinvited` line. The live reinvite
+//! deletes the passkeys after the lines, as recovery does, though the effects commute. Line
+//! effects take the line's own time. They run on every roll-forward, so a store head forged
+//! by `front` can't make recovery skip a revocation. The audit record is the one
+//! effect that isn't idempotent. The rule for it: the op's store transaction committed if the
+//! intent's step is `store_committed`, or if the store's `journal_head` already equals the
+//! head of the intent's last line (that head is set in the same transaction as the effects).
+//! Only otherwise does recovery write a `system` audit record for the op.
+//!
+//! **Unfinished intents.** A recovery step that fails for an ordinary reason (the signer
+//! unreachable, a full disk, a store that won't open) leaves the intent in place and logs an
+//! error. The realm's state is derived as usual, health shows `intent_open`, and every
+//! mutating op on the realm is refused with `conflict` until [`recover_realm`] (start-up, or
+//! a later retry) finishes it. Only evidence of tampering puts a live realm in
+//! `awaiting_finalise` (its `.gen` witness renamed, spec §4.3): a store behind its witness
+//! head, or a journal whose tail differs from the recorded lines. Recovery never re-checks
+//! an op's guards: an intent with lines replays its recorded effects, and one without is
+//! discarded, so no guard can refuse a recovery. Admin still starts, and
+//! other realms serve.
+pub(crate) mod forward;
+mod lifecycle;
+mod sweep;
+
+use crate::ctx::Ctx;
+use crate::paths::Paths;
+use crate::timefmt::rfc3339;
+use nbm_journal::{read_intent, witness_gen_path, IntentRecord};
+use nbm_types::{ErrorCode, NbmError, RealmId};
+use std::path::Path;
+
+/// What recovery did with one intent.
+#[derive(Debug)]
+pub enum Outcome {
+    RolledForward,
+    Discarded,
+    /// The intent is still open and will be retried; the error says why.
+    Unresolved(NbmError),
+    /// Recovery found evidence of tampering: the realm is now `awaiting_finalise`.
+    Refused(NbmError),
+}
+
+/// Every intent found at start-up: the realm, the intent's op and what became of it.
+#[derive(Debug, Default)]
+pub struct RecoveryReport {
+    pub recovered: Vec<(RealmId, String, Outcome)>,
+}
+
+/// Why a recovery step stopped.
+pub(crate) enum Fail {
+    /// Worth retrying: the intent stays and nothing else changes.
+    Retry(NbmError),
+    /// The files contradict the intent: the realm goes to `awaiting_finalise`.
+    Tamper(NbmError),
+    /// The op ended itself and removed its intent (`restore.finalise`: a failed migration, or a store put back under it).
+    Ended(NbmError),
+}
+
+impl Fail {
+    pub(crate) fn into_error(self) -> NbmError {
+        let (Fail::Retry(e) | Fail::Tamper(e) | Fail::Ended(e)) = self;
+        e
+    }
+}
+
+impl From<NbmError> for Fail {
+    fn from(e: NbmError) -> Self {
+        Fail::Retry(e)
+    }
+}
+
+impl From<nbm_journal::JournalError> for Fail {
+    fn from(e: nbm_journal::JournalError) -> Self {
+        Fail::Retry(e.into())
+    }
+}
+
+impl From<nbm_store::StoreError> for Fail {
+    fn from(e: nbm_store::StoreError) -> Self {
+        Fail::Retry(e.into())
+    }
+}
+
+pub(crate) fn internal(message: String, fix: &str) -> NbmError {
+    NbmError::new(ErrorCode::Internal, None, message, fix)
+}
+
+/// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is
+/// logged and left alone: only root can put files in the witness directory.
+fn open_intents(witness_dir: &Path) -> Result<Vec<RealmId>, NbmError> {
+    let entries = match std::fs::read_dir(witness_dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(internal(
+                format!("{}: {e}", witness_dir.display()),
+                "Check the witness directory is mounted and readable by admin.",
+            ))
+        }
+    };
+    let mut ids = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            internal(
+                format!("{}: {e}", witness_dir.display()),
+                "Check the witness directory is mounted and readable by admin.",
+            )
+        })?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(".intent") else {
+            continue;
+        };
+        match RealmId::parse(stem) {
+            Ok(id) => ids.push(id),
+            Err(_) => eprintln!(
+                "admin: {} is not a realm's intent record; ignored",
+                entry.path().display()
+            ),
+        }
+    }
+    ids.sort();
+    Ok(ids)
+}
+
+/// Finishes every interrupted operation. Runs at start-up, before the socket is served.
+///
+/// # Errors
+/// Only when the witness directory can't be listed; each intent's own failure is reported
+/// in its [`Outcome`].
+pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
+    let dir = ctx.paths.witness_dir();
+    let ids = ctx.pool.run(move || open_intents(&dir)).await?;
+    let mut report = RecoveryReport::default();
+    for id in ids {
+        if let Some((op, outcome)) = recover_realm(ctx, id).await {
+            report.recovered.push((id, op, outcome));
+        }
+    }
+    Ok(report)
+}
+
+/// Finishes the realm's interrupted operation, if it has one, under the configuration lock
+/// and the realm's lock. Safe to call again whenever an earlier attempt was `Unresolved`.
+/// Returns the intent's op and the outcome; `None` when there was no intent.
+pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> {
+    let _config = ctx.config_lock.lock().await;
+    let _realm = ctx.locks.lock(&id).await;
+    let (op, done) = recover_one(ctx, id).await?;
+    let outcome = match done {
+        Ok(o) => o,
+        Err(Fail::Retry(e)) => {
+            eprintln!(
+                "admin: the interrupted {op} of {id} is not finished yet; its mutating ops are refused until a retry finishes it: {} ({})",
+                e.message, e.fix
+            );
+            return Some((op, Outcome::Unresolved(e)));
+        }
+        Err(Fail::Tamper(e)) => {
+            refuse(ctx, &id, &op, &e).await;
+            return Some((op, Outcome::Refused(e)));
+        }
+        Err(Fail::Ended(e)) => {
+            eprintln!(
+                "admin: the interrupted {op} of {id} was ended: {} ({})",
+                e.message, e.fix
+            );
+            Outcome::Discarded
+        }
+    };
+    let (paths, realms) = (ctx.paths.clone(), ctx.realms.all().0);
+    ctx.pool
+        .run(move || crate::registry::rebuild_logged(&paths, &realms))
+        .await;
+    Some((op, outcome))
+}
+
+async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, Fail>)> {
+    let dir = ctx.paths.witness_dir();
+    let rec: IntentRecord = match ctx.pool.run(move || read_intent(&dir, &id)).await {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return None,
+        Err(e) => return Some(("unknown".into(), Err(Fail::Retry(e.into())))),
+    };
+    let op = rec.op.clone();
+    let (realms, too_new) = ctx.realms.all();
+    let tombstoned = ctx.realms.tombstoned(&id);
+    let (false, Some(tombstoned)) = (too_new, tombstoned) else {
+        let e = NbmError::new(
+            ErrorCode::RealmNotReady,
+            None,
+            "The instance journal was written by a newer version, so no intent can be finished.",
+            "Run the newer version of the identity service.",
+        );
+        return Some((op, Err(Fail::Retry(e))));
+    };
+    let live = realms.contains_key(&id);
+    let done = match (op.as_str(), rec.lines.is_empty()) {
+        // Never `roll_forward` (its rollback guard) or `discard` (its keep_only).
+        ("restore.finalise", _) if live => crate::ops::finalise::resume(ctx, id, rec).await,
+        ("realm.tombstone", _) => lifecycle::tombstone(ctx, id, tombstoned).await,
+        ("realm.create", true) => lifecycle::create(ctx, id, rec, live).await,
+        (_, false) if live => forward::roll_forward(ctx, id, rec).await,
+        (o, true) if live && sweep::is_sweep(o) => sweep::resume(ctx, id, rec)
+            .await
+            .map(|()| Outcome::RolledForward),
+        (_, true) if live => lifecycle::discard(ctx, id).await,
+        _ => Err(Fail::Retry(internal(
+            format!("{id} is not a live realm, yet it has an interrupted {op}"),
+            "Inspect the realm's witness files; restore the realm or remove the intent record by hand.",
+        ))),
+    };
+    Some((op, done))
+}
+
+/// Logs the evidence and, for a live realm, takes it to `awaiting_finalise`.
+async fn refuse(ctx: &Ctx, id: &RealmId, op: &str, e: &NbmError) {
+    eprintln!(
+        "admin: the interrupted {op} of {id} contradicts the realm's files; the realm goes to awaiting finalise: {} ({})",
+        e.message, e.fix
+    );
+    if !ctx.realms.all().0.contains_key(id) {
+        return;
+    }
+    let (paths, id, now) = (ctx.paths.clone(), *id, ctx.clock.now());
+    if let Err(e) = ctx.pool.run(move || refuse_gen(&paths, &id, now)).await {
+        eprintln!("admin: {id} could not be put in awaiting finalise: {e}");
+    }
+}
+
+/// Renames `<realm_id>.gen` to `<realm_id>.gen.refused-<UTC stamp>` (spec §4.3): every
+/// process then sees a missing witness, and only `restore.finalise` brings the realm back.
+/// Returns whether a witness was there to rename (`false`: already refused).
+pub(crate) fn refuse_gen(paths: &Paths, id: &RealmId, now: i64) -> Result<bool, NbmError> {
+    let dir = paths.witness_dir();
+    let from = witness_gen_path(&dir, id);
+    let stamp = rfc3339(now)?.replace(['-', ':'], "");
+    let to = from.with_file_name(format!("{id}.gen.refused-{stamp}"));
+    let io = |p: &Path, e: std::io::Error| {
+        internal(
+            format!("{}: {e}", p.display()),
+            "Check the witness directory permissions.",
+        )
+    };
+    match std::fs::rename(&from, &to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(io(&from, e)),
+    }
+    std::fs::File::open(&dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(&dir, e))?;
+    Ok(true)
+}

@@ -1,0 +1,150 @@
+# Reference deployment of the three niobiumm containers.
+# Required: NBM_IMAGE (image reference, pinned by digest), NBM_MOUNT_ROOT
+# (host directory prepared by prepare-mounts.sh) and NBM_SECCOMP_DIR (absolute path
+# of the directory holding the per-role seccomp profiles, deploy/seccomp in the repo).
+# The profiles are measured on amd64 only. On arm64, add compose.runtime-default-seccomp.yaml,
+# which runs Docker's runtime default profile instead (TODO: measure arm64).
+# mem_limit and pids_limit are the recommended values of contract §2.5
+# (contract/v2/resource-budget.json): each role's thread count is fixed in the binary,
+# not taken from the host's CPU count. Unit tests hold the three in step.
+
+x-hardening: &hardening
+  image: ${NBM_IMAGE:?set NBM_IMAGE to the image reference}
+  read_only: true
+  cap_drop: [ALL]
+  restart: "no"
+
+services:
+  signer:
+    <<: *hardening
+    command: ["signer"]
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?set NBM_SECCOMP_DIR to the absolute seccomp profile directory}/signer.json"]
+    user: "64102:64102"
+    group_add: ["64100"]
+    network_mode: none
+    mem_limit: 32m
+    pids_limit: 16
+    volumes:
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/keys
+        target: /var/lib/niobiumm/keys
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/run/niobiumm/signer
+        target: /run/niobiumm/signer
+        read_only: false
+        bind: { create_host_path: false }
+    healthcheck:
+      test: ["CMD", "/niobiumm", "healthcheck", "signer"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 40s
+      start_interval: 1s
+
+  admin:
+    <<: *hardening
+    command: ["admin"]
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?set NBM_SECCOMP_DIR to the absolute seccomp profile directory}/admin.json"]
+    user: "64103:64100"
+    network_mode: none
+    # SQLite's heap is capped at 48 MiB inside this (crates/niobiumm/src/heap.rs).
+    mem_limit: 64m
+    pids_limit: 32
+    depends_on:
+      signer: { condition: service_healthy }
+    volumes:
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/data
+        target: /var/lib/niobiumm/data
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/config
+        target: /var/lib/niobiumm/config
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/journal
+        target: /var/lib/niobiumm/journal
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/witness
+        target: /var/lib/niobiumm/witness
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/export
+        target: /var/lib/niobiumm/export
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/run/niobiumm/signer
+        target: /run/niobiumm/signer
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/run/niobiumm/admin
+        target: /run/niobiumm/admin
+        read_only: false
+        bind: { create_host_path: false }
+    healthcheck:
+      test: ["CMD", "/niobiumm", "healthcheck", "admin"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 40s
+      start_interval: 1s
+
+  front:
+    <<: *hardening
+    command: ["front"]
+    security_opt: ["no-new-privileges:true", "seccomp=${NBM_SECCOMP_DIR:?set NBM_SECCOMP_DIR to the absolute seccomp profile directory}/front.json"]
+    user: "64101:64100"
+    networks: [ingress]
+    # SQLite's heap is capped at 64 MiB inside this (crates/niobiumm/src/heap.rs).
+    mem_limit: 96m
+    pids_limit: 64
+    depends_on:
+      signer: { condition: service_healthy }
+      admin: { condition: service_healthy }
+    volumes:
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/data
+        target: /var/lib/niobiumm/data
+        read_only: false
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/config
+        target: /var/lib/niobiumm/config
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/var/lib/niobiumm/witness
+        target: /var/lib/niobiumm/witness
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/run/niobiumm/signer
+        target: /run/niobiumm/signer
+        read_only: true
+        bind: { create_host_path: false }
+      - type: bind
+        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/etc/niobiumm/proxy-token
+        target: /etc/niobiumm/proxy-token
+        read_only: true
+        bind: { create_host_path: false }
+    healthcheck:
+      test: ["CMD", "/niobiumm", "healthcheck", "front"]
+      interval: 10s
+      timeout: 6s
+      retries: 3
+      start_period: 40s
+      start_interval: 1s
+
+networks:
+  ingress:
+    name: boxmunge-idp-ingress
+    internal: true

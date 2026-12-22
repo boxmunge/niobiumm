@@ -1,0 +1,1 @@
+{"v": 1, "id": "req-4", "op": "invite.create", "actor": "ops@example.com", "args": {"realm": "acme", "roles": ["member"], "ttl_seconds": 86400}}

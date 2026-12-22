@@ -1,0 +1,32 @@
+[
+  {
+    "test-name": "oidcc-scope-email",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "contract v2 \u00a74.2 and \u00a74.5: scopes_supported is openid, profile, offline_access; no email claim is issued"
+  },
+  {
+    "test-name": "oidcc-scope-address",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "contract v2 \u00a74.2 and \u00a74.5: scopes_supported is openid, profile, offline_access; no address claim is issued"
+  },
+  {
+    "test-name": "oidcc-scope-phone",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "contract v2 \u00a74.2 and \u00a74.5: scopes_supported is openid, profile, offline_access; no phone claim is issued"
+  },
+  {
+    "test-name": "oidcc-scope-all",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "contract v2 \u00a74.2 and \u00a74.5: scopes_supported is openid, profile, offline_access; no email, address or phone claim is issued"
+  },
+  {
+    "test-name": "oidcc-idtoken-unsigned",
+    "variant": "*",
+    "configuration-filename": "*",
+    "comment": "contract v2 \u00a74.2 and \u00a74.5: id_token_signing_alg_values_supported is [\"ES256\"]; unsigned ID tokens do not exist"
+  }
+]

@@ -1,0 +1,109 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+use super::*;
+use crate::http::test_env::{Env, AUTH, GATE};
+use nbm_store::RegistryState;
+
+fn host(s: &str) -> Host {
+    Host::parse(s).unwrap()
+}
+
+#[tokio::test]
+async fn resolve_ready_realm_has_ctx() {
+    let env = Env::new();
+    let (state, _) = env.state();
+    let ctx = resolve(&state, &host(GATE), None).await.unwrap();
+    assert_eq!(ctx.state, RealmState::Ready);
+    assert_eq!(ctx.host.as_str(), GATE);
+    assert_eq!(ctx.slug.as_str(), "shop");
+    let realm = ctx.realm.expect("a ready realm has a ctx");
+    assert_eq!(
+        realm.host.as_str(),
+        AUTH,
+        "the realm ctx names the auth host"
+    );
+    assert_eq!(realm.realm_id, env.id);
+}
+
+#[tokio::test]
+async fn resolve_unknown_host() {
+    let env = Env::new();
+    let (state, _) = env.state();
+    for h in [AUTH, "other.example.com"] {
+        let e = resolve(&state, &host(h), None).await.err().unwrap();
+        assert_eq!(e, Unresolved::UnknownHost, "{h}");
+    }
+}
+
+#[tokio::test]
+async fn resolve_awaiting_finalise_has_no_ctx() {
+    let env = Env::new();
+    let mut reg = nbm_store::Registry::build(std::slice::from_ref(&env.config), &[]).unwrap();
+    for e in reg.slugs.values_mut() {
+        e.state = RegistryState::AwaitingFinalise;
+    }
+    nbm_store::write_registry(&env.paths.config_dir(), &reg).unwrap();
+    let (state, _) = env.state();
+    let ctx = resolve(&state, &host(GATE), None).await.unwrap();
+    assert_eq!(ctx.state, RealmState::Maintenance);
+    assert!(ctx.realm.is_none());
+    assert!(ctx.config.is_some());
+}
+
+#[tokio::test]
+async fn resolve_missing_config_has_no_ctx() {
+    let env = Env::new();
+    std::fs::remove_file(env.paths.config(&env.id)).unwrap();
+    let (state, _) = env.state();
+    let ctx = resolve(&state, &host(GATE), None).await.unwrap();
+    assert!(ctx.config.is_none());
+    assert!(ctx.realm.is_none());
+}
+
+#[tokio::test]
+async fn resolve_registry_config_disagreement_is_unavailable() {
+    let env = Env::new();
+    let mut cfg = env.config.clone();
+    cfg.gate_routes.clear();
+    nbm_store::write_config(&env.paths.config_dir(), &cfg).unwrap();
+    let (state, cap) = env.state();
+    let e = resolve(&state, &host(GATE), None).await.err().unwrap();
+    assert_eq!(e, Unresolved::Unavailable);
+    assert_eq!(cap.lines()[0]["event"], "registry_disagrees");
+}
+
+#[tokio::test]
+async fn resolve_cross_checks_the_registry_against_the_configuration() {
+    let env = Env::new();
+    env.registry_with_auth("elsewhere.example.com");
+    let (state, cap) = env.state();
+    let e = resolve(&state, &host(GATE), None).await.err().unwrap();
+    assert_eq!(e, Unresolved::Unavailable);
+    let line = &cap.lines()[0];
+    assert_eq!(line["event"], "registry_disagrees");
+    assert!(line["msg"].as_str().unwrap().contains("auth_host"));
+}
+
+#[tokio::test]
+async fn resolve_store_not_ready_is_maintenance() {
+    let env = Env::new();
+    std::fs::remove_file(nbm_store::witness::witness_gen_path(
+        &env.paths.witness_dir(),
+        &env.id,
+    ))
+    .unwrap();
+    let (state, _) = env.state();
+    let ctx = resolve(&state, &host(GATE), None).await.unwrap();
+    assert_eq!(ctx.state, RealmState::Maintenance);
+    assert!(ctx.realm.is_none());
+}
+
+#[tokio::test]
+async fn resolve_missing_store_file_is_maintenance() {
+    // `RealmStores::get` has no error path today: a missing or unreadable store is a state.
+    let env = Env::new();
+    std::fs::remove_file(env.paths.store(&env.id)).unwrap();
+    let (state, _) = env.state();
+    let ctx = resolve(&state, &host(GATE), None).await.unwrap();
+    assert_eq!(ctx.state, RealmState::Maintenance);
+    assert!(ctx.realm.is_none());
+}

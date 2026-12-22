@@ -1,0 +1,4 @@
+# Files whose content may contain the previous project name or its shorthand, which
+# scripts/check-old-names.sh otherwise refuses. One per line: `<path>  # <why>`.
+# Keep this empty: rename instead. An entry needs a reason no rename can fix (for example
+# random bytes in a fixture that happen to spell the shorthand).

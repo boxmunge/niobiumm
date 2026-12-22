@@ -1,0 +1,49 @@
+# The conformance suite's own services (mongodb, server, nginx) as the suite's docker-compose.yml
+# defines them, but from images pinned by digest instead of built, plus Caddy standing in for
+# the production reverse proxy in front of the box (contract §3). Driven by run.sh, which sets
+# SUITE_DIR, NBM_PROXY_TOKEN and WORK. Dependabot watches the pins (.github/dependabot.yml).
+name: nbm-conformance
+services:
+  mongodb:
+    image: mongo:6.0.13@sha256:b415b12f638e2685d06c58ab7fb5943577c50fadec6d9340ef67d21aeac72070
+  server:
+    image: eclipse-temurin:21@sha256:a23dfdaf46f0fed2a5332565fe504fc02cfe0149ca68f6a58722ab96020cf68d
+    depends_on: [mongodb]
+    volumes:
+      - ${SUITE_DIR:?}/target:/server:ro
+    # The suite is served on 443: a registered redirect URI has no port (contract schema).
+    command:
+      - java
+      - -Djdk.tls.maxHandshakeMessageSize=65536
+      - -Dspring.mongodb.uri=mongodb://mongodb:27017/test_suite
+      - -Dfintechlabs.base_url=https://localhost.emobix.co.uk
+      - -Dfintechlabs.base_mtls_url=https://localhost.emobix.co.uk:8444
+      - -jar
+      - /server/fapi-test-suite.jar
+      - --fintechlabs.base_http_url=http://localhost.emobix.co.uk:8080
+      - --fintechlabs.devmode=true
+  nginx:
+    image: nginx:1.31.9@sha256:84f7876d21d154885f99554d7ae325d8c2213f9169726ea7ab60642f2573a787
+    depends_on: [server]
+    ports:
+      - "443:443"
+    volumes:
+      - ${WORK:?}/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ${WORK:?}/certs/tls.crt:/etc/ssl/certs/nginx-selfsigned.crt:ro
+      - ${WORK:?}/certs/tls.key:/etc/ssl/private/nginx-selfsigned.key:ro
+    networks:
+      default:
+        # The suite's own browser and back channel reach it by its public name.
+        aliases: [localhost.emobix.co.uk]
+  caddy:
+    image: caddy:2.11.2@sha256:25cdc846626b62d05f6b633b9b40c2c9f6ef89b515dc76133cefd920f7dbe562
+    environment:
+      NBM_PROXY_TOKEN: ${NBM_PROXY_TOKEN:?}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    # The box's relay listens on the runner's port 7441 (conformance_box.rs).
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    networks:
+      default:
+        aliases: [auth.example.com]

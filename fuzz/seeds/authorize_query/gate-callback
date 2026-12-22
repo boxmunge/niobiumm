@@ -1,0 +1,1 @@
+response_type=code&client_id=cl_01jf0000000000000000000003&redirect_uri=https%3A%2F%2Fsite.example.com%2F__boxmunge%2Fgate%2Fcallback&scope=openid&state=st-1&nonce=n-1&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256

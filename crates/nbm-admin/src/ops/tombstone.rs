@@ -1,0 +1,200 @@
+//! `realm.tombstone` (contract §6.9, spec §10 "Tombstoning"). The tombstone in
+//! `instance.jsonl` is the commit point; everything after it is clean-up that start-up
+//! recovery repeats if admin stops part-way. The realm journal is kept.
+use super::apply::Requester;
+use super::commit_op::{write_open_intent, OpenIntent};
+use super::realm_op::{hold, no_open_intent};
+use crate::ctx::Ctx;
+use crate::envelope::{parse_args, Request};
+use crate::fault_point;
+use crate::paths::Paths;
+use crate::timefmt::rfc3339;
+use nbm_journal::{remove_intent, witness_gen_path, witness_head_path, Actor, ZERO_HASH};
+use nbm_proto::SignerRequest;
+use nbm_store::{assets, open_store, Head, OpenMode};
+use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    realm: RealmSlug,
+    confirm: RealmSlug,
+}
+
+pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
+    let a: Args = parse_args(&req.args)?;
+    if a.confirm != a.realm {
+        return Err(NbmError::new(
+            ErrorCode::InvalidValue,
+            Some("/args/confirm".into()),
+            format!("`confirm` is `{}`, not `{}`.", a.confirm, a.realm),
+            "Repeat the realm name in `confirm` to tombstone it; this can't be undone.",
+        ));
+    }
+    let held = hold(ctx, &a.realm).await?;
+    let (id, paths) = (held.id, ctx.paths.clone());
+    let who = Requester {
+        actor: req.actor.clone(),
+        request_id: req.id.clone(),
+        system: false,
+    };
+    let now = ctx.clock.now();
+    let (p, args) = (paths.clone(), req.args.clone());
+    ctx.pool
+        .run(move || -> Result<(), NbmError> {
+            no_open_intent(&p, &id, &id.to_string())?;
+            // Placeholder: a tombstone commits no realm journal lines, so there is no
+            // real `head_before`; recovery must not read this seq-0 head as one.
+            let genesis = Head {
+                seq: 0,
+                hash: ZERO_HASH,
+            };
+            let intent = OpenIntent {
+                op: "realm.tombstone",
+                args: &args,
+                target: None,
+                head_before: genesis,
+                kids: Vec::new(),
+                step: "intent",
+            };
+            write_open_intent(&p, &id, intent)
+        })
+        .await?;
+    fault_point!("tombstone.intent");
+    if let Err(e) = ctx
+        .realms
+        .append_tombstoned(now, &Actor::Socket(&who.actor), &id)
+    {
+        let p = paths.clone();
+        let removed = ctx
+            .pool
+            .run(move || remove_intent(&p.witness_dir(), &id))
+            .await;
+        if let Err(re) = removed {
+            eprintln!("admin: the intent of the refused tombstone of {id} was not removed: {re}");
+        }
+        return Err(e);
+    }
+    fault_point!("tombstone.commit");
+    let p = paths.clone();
+    ctx.pool.run(move || clean_up(&p, &id, now)).await?;
+    ctx.signer
+        .call(SignerRequest::RealmDrop { realm_id: id })
+        .await
+        .map_err(|e| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!(
+                    "The realm was tombstoned, but the signer could not drop its keys: {}",
+                    e.message
+                ),
+                "Restart admin: start-up recovery repeats the clean-up.",
+            )
+        })?;
+    fault_point!("tombstone.signer");
+    // The intent goes last: while it exists, recovery knows the clean-up (the drop
+    // included) isn't finished.
+    let p = paths.clone();
+    ctx.pool
+        .run(move || remove_intent(&p.witness_dir(), &id))
+        .await
+        .map_err(|e| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!(
+                    "The realm was tombstoned, but its intent record could not be removed: {e}"
+                ),
+                "Restart admin: start-up recovery repeats the clean-up.",
+            )
+        })?;
+    let mut realms = held.realms.clone();
+    realms.remove(&id);
+    crate::registry::rebuild_logged(&paths, &realms);
+    Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?}))
+}
+
+/// Ends every session, family and gate session, then deletes the store, configuration,
+/// witness files and images. Every deletion is tried; the first failure is returned.
+pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmError> {
+    // The store is about to go, so a failure to end its sessions first changes nothing
+    // anyone can observe: it is logged, and the deletion proceeds.
+    // Recovery repeats this after the store may already be gone.
+    if paths.store(id).exists() {
+        if let Err(e) = end_everything(paths, id, now) {
+            eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
+        }
+    }
+    let store = paths.store(id);
+    let witness = paths.witness_dir();
+    let files = [
+        store.clone(),
+        store.with_extension("sqlite-wal"),
+        store.with_extension("sqlite-shm"),
+        paths.config(id),
+        witness_head_path(&witness, id),
+        witness_gen_path(&witness, id),
+    ];
+    let mut first_error: Option<NbmError> = None;
+    let mut note = |e: NbmError| {
+        eprintln!("admin: clean-up of the tombstoned realm {id}: {e}");
+        first_error.get_or_insert(e);
+    };
+    for f in files {
+        match std::fs::remove_file(&f) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => note(failed(&f, &e)),
+        }
+    }
+    fault_point!("tombstone.config");
+    if let Err(e) = assets::remove_all(&paths.config_dir(), id) {
+        note(e);
+    }
+    first_error.map_or(Ok(()), |e| {
+        Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!(
+                "The realm was tombstoned, but its clean-up was incomplete: {}",
+                e.message
+            ),
+            "Restart admin: start-up recovery repeats the clean-up.",
+        ))
+    })
+}
+
+fn failed(path: &std::path::Path, e: &std::io::Error) -> NbmError {
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!("{}: {e}", path.display()),
+        "Check the directory permissions.",
+    )
+}
+
+fn end_everything(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmError> {
+    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    store.write_tx(|tx| {
+        let sq = |e| nbm_store::StoreError::Sqlite {
+            path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
+            source: e,
+        };
+        tx.execute(
+            "UPDATE sessions SET ended_at = ?1, end_reason = 'realm_tombstoned' WHERE ended_at IS NULL",
+            [now],
+        )
+        .map_err(sq)?;
+        tx.execute(
+            "UPDATE families SET revoked_at = ?1, revoke_reason = 'realm_tombstoned' WHERE revoked_at IS NULL",
+            [now],
+        )
+        .map_err(sq)?;
+        tx.execute("DELETE FROM gate_sessions", []).map_err(sq)?;
+        Ok(())
+    })?;
+    Ok(())
+}

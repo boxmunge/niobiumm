@@ -1,0 +1,183 @@
+//! Process-wide state every handler shares: paths, the MAC key, the clock, the logger, the
+//! caches and the volume limiters.
+use crate::cache::config::ConfigCache;
+use crate::cache::registry::RegistryCache;
+use crate::cache::store::RealmStores;
+use crate::cookies::MacKey;
+use crate::http::signer_health::SignerHealth;
+use crate::log::Logger;
+use crate::mw::proxy_token::ProxyToken;
+use crate::rate::VolumeLimiters;
+use crate::rate_browser::BrowserFailures;
+use crate::FrontConfig;
+use nbm_proto::SignerClient;
+use nbm_store::Pool;
+use nbm_types::paths::Paths;
+use nbm_types::{Clock, ErrorCode, NbmError};
+use std::path::PathBuf;
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Where the signer listens and the uid it must run as.
+#[derive(Debug, Clone)]
+pub struct SignerLink {
+    pub sock: PathBuf,
+    pub uid: u32,
+}
+
+impl SignerLink {
+    /// A new connection to the signer, refused unless the socket belongs to `uid`.
+    ///
+    /// # Errors
+    /// The signer is unreachable or the socket belongs to another uid.
+    pub async fn connect(&self) -> Result<SignerClient, NbmError> {
+        SignerClient::connect(&self.sock, self.uid).await
+    }
+}
+
+struct Inner {
+    paths: Paths,
+    token: ProxyToken,
+    mac: MacKey,
+    clock: Arc<dyn Clock + Send + Sync>,
+    logger: Logger,
+    configs: ConfigCache,
+    registry: RegistryCache,
+    stores: RealmStores,
+    volume: VolumeLimiters,
+    browser_failures: Arc<BrowserFailures>,
+    signer: SignerLink,
+    signer_health: SignerHealth,
+    #[cfg(any(test, feature = "test-hooks"))]
+    brand_reads: AtomicUsize,
+    #[cfg(feature = "test-hooks")]
+    conformance: crate::oidc::conformance::Conformance,
+}
+
+/// Cheap to clone; every clone shares one state.
+#[derive(Clone)]
+pub struct AppState(Arc<Inner>);
+
+impl AppState {
+    /// Resolves `--root` to its canonical form (SQLite refuses symbolic links in a store
+    /// path), loads the proxy token, generates the MAC key and builds the caches.
+    ///
+    /// # Errors
+    /// The root cannot be resolved, the proxy-token file is missing or malformed (the message
+    /// names the path), the OS gives no randomness, or the idle-close time is zero.
+    pub fn new(cfg: &FrontConfig, logger: Logger) -> Result<AppState, NbmError> {
+        let root = std::fs::canonicalize(&cfg.root).map_err(|e| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("cannot resolve --root {}: {e}", cfg.root.display()),
+                "Pass an existing directory as --root.",
+            )
+        })?;
+        let paths = Paths::new(root);
+        let token = ProxyToken::load(&paths.proxy_token())?;
+        let mac = MacKey::generate()?;
+        let stores = RealmStores::new(paths.clone(), Pool::new(), logger.clone(), cfg.idle_close)?;
+        let signer = SignerLink {
+            sock: paths.signer_sock(),
+            uid: cfg.signer_uid,
+        };
+        Ok(Self(Arc::new(Inner {
+            configs: ConfigCache::new(paths.clone(), logger.clone()),
+            registry: RegistryCache::new(paths.clone(), logger.clone()),
+            paths,
+            token,
+            mac,
+            clock: Arc::clone(&cfg.clock),
+            logger,
+            stores,
+            volume: VolumeLimiters::new(),
+            browser_failures: Arc::default(),
+            signer,
+            signer_health: SignerHealth::up_now(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            brand_reads: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
+            conformance: cfg.conformance.clone(),
+        })))
+    }
+
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn conformance(&self) -> &crate::oidc::conformance::Conformance {
+        &self.0.conformance
+    }
+
+    #[must_use]
+    pub fn paths(&self) -> &Paths {
+        &self.0.paths
+    }
+
+    pub(crate) fn proxy_token(&self) -> &ProxyToken {
+        &self.0.token
+    }
+
+    #[must_use]
+    pub fn mac(&self) -> &MacKey {
+        &self.0.mac
+    }
+
+    #[must_use]
+    pub fn clock(&self) -> &Arc<dyn Clock + Send + Sync> {
+        &self.0.clock
+    }
+
+    #[must_use]
+    pub fn logger(&self) -> &Logger {
+        &self.0.logger
+    }
+
+    #[must_use]
+    pub fn configs(&self) -> &ConfigCache {
+        &self.0.configs
+    }
+
+    #[must_use]
+    pub fn registry(&self) -> &RegistryCache {
+        &self.0.registry
+    }
+
+    #[must_use]
+    pub fn stores(&self) -> &RealmStores {
+        &self.0.stores
+    }
+
+    #[must_use]
+    pub fn browser_failures(&self) -> &Arc<BrowserFailures> {
+        &self.0.browser_failures
+    }
+
+    #[must_use]
+    pub fn volume(&self) -> &VolumeLimiters {
+        &self.0.volume
+    }
+
+    #[must_use]
+    pub fn signer(&self) -> &SignerLink {
+        &self.0.signer
+    }
+
+    /// Up at start-up: `bind` connects to the signer before serving.
+    #[must_use]
+    pub fn signer_health(&self) -> &SignerHealth {
+        &self.0.signer_health
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl AppState {
+    /// Test hook: how many brand image files were looked up on disk.
+    #[must_use]
+    pub fn brand_reads(&self) -> usize {
+        self.0.brand_reads.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn note_brand_read(&self) {
+        self.0.brand_reads.fetch_add(1, Ordering::Relaxed);
+    }
+}

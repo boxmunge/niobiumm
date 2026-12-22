@@ -1,0 +1,83 @@
+#!/usr/bin/env bpftrace
+// Counts the syscalls of every niobiumm role process, keyed by role.
+// Run: sudo bpftrace -B line scripts/seccomp/trace.bt <argv0-length> > native.bt ; stop
+// with SIGINT. <argv0-length> is the length of the binary's absolute path, which every
+// suite passes as argv[0] (CARGO_BIN_EXE_niobiumm). The binary is matched by its task
+// comm, because bpftrace's 64-byte strings would truncate the runner's absolute path.
+// Collected by scripts/seccomp/collect.sh native. Prints `ready` once attached.
+//
+// A process gets a role when an execve of the binary (comm `niobiumm`) succeeds: argv[1]
+// if it is front/signer/admin, argv[2] if argv[1] is `healthcheck`. argv is read after the
+// exec, from the new process's argument area [arg_start, arg_end), which the kernel has
+// just written: a read at execve entry fails whenever the caller's argv page is not
+// resident, as BPF cannot fault pages in. argv[1] starts <argv0-length> + 1 bytes in;
+// argv[2] follows the 12 bytes of "healthcheck\0". For privacy, an argument is read only when it
+// starts before arg_end, so nothing past argv (the environment) is ever read; missing
+// arguments are counted in @unknown_noargs / @unknown_hc_norole instead.
+// argv[0] not ending in "niobiumm" at <argv0-length>: @bad_argv_zero. Other values:
+// @unknown[argv1] or @unknown_hc[argv2] (collect.sh prints them only as lengths).
+// @role is keyed by pid (the thread-group id), which an execve keeps even when a non-leader
+// thread calls it, and is deleted when the process exits, so a reused pid starts clean.
+BEGIN {
+  printf("ready\n");
+}
+
+tracepoint:syscalls:sys_exit_execve /args->ret == 0/ {
+  delete(@role[pid]);
+  if (comm == "niobiumm") {
+    $base = curtask->mm->arg_start;
+    $end = curtask->mm->arg_end;
+    if ($1 < 9 || $base + $1 >= $end) {
+      @bad_argv_zero = count();
+    } else {
+      $tail = str(uptr($base + $1 - 9));
+      if ($tail != "niobiumm") {
+        @bad_argv_zero = count();
+      } else {
+        if ($base + $1 + 1 >= $end) {
+          @unknown_noargs = count();
+        } else {
+          $a1 = str(uptr($base + $1 + 1));
+          if ($a1 == "front" || $a1 == "signer" || $a1 == "admin") {
+            @role[pid] = $a1;
+          } else {
+            if ($a1 != "healthcheck") {
+              @unknown[$a1] = count();
+            } else {
+              if ($base + $1 + 13 >= $end) {
+                @unknown_hc_norole = count();
+              } else {
+                $a2 = str(uptr($base + $1 + 13));
+                if ($a2 == "front" || $a2 == "signer" || $a2 == "admin") {
+                  @role[pid] = $a2;
+                } else {
+                  @unknown_hc[$a2] = count();
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+tracepoint:raw_syscalls:sys_enter /@role[pid] != ""/ {
+  @calls[@role[pid], args->id] = count();
+}
+
+tracepoint:syscalls:sys_enter_socket /@role[pid] != ""/ {
+  @af[@role[pid], args->family] = count();
+}
+
+tracepoint:syscalls:sys_enter_clone /@role[pid] != "" && (args->clone_flags & 0x7E020000) != 0/ {
+  @clone_ns[@role[pid]] = count();
+}
+
+tracepoint:sched:sched_process_exit /pid == tid/ {
+  delete(@role[pid]);
+}
+
+END {
+  clear(@role);
+}

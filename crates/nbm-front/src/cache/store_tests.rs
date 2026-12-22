@@ -1,0 +1,330 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+use super::*;
+use crate::cache::fixtures::{realm, REALM_A, REALM_B};
+use crate::cache::restore::NotReadyState;
+use nbm_store::witness::{witness_gen_path, write_gen, write_head};
+use nbm_store::{create_store, Head, STORE_SCHEMA};
+use std::fs;
+
+const AWAITING: Opened = Opened::NotReady(NotReadyState::AwaitingFinalise);
+
+const GEN: [u8; 32] = [0x5a; 32];
+
+struct Env {
+    _root: tempfile::TempDir,
+    paths: Paths,
+    stores: RealmStores,
+    cap: crate::log::Captured,
+    id: RealmId,
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+fn put_gen(paths: &Paths, id: &RealmId, gen: [u8; 32]) {
+    write_gen(&paths.witness_dir(), id, gen).unwrap();
+}
+
+fn put_head(paths: &Paths, id: &RealmId, seq: u64) {
+    write_head(&paths.witness_dir(), id, Head { seq, hash: [1; 32] }).unwrap();
+}
+
+fn env_idle(idle: Duration, with_gen: bool) -> Env {
+    let root = tempfile::tempdir().unwrap();
+    let canon = root.path().canonicalize().unwrap();
+    let paths = Paths::new(canon);
+    fs::create_dir_all(paths.stores_dir()).unwrap();
+    fs::create_dir_all(paths.witness_dir()).unwrap();
+    let id = realm(REALM_A);
+    create_store(&paths.store(&id), &id, GEN).unwrap();
+    if with_gen {
+        put_gen(&paths, &id, GEN);
+    }
+    let (log, cap) = Logger::capture();
+    let stores = RealmStores::new(paths.clone(), Pool::new(), log, idle).unwrap();
+    Env {
+        _root: root,
+        paths,
+        stores,
+        cap,
+        id,
+    }
+}
+
+fn env(with_gen: bool) -> Env {
+    env_idle(Duration::from_secs(300), with_gen)
+}
+
+impl Env {
+    fn state(&self, rt: &tokio::runtime::Runtime) -> Opened {
+        rt.block_on(self.stores.get(&self.id)).unwrap().1
+    }
+
+    fn failures(&self) -> Vec<String> {
+        self.cap
+            .lines()
+            .iter()
+            .filter(|l| l["event"] == "restore_check_failed")
+            .map(|l| l["msg"].as_str().unwrap().to_owned())
+            .collect()
+    }
+}
+
+#[test]
+fn fresh_store_ready() {
+    let rt = rt();
+    let e = env(true);
+    let (store, opened) = rt.block_on(e.stores.get(&e.id)).unwrap();
+    let Opened::Ready {
+        restore_epoch,
+        rate_salt,
+    } = opened
+    else {
+        panic!("not ready: {opened:?}")
+    };
+    assert_eq!(restore_epoch, None);
+    assert_ne!(rate_salt, [0; 32]);
+    let seq: i64 = rt
+        .block_on(store.read(|tx| {
+            tx.query_row("SELECT journal_head_seq FROM meta", [], |r| r.get(0))
+                .map_err(|e| StoreError::Tampered(e.to_string()))
+        }))
+        .unwrap();
+    assert_eq!(seq, 0);
+    rt.block_on(store.write(|tx| {
+        tx.execute("UPDATE meta SET restore_epoch = 9", [])
+            .map_err(|e| StoreError::Tampered(e.to_string()))
+    }))
+    .unwrap();
+    assert!(e.failures().is_empty());
+}
+
+#[test]
+fn missing_gen_awaiting() {
+    let rt = rt();
+    let e = env(false);
+    assert_eq!(e.state(&rt), AWAITING);
+    let (store, _) = rt.block_on(e.stores.get(&e.id)).unwrap();
+    let refused = rt.block_on(store.read(|_| Ok(()))).unwrap_err();
+    assert_eq!(refused.code, nbm_types::ErrorCode::RealmNotReady);
+    let f = e.failures();
+    assert_eq!(f.len(), 1, "logged once per stamp pair: {f:?}");
+    assert!(f[0].contains("witness_missing"), "{f:?}");
+}
+
+#[test]
+fn gen_mismatch_awaiting() {
+    let rt = rt();
+    let e = env(false);
+    put_gen(&e.paths, &e.id, [0x11; 32]);
+    assert_eq!(e.state(&rt), AWAITING);
+    assert!(e.failures()[0].contains("generation_mismatch"));
+}
+
+#[test]
+fn head_behind_awaiting() {
+    let rt = rt();
+    let e = env(true);
+    put_head(&e.paths, &e.id, 1);
+    assert_eq!(e.state(&rt), AWAITING);
+    assert!(e.failures()[0].contains("head_behind"));
+}
+
+#[test]
+fn missing_head_counts_as_zero() {
+    let rt = rt();
+    let e = env(true);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+    put_head(&e.paths, &e.id, 0);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+}
+
+#[test]
+fn schema_too_new_store_too_new() {
+    let rt = rt();
+    let e = env(true);
+    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    conn.execute(
+        "UPDATE meta SET store_schema = ?1",
+        [i64::from(STORE_SCHEMA) + 1],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(e.state(&rt), Opened::NotReady(NotReadyState::StoreTooNew));
+    assert!(e.failures()[0].contains("store_too_new"));
+}
+
+#[test]
+fn unmigrated_store_is_not_ready() {
+    let rt = rt();
+    let e = env(true);
+    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    conn.execute(
+        "UPDATE meta SET store_schema = ?1",
+        [i64::from(STORE_SCHEMA) - 1],
+    )
+    .unwrap();
+    drop(conn);
+    assert_eq!(e.state(&rt), AWAITING);
+    assert!(e.failures()[0].contains("store_not_migrated"));
+    // Admin's migration changes the store, not the witness: the verdict must not stick.
+    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    conn.execute(
+        "UPDATE meta SET store_schema = ?1",
+        [i64::from(STORE_SCHEMA)],
+    )
+    .unwrap();
+    drop(conn);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+}
+
+#[test]
+fn missing_store_awaiting_without_slot() {
+    let rt = rt();
+    let e = env(true);
+    fs::remove_file(e.paths.store(&e.id)).unwrap();
+    assert_eq!(e.state(&rt), AWAITING);
+    assert_eq!(e.state(&rt), AWAITING);
+    assert_eq!(e.stores.slot_count(), 0);
+    assert_eq!(e.failures().len(), 1);
+    assert!(e.failures()[0].contains("store_missing"));
+}
+
+#[test]
+fn witness_rename_detected_without_restart() {
+    let rt = rt();
+    let e = env(true);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+    let gen = witness_gen_path(&e.paths.witness_dir(), &e.id);
+    fs::rename(&gen, gen.with_extension("gen.refused-x")).unwrap();
+    assert_eq!(e.state(&rt), AWAITING);
+    for _ in 0..20 {
+        assert_eq!(e.state(&rt), AWAITING);
+    }
+    assert_eq!(e.failures().len(), 1);
+    assert_eq!(e.stores.opens(), 1);
+}
+
+#[test]
+fn restore_checks_rerun_on_reopen() {
+    let rt = rt();
+    let e = env_idle(Duration::from_secs(1), true);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+    let closer = {
+        let _in_rt = rt.enter();
+        e.stores.spawn_idle_closer()
+    };
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(2600)).await });
+    assert!(!e.stores.is_open(&e.id), "idle connection was closed");
+    put_gen(&e.paths, &e.id, [0x22; 32]);
+    assert_eq!(e.state(&rt), AWAITING);
+    assert_eq!(e.stores.opens(), 2);
+    closer.abort();
+}
+
+#[test]
+fn concurrent_first_requests_open_once() {
+    let rt = rt();
+    let e = env(true);
+    let states: Vec<Opened> = rt.block_on(async {
+        let hs: Vec<_> = (0..16)
+            .map(|_| {
+                let s = e.stores.clone();
+                let id = e.id;
+                tokio::spawn(async move { s.get(&id).await.unwrap().1 })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for h in hs {
+            out.push(h.await.unwrap());
+        }
+        out
+    });
+    assert!(states.iter().all(Opened::is_ready), "{states:?}");
+    assert_eq!(e.stores.opens(), 1);
+}
+
+#[test]
+fn symlinked_witness_awaiting() {
+    let rt = rt();
+    let e = env(true);
+    let after = e.state(&rt);
+    assert!(after.is_ready(), "{after:?} {:?}", e.failures());
+    let gen = witness_gen_path(&e.paths.witness_dir(), &e.id);
+    let real = e.paths.witness_dir().join("elsewhere");
+    fs::rename(&gen, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &gen).unwrap();
+    assert_eq!(e.state(&rt), AWAITING);
+    assert!(
+        e.failures()[0].contains("witness_unreadable"),
+        "{:?}",
+        e.failures()
+    );
+}
+
+#[test]
+fn zero_idle_refused() {
+    let (log, _) = Logger::capture();
+    let paths = Paths::new("/nonexistent".into());
+    let err = RealmStores::new(paths, Pool::new(), log, Duration::ZERO)
+        .err()
+        .unwrap();
+    assert_eq!(err.code, nbm_types::ErrorCode::InvalidValue);
+}
+
+#[test]
+fn busy_realm_does_not_block_another_realm() {
+    let rt = rt();
+    let e = env(true);
+    let b = realm(REALM_B);
+    create_store(&e.paths.store(&b), &b, GEN).unwrap();
+    put_gen(&e.paths, &b, GEN);
+    let (a_store, _) = rt.block_on(e.stores.get(&e.id)).unwrap();
+    let (b_store, _) = rt.block_on(e.stores.get(&b)).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    rt.block_on(async {
+        // Realm A's write holds its connection until released.
+        let held = a_store.clone();
+        let writer = tokio::spawn(async move {
+            held.write(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+        while entered_rx.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // More requests than the pool has threads queue on realm A.
+        let queued: Vec<_> = (0..8)
+            .map(|_| {
+                let s = a_store.clone();
+                tokio::spawn(async move { s.read(|_| Ok(())).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let other = tokio::time::timeout(Duration::from_secs(5), b_store.read(|_| Ok(7))).await;
+        release_tx.send(()).unwrap();
+        assert_eq!(other.expect("realm B was blocked by realm A").unwrap(), 7);
+        writer.await.unwrap().unwrap();
+        for q in queued {
+            q.await.unwrap().unwrap();
+        }
+    });
+}

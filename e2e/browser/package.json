@@ -1,0 +1,12 @@
+{
+  "name": "niobiumm-browser-smoke",
+  "private": true,
+  "description": "Real-browser smoke test of the ceremony pages: headless Chromium with a virtual authenticator against the real binary.",
+  "license": "Apache-2.0",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  }
+}

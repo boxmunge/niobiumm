@@ -1,0 +1,253 @@
+//! WebAuthn ceremony rows: short-lived state bound to a browser cookie, capped per client
+//! address, per cookie and per realm.
+//!
+//! A start that finds its cookie already holding [`CAP_PER_COOKIE`] live ceremonies is not
+//! refused: the cookie's oldest unfinished ceremony is deleted in the same transaction and
+//! the new one inserted, so a user who abandons a prompt can always begin again. "Oldest" is
+//! the soonest `expires_at` (ties go to the lowest rowid); the table has no start time, and
+//! `expires_at - TTL` stands in for it. The per-address and per-realm caps refuse.
+use crate::error::StoreError;
+use crate::limits::Effective;
+use crate::members::{sql, tampered};
+use nbm_types::{InviteId, NbmError, UserId};
+use rusqlite::{params, OptionalExtension, Transaction};
+
+/// Seconds a ceremony stays live.
+pub const TTL: i64 = 300;
+/// Largest ceremony state, in bytes.
+pub const STATE_MAX: usize = 2048;
+/// Live ceremonies one pre-auth cookie may hold. Fixed; not a realm setting.
+pub const CAP_PER_COOKIE: i64 = 3;
+
+/// The open-ceremony caps. `per_ip` and `per_realm` come from the realm's limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub per_ip: i64,
+    pub per_cookie: i64,
+    pub per_realm: i64,
+}
+
+impl Caps {
+    /// The limits' defaults.
+    pub const DEFAULT: Self = Self {
+        per_ip: 200,
+        per_cookie: CAP_PER_COOKIE,
+        per_realm: 20_000,
+    };
+}
+
+impl From<&Effective> for Caps {
+    fn from(e: &Effective) -> Self {
+        Self {
+            per_ip: i64::from(e.ceremonies_per_ip),
+            per_cookie: CAP_PER_COOKIE,
+            per_realm: i64::from(e.ceremonies_per_realm),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CeremonyKind {
+    RegisterInvite,
+    RegisterAdd,
+    Authenticate,
+    Reauthenticate,
+}
+
+impl CeremonyKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RegisterInvite => "register_invite",
+            Self::RegisterAdd => "register_add",
+            Self::Authenticate => "authenticate",
+            Self::Reauthenticate => "reauthenticate",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewCeremony {
+    pub hash: [u8; 32],
+    pub kind: CeremonyKind,
+    pub bound_cookie_hash: [u8; 32],
+    pub ip_key_hash: [u8; 32],
+    pub user_id: Option<UserId>,
+    pub invite_id: Option<InviteId>,
+    pub state: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Inserted {
+    Ok,
+    /// A cap refused the start; retry after this many seconds (at least 1). `limit` is the
+    /// realm setting that was reached.
+    Capped {
+        retry_after: u64,
+        limit: &'static str,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenRow {
+    pub user_id: Option<UserId>,
+    pub invite_id: Option<InviteId>,
+    pub state: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taken {
+    Missing,
+    Expired,
+    Live(TakenRow),
+}
+
+/// Live rows and the soonest expiry among them, for one query shape. `skip` is a rowid
+/// that does not count (a row about to be evicted).
+fn live(
+    tx: &Transaction,
+    query: &str,
+    key: Option<&[u8; 32]>,
+    now: i64,
+    skip: Option<i64>,
+) -> Result<(i64, Option<i64>), StoreError> {
+    let map = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?));
+    match key {
+        Some(k) => tx.query_row(query, params![k.as_slice(), now, skip], map),
+        None => tx.query_row(query, params![now, skip], map),
+    }
+    .map_err(|e| sql(tx, e))
+}
+
+const IP_ROWS: &str = "SELECT COUNT(*), MIN(expires_at) FROM ceremonies \
+    WHERE ip_key_hash = ?1 AND expires_at > ?2 AND rowid IS NOT ?3";
+const COOKIE_ROWS: &str = "SELECT COUNT(*), MIN(expires_at) FROM ceremonies \
+    WHERE bound_cookie_hash = ?1 AND expires_at > ?2 AND rowid IS NOT ?3";
+const REALM_ROWS: &str = "SELECT COUNT(*), MIN(expires_at) FROM ceremonies \
+    WHERE expires_at > ?1 AND rowid IS NOT ?2";
+
+fn capped(soonest: Option<i64>, now: i64, limit: &'static str) -> Inserted {
+    let wait = soonest.map_or(1, |s| s.saturating_sub(now).max(1));
+    Inserted::Capped {
+        retry_after: u64::try_from(wait).unwrap_or(1),
+        limit,
+    }
+}
+
+/// Starts a ceremony, applying the caps in order: address, cookie (which evicts rather than
+/// refuses), realm.
+///
+/// # Errors
+/// `Refused` (`invalid_value` at `state`) if the state is over [`STATE_MAX`]; `Sqlite` on
+/// failure.
+pub fn insert(
+    tx: &Transaction,
+    c: &NewCeremony,
+    now: i64,
+    caps: &Caps,
+) -> Result<Inserted, StoreError> {
+    if c.state.len() > STATE_MAX {
+        return Err(StoreError::Refused(
+            NbmError::invalid(
+                format!("A ceremony's state is at most {STATE_MAX} bytes."),
+                "Report this: the service built an oversized ceremony.",
+            )
+            .at("state"),
+        ));
+    }
+    let (n_cookie, _) = live(tx, COOKIE_ROWS, Some(&c.bound_cookie_hash), now, None)?;
+    // At the cookie cap the oldest live ceremony is replaced; its row counts as freed for
+    // the other caps, and is deleted only once they all pass.
+    let victim = if n_cookie >= caps.per_cookie {
+        tx.query_row(
+            "SELECT rowid FROM ceremonies WHERE bound_cookie_hash = ?1 AND expires_at > ?2 \
+             ORDER BY expires_at, rowid LIMIT 1",
+            params![c.bound_cookie_hash.as_slice(), now],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(|e| sql(tx, e))?
+    } else {
+        None
+    };
+    let (n, soonest) = live(tx, IP_ROWS, Some(&c.ip_key_hash), now, victim)?;
+    if n >= caps.per_ip {
+        return Ok(capped(soonest, now, "ceremonies_per_ip"));
+    }
+    let (n_realm, soonest) = live(tx, REALM_ROWS, None, now, victim)?;
+    if n_realm >= caps.per_realm {
+        return Ok(capped(soonest, now, "ceremonies_per_realm"));
+    }
+    if let Some(row) = victim {
+        tx.execute("DELETE FROM ceremonies WHERE rowid = ?1", [row])
+            .map_err(|e| sql(tx, e))?;
+    }
+    tx.execute(
+        "INSERT INTO ceremonies (ceremony_hash, kind, bound_cookie_hash, ip_key_hash, user_id, \
+         invite_id, state_blob, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            c.hash.as_slice(),
+            c.kind.as_str(),
+            c.bound_cookie_hash.as_slice(),
+            c.ip_key_hash.as_slice(),
+            c.user_id.map(|u| u.to_string()),
+            c.invite_id.map(|i| i.to_string()),
+            c.state,
+            now.saturating_add(TTL),
+        ],
+    )
+    .map_err(|e| sql(tx, e))?;
+    Ok(Inserted::Ok)
+}
+
+/// Consumes a ceremony: it is deleted whether or not it is still usable. A row past its
+/// expiry, or started before `restore_epoch`, is `Expired`.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if the row's ids do not parse.
+pub fn take(
+    tx: &Transaction,
+    hash: &[u8; 32],
+    bound_cookie_hash: &[u8; 32],
+    kind: CeremonyKind,
+    now: i64,
+    restore_epoch: Option<i64>,
+) -> Result<Taken, StoreError> {
+    let raw = tx
+        .query_row(
+            "DELETE FROM ceremonies WHERE ceremony_hash = ?1 AND bound_cookie_hash = ?2 \
+             AND kind = ?3 RETURNING user_id, invite_id, state_blob, expires_at",
+            params![hash.as_slice(), bound_cookie_hash.as_slice(), kind.as_str()],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| sql(tx, e))?;
+    let Some((user, invite, state, expires_at)) = raw else {
+        return Ok(Taken::Missing);
+    };
+    let started = expires_at.saturating_sub(TTL);
+    if expires_at <= now || restore_epoch.is_some_and(|e| started < e) {
+        return Ok(Taken::Expired);
+    }
+    let bad = |what: &str| tampered("ceremonies", &hex(hash), what);
+    Ok(Taken::Live(TakenRow {
+        user_id: user
+            .map(|s| UserId::parse(&s).map_err(|_| bad("a user id does not parse")))
+            .transpose()?,
+        invite_id: invite
+            .map(|s| InviteId::parse(&s).map_err(|_| bad("an invite id does not parse")))
+            .transpose()?,
+        state,
+    }))
+}
+
+fn hex(h: &[u8; 32]) -> String {
+    h.iter().map(|b| format!("{b:02x}")).collect()
+}

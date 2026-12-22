@@ -1,0 +1,16 @@
+# Docker's runtime default seccomp profile instead of the per-role allowlists, applied after
+# compose.yaml:
+#   docker compose -f compose.yaml -f compose.runtime-default-seccomp.yaml ...
+# Use it on arm64: the per-role allowlists in deploy/seccomp are measured on amd64 only and
+# would stop every role at start-up there (TODO: measure arm64). The runtime default
+# is contract §2.2's floor. compose.yaml still needs NBM_SECCOMP_DIR set to an absolute
+# path, because it interpolates it before this file replaces the option.
+# The container proofs (proofs.yml) also run under it: their demo actions are not
+# part of the measured profiles.
+services:
+  signer:
+    security_opt: !override ["no-new-privileges:true"]
+  admin:
+    security_opt: !override ["no-new-privileges:true"]
+  front:
+    security_opt: !override ["no-new-privileges:true"]

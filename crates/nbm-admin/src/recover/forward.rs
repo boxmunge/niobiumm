@@ -1,0 +1,337 @@
+//! Rolling an intent with lines forward (spec §10 roll-forward steps 1-6).
+//!
+//! What each op's roll-forward re-applies (all idempotent; see the module doc of `recover`
+//! for the audit rule):
+//!
+//! | op                | config file | signer steps                    | store effects |
+//! |-------------------|-------------|---------------------------------|---------------|
+//! | `realm.create`    | target      | activate active, keep unretired | `config_copy` |
+//! | `realm.apply`     | target      | none                            | `config_copy`; per `family.revoked`: revoke that family |
+//! | `realm.prune`     | target      | none                            | `config_copy`; per `role.purged`: delete its assignments |
+//! | `client.rotate`   | target      | none                            | `config_copy`; per `family.revoked`: revoke that family |
+//! | `keys.rotate`     | target      | activate active, keep unretired | `config_copy` |
+//! | `flush`           | none        | none                            | none (front's effects are already stored) |
+//! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it |
+//! | `member.enable`   | none        | none                            | `user.enabled`: state active |
+//! | `member.reinvite` | none        | none                            | `user.reinvited`: access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it; then the passkeys in `rows.credential_ids` deleted and `rows.invite` inserted |
+//! | `export.snapshot` | none        | none                            | none (`snapshot.taken` is detection-only) |
+//!
+//! After a `member.disable` or `member.reinvite` (and their sweeps' own `user.holdings_ended`
+//! audit), recovery runs the sweep follow-up commit (see `sweep`).
+//!
+//! Line effects take their times from the recorded lines, not the recovery clock. Every
+//! roll-forward then sets `journal_head` to the last recorded line and deletes the recorded
+//! staging rows in the same transaction.
+//!
+//! Recovery never re-checks an op's guards: once the lines are recorded, the intent decides,
+//! so a member whose state changed since (another admin demoted, say) doesn't stop the
+//! replay. A failure in the store transaction (including a row recovery can't apply) is
+//! retried like any other; only the rollback guard and a differing journal tail are tamper.
+use super::{internal, Fail, Outcome};
+use crate::ctx::Ctx;
+use crate::ops::commit_op::write_config_copy;
+use crate::ops::member_effects::{
+    recover_line, recover_rows, subject_str, DISABLE_SWEEP, REINVITE_SWEEP,
+};
+use crate::paths::Paths;
+use nbm_journal::{
+    read_head, remove_intent, witness_intent_path, write_head, write_intent, Event, IntentRecord,
+    JournalFile, JournalLine, Origin,
+};
+use nbm_proto::SignerRequest;
+use nbm_store::audit::{append, AuditEntry};
+use nbm_store::{
+    meta, open_store, outbox, read_config, write_config, Head, KeyState, OpenMode, RealmConfig,
+    StoreError,
+};
+use nbm_types::{NbmError, RealmId};
+use rusqlite::Transaction;
+use serde_json::json;
+use std::sync::Arc;
+
+/// The ops whose roll-forward redoes signer steps: their configuration's key set is what
+/// the signer must hold.
+const SIGNER_OPS: [&str; 2] = ["keys.rotate", "realm.create"];
+
+/// The audit event an op records with its change.
+fn audit_event(op: &str) -> Option<&'static str> {
+    match op {
+        "realm.apply" | "realm.create" => Some("realm.applied"),
+        "realm.prune" => Some("role.purged"),
+        "client.rotate" => Some("client.secret_rotated"),
+        "keys.rotate" => Some("keys.rotated"),
+        "member.disable" => Some("user.disabled"),
+        "member.enable" => Some("user.enabled"),
+        "member.reinvite" => Some("user.reinvited"),
+        DISABLE_SWEEP | REINVITE_SWEEP => Some("user.holdings_ended"),
+        _ => None,
+    }
+}
+
+/// The recorded target configuration, which must belong to the realm.
+///
+/// # Errors
+/// `internal` when it doesn't parse or names another realm.
+pub(crate) fn target_config(
+    id: &RealmId,
+    rec: &IntentRecord,
+) -> Result<Option<RealmConfig>, NbmError> {
+    let Some(v) = &rec.target_config else {
+        return Ok(None);
+    };
+    let cfg: RealmConfig = serde_json::from_value(v.clone()).map_err(|e| {
+        internal(
+            format!("the intent's target configuration of {id} doesn't parse: {e}"),
+            "Report this: admin wrote an intent it can't read back.",
+        )
+    })?;
+    if cfg.realm.realm_id != *id {
+        return Err(internal(
+            format!(
+                "the intent of {id} holds the configuration of {}",
+                cfg.realm.realm_id
+            ),
+            "Inspect the witness directory; an intent record was moved between realms.",
+        ));
+    }
+    Ok(Some(cfg))
+}
+
+/// Step 1: writes the target configuration unless the file already holds it.
+pub(crate) fn write_config_if_differs(paths: &Paths, cfg: &RealmConfig) -> Result<(), NbmError> {
+    let id = cfg.realm.realm_id;
+    if read_config(&paths.config(&id), &id).is_ok_and(|c| c == *cfg) {
+        return Ok(());
+    }
+    write_config(&paths.config_dir(), cfg).map_err(|e| {
+        internal(
+            format!("{}: {e}", paths.config(&id).display()),
+            "Check the config directory permissions and disk space; admin retries.",
+        )
+    })
+}
+
+/// Step 2 for a key-changing op: the configuration's active key is active in the signer, and
+/// the signer keeps only the configuration's unretired keys. Both calls are idempotent.
+pub(crate) async fn redo_keys(ctx: &Ctx, cfg: &RealmConfig) -> Result<(), NbmError> {
+    let realm_id = cfg.realm.realm_id;
+    let active = cfg
+        .keys
+        .iter()
+        .find(|k| k.state == KeyState::Active)
+        .ok_or_else(|| {
+            internal(
+                format!("the intent's target configuration of {realm_id} has no active key"),
+                "Report this: admin recorded a configuration it could not serve.",
+            )
+        })?;
+    ctx.signer
+        .call(SignerRequest::KeyActivate {
+            realm_id,
+            kid: active.kid.clone(),
+        })
+        .await?;
+    let kids = cfg
+        .keys
+        .iter()
+        .filter(|k| k.state != KeyState::Retired)
+        .map(|k| k.kid.clone())
+        .collect();
+    ctx.signer
+        .call(SignerRequest::KeyKeepOnly { realm_id, kids })
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn roll_forward(
+    ctx: &Ctx,
+    id: RealmId,
+    rec: IntentRecord,
+) -> Result<Outcome, Fail> {
+    // Before anything is written: a store behind its witness is a rollback, not a crash.
+    let paths = ctx.paths.clone();
+    ctx.pool.run(move || rollback_guard(&paths, &id)).await?;
+    let target = target_config(&id, &rec)?;
+    if let Some(cfg) = target.clone() {
+        let paths = ctx.paths.clone();
+        ctx.pool
+            .run(move || write_config_if_differs(&paths, &cfg))
+            .await?;
+    }
+    if let Some(cfg) = target
+        .as_ref()
+        .filter(|_| SIGNER_OPS.contains(&rec.op.as_str()))
+    {
+        redo_keys(ctx, cfg).await?;
+    }
+    let (paths, clock) = (ctx.paths.clone(), Arc::clone(&ctx.clock));
+    let next = ctx
+        .pool
+        .run(move || finish(&paths, &id, &rec, target.as_ref(), clock.now()))
+        .await?;
+    if let Some(next) = next {
+        super::sweep::resume(ctx, id, next).await?;
+    }
+    Ok(Outcome::RolledForward)
+}
+
+pub(crate) fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
+    StoreError::Sqlite {
+        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
+        source: e,
+    }
+}
+
+/// Refuses (as tampering) a store whose `journal_head` is behind the witness head.
+fn rollback_guard(paths: &Paths, id: &RealmId) -> Result<(), Fail> {
+    let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let witness = read_head(&paths.witness_dir(), id)?;
+    let store_head = store.read_tx(|tx| Ok(meta::get(tx)?.journal_head))?;
+    match witness.filter(|w| store_head.seq < w.seq) {
+        None => Ok(()),
+        Some(w) => Err(Fail::Tamper(internal(
+            format!(
+                "the store of {id} is behind its witness (store seq {}, witness seq {}); recovery won't paper over a rollback",
+                store_head.seq, w.seq
+            ),
+            "Restore the realm from a snapshot and run restore.finalise.",
+        ))),
+    }
+}
+
+/// Step 3: the journal ends with exactly the intent's lines; returns the last one's head. A
+/// present line that differs, or a missing one that doesn't chain on, is tampering.
+pub(crate) fn reconcile(paths: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<Head, Fail> {
+    let last = rec.lines.last().map(JournalLine::head).ok_or_else(|| {
+        internal(
+            format!("the intent of {id} has no lines to roll forward"),
+            "Report this as a bug.",
+        )
+    })?;
+    let path = paths.realm_journal(id);
+    let mut journal = JournalFile::open(&path)?;
+    journal.reconcile_tail(&rec.lines).map_err(|e| {
+        // InvalidData: a present line differs; InvalidInput: a missing line doesn't chain on.
+        let mismatch = matches!(
+            e.kind(),
+            std::io::ErrorKind::InvalidData | std::io::ErrorKind::InvalidInput
+        );
+        let e = internal(
+            format!("{}: {e}", path.display()),
+            if mismatch {
+                "Restore the realm journal from the newest off-box copy, then restore.finalise."
+            } else if e.kind() == std::io::ErrorKind::Unsupported {
+                "Run the newer version of the identity service that wrote this journal."
+            } else {
+                "Check the journal directory permissions and disk space; admin retries."
+            },
+        );
+        if mismatch {
+            Fail::Tamper(e)
+        } else {
+            Fail::Retry(e)
+        }
+    })?;
+    Ok(last)
+}
+
+/// The op's store transaction committed: it set `journal_head` to the last line's head.
+pub(crate) fn committed(tx: &Transaction, last: Head) -> Result<bool, StoreError> {
+    Ok(meta::get(tx)?.journal_head == last)
+}
+
+/// A witness file recovery couldn't write.
+pub(crate) fn witness_io(p: &std::path::Path, e: &std::io::Error) -> NbmError {
+    internal(
+        format!("{}: {e}", p.display()),
+        "Check the witness directory permissions and disk space; admin retries.",
+    )
+}
+
+/// Steps 3-6: the journal tail, the store transaction, the witness head, the intent. A
+/// member op's intent is replaced by its open sweep intent, which is returned.
+fn finish(
+    paths: &Paths,
+    id: &RealmId,
+    rec: &IntentRecord,
+    target: Option<&RealmConfig>,
+    now: i64,
+) -> Result<Option<IntentRecord>, Fail> {
+    let last = reconcile(paths, id, rec)?;
+    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let witness_dir = paths.witness_dir();
+    store.write_tx(|tx| store_effects(tx, id, rec, target, last, now))?;
+    write_head(&witness_dir, id, last).map_err(|e| witness_io(&witness_dir, &e))?;
+    let intent_path = witness_intent_path(&witness_dir, id);
+    let next = super::sweep::pending(id, rec, last)?;
+    match &next {
+        Some(sweep) => {
+            write_intent(&witness_dir, id, sweep).map_err(|e| witness_io(&intent_path, &e))?
+        }
+        None => remove_intent(&witness_dir, id).map_err(|e| witness_io(&intent_path, &e))?,
+    }
+    Ok(next)
+}
+
+/// Step 4: the op's effects (idempotent), the audit record if the original transaction
+/// never committed, the store head and the staging rows, all in one transaction.
+fn store_effects(
+    tx: &Transaction,
+    id: &RealmId,
+    rec: &IntentRecord,
+    target: Option<&RealmConfig>,
+    last: Head,
+    now: i64,
+) -> Result<(), StoreError> {
+    let committed = rec.step == "store_committed" || committed(tx, last)?;
+    if let Some(cfg) = target {
+        write_config_copy(tx, cfg, now)?;
+    }
+    let admin_lines: Vec<JournalLine> = rec
+        .lines
+        .iter()
+        .filter(|l| l.origin == Origin::Admin)
+        .cloned()
+        .collect();
+    for line in &admin_lines {
+        line_effect(tx, &rec.op, line)?;
+    }
+    recover_rows(tx, &rec.op, rec.rows.as_ref(), &admin_lines)?;
+    if let Some(event) = audit_event(&rec.op).filter(|_| !committed) {
+        let entry = AuditEntry {
+            at: now,
+            actor_kind: "system".into(),
+            actor_id: None,
+            event: event.into(),
+            target: Some(id.to_string()),
+            source_ip: None,
+            request_id: None,
+            details: json!({"recovered": rec.op, "step": rec.step, "journal_seq": last.seq}),
+        };
+        append(tx, &entry)?;
+    }
+    meta::set_journal_head(tx, last)?;
+    outbox::delete(tx, &rec.staging_ids)
+}
+
+/// The store effect an admin line stands for, if any, at the line's own time.
+fn line_effect(tx: &Transaction, op: &str, line: &JournalLine) -> Result<(), StoreError> {
+    match line.event {
+        Event::RolePurged => {
+            let role = subject_str(line, "role")?;
+            tx.execute("DELETE FROM user_roles WHERE role = ?1", [role])
+                .map_err(|e| sq(tx, e))?;
+        }
+        Event::FamilyRevoked => {
+            let (gid, reason) = (subject_str(line, "gid")?, subject_str(line, "reason")?);
+            tx.execute(
+                "UPDATE families SET revoked_at = ?1, revoke_reason = ?2 \
+                 WHERE public_gid = ?3 AND revoked_at IS NULL",
+                rusqlite::params![line.at, reason, gid],
+            )
+            .map_err(|e| sq(tx, e))?;
+        }
+        _ => recover_line(tx, op, line, line.at)?,
+    }
+    Ok(())
+}

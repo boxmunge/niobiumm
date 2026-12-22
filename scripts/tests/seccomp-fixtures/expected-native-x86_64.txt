@@ -1,0 +1,14 @@
+af admin 1
+af front 1
+af front 2
+af signer 1
+sys admin futex
+sys admin read
+sys admin socket
+sys front clone
+sys front epoll_wait
+sys front read
+sys front socket
+sys signer getrandom
+sys signer read
+sys signer socket

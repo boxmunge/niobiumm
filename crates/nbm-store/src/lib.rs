@@ -1,0 +1,59 @@
+//! Realm and member storage: schema v1, the defensive open, atomic migrations and the outbox.
+//!
+//! Every byte of a store is untrusted input to `admin` (spec §2.2), so the open path
+//! verifies the schema before anything is read from the tables.
+#![forbid(unsafe_code)]
+
+#[cfg(all(feature = "test-hooks", not(debug_assertions)))]
+compile_error!("test-hooks is for debug builds only");
+
+pub mod assets;
+pub mod audit;
+pub mod ceremonies;
+pub mod codes;
+pub mod config;
+pub mod credentials;
+pub mod deny;
+pub mod enrol;
+pub mod enrolments;
+mod error;
+pub mod families;
+pub mod gate;
+mod heap;
+pub mod invite_token;
+pub mod limits;
+pub mod member_admin;
+pub mod members;
+pub mod meta;
+mod migrate;
+mod open;
+pub mod outbox;
+mod pool;
+pub mod purge;
+pub mod refresh;
+pub mod registry;
+pub mod restore;
+mod schema;
+pub mod sessions;
+pub mod snapshot;
+pub mod stats;
+pub mod witness;
+
+pub use config::{
+    read_config, write_config, ClientEntry, ClientKind, EnrolmentCfg, GateRouteEntry, KeyEntry,
+    KeyState, RealmConfig, RealmSettings, RoleEntry, RoleState,
+};
+pub use error::StoreError;
+pub use heap::cap_heap;
+pub use meta::{Head, Meta};
+#[cfg(feature = "test-hooks")]
+pub use migrate::migrate_with;
+pub use migrate::{compiled_migrations, migrate, MigrateOutcome, Migration};
+#[cfg(feature = "test-hooks")]
+pub use open::create_store_at;
+pub use open::{create_store, open_store, OpenMode, Store};
+pub use pool::Pool;
+pub use registry::{
+    read_registry, write_registry, PendingRealm, Registry, RegistryEntry, RegistryState,
+};
+pub use schema::{schema_hash, SCHEMA_V1_HASH, SCHEMA_V2_HASH, STORE_SCHEMA};

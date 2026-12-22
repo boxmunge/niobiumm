@@ -139,7 +139,10 @@ fn keys(realm: &RealmCtx, ip: &ClientIp, p: &Presented) -> Vec<(FailureBucket, R
     keys
 }
 
-/// Step 1: the IP and (registered) client failure buckets.
+/// Step 1: the failure buckets. The per-IP bucket comes first. The per-client bucket only
+/// refuses a request whose secret does not verify (the in-memory check, no store access), so
+/// failures caused by others never lock out a caller holding the right secret; it still bounds
+/// the failures, and so the store writes, counted against one client.
 async fn check_buckets(
     realm: &RealmCtx,
     ip: &ClientIp,
@@ -147,6 +150,9 @@ async fn check_buckets(
     p: &Presented,
 ) -> Result<(), Response> {
     for (bucket, key) in &keys(realm, ip, p) {
+        if *bucket == FailureBucket::ClientAuthClient && check(realm, p).is_ok() {
+            continue;
+        }
         match rate::check_failure(realm, *bucket, key).await {
             Ok(Decision::Allowed) => {}
             Ok(Decision::Throttled { retry_after }) => return Err(throttled(retry_after)),
@@ -157,7 +163,8 @@ async fn check_buckets(
 }
 
 /// Steps 1–2 at `/token`, the cheap checks: the failure buckets, then a registered client's
-/// `/token` request volume. Nothing about the secret is looked at.
+/// `/token` request volume. The secret is only compared in memory, to exempt a caller that
+/// holds it from the per-client failure bucket.
 ///
 /// # Errors
 /// `429` with `Retry-After`; `503` when the store fails.

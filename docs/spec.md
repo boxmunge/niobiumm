@@ -974,7 +974,7 @@ Over a limit, the response is `429` with `Retry-After` and a plain page or JSON 
 | Ceremony finish failures | 10 per 10 min per pre-auth cookie → that cookie blocked for 10 min (memory); 300 per 10 min per IP key → that IP key blocked for 10 min (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Invite start with an invalid token | 10 per 10 min per pre-auth cookie (memory); 300 per 10 min per IP key (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Authorize, per IP key | 600/min | memory | `authorize_per_ip_per_min` |
-| `/token`, `/revoke` and `/enrol` client-auth failures (one set of buckets) | 5/min per `client_id`; 20/min per IP key | store | fixed |
+| `/token`, `/revoke` and `/enrol` client-auth failures (one set of buckets) | 5/min per `client_id`, applied only to requests whose secret does not verify, so the right secret is never refused by it; 20/min per IP key | store | fixed |
 | `/enrol`, per client | 1,000 per 10 min | the enrolment rows themselves | `enrolments_per_client_per_10min` |
 | Live app enrolments, per realm | 20,000 | the enrolment rows themselves | `live_enrolments_per_realm` |
 | `/token` total, per client | 300/min | memory | fixed |

@@ -309,22 +309,28 @@ async fn basic_halves_are_form_decoded_end_to_end() {
 }
 
 #[tokio::test]
-async fn client_auth_failures_throttle_per_client_and_ip() {
+async fn client_auth_failures_throttle_wrong_secrets_never_the_right_one() {
     let front = Front::new();
     let (a, a_secret) = app_client(&front, "mobile", "https://m.example.com/cb");
     let (b, b_secret) = app_client(&front, "blog", "https://b.example.com/cb");
     let app = probe_app(&front);
-    // Per client: five failures, then even the right secret is throttled.
+    // Per client: five failures, then a wrong secret from anywhere is throttled.
     for _ in 0..5 {
         let got = Call::form(&post_form(&a, &other_secret())).send(&app).await;
         assert_invalid_client(&front, &got);
     }
-    let sixth = Call::form(&post_form(&a, &a_secret))
+    let sixth = Call::form(&post_form(&a, &other_secret()))
         .from(11)
         .send(&app)
         .await;
     assert_eq!(sixth.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(sixth.2.get("retry-after").unwrap(), "60");
+    // The right secret still authenticates: failures by others never lock the client out.
+    let right = Call::form(&post_form(&a, &a_secret))
+        .from(12)
+        .send(&app)
+        .await;
+    assert_eq!(right.0, StatusCode::OK);
     // Per IP: twenty failures across clients from one address.
     for n in 0..20 {
         let got = Call::form(&post_form(&unknown_client(n + 1), &other_secret()))

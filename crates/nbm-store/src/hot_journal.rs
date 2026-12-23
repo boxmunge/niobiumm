@@ -9,6 +9,10 @@
 //!   and while the guard holds its shared lock no other connection in this process can take
 //!   the exclusive lock that playback needs. The real connection makes its first read under
 //!   the guard, so a journal that appears after the check is refused, never played back.
+//! - still under the guard, the real connection must be in WAL mode. A connection in WAL
+//!   mode never looks for a rollback journal again, so the guard can be released. A store
+//!   in any other mode is refused rather than switched: switching reads the header again,
+//!   outside the guard, and that read would play a journal back.
 use crate::error::StoreError;
 use crate::open::sidecar;
 use rusqlite::{Connection, OpenFlags};
@@ -78,21 +82,29 @@ impl ReadGuard {
     }
 }
 
-/// `conn`'s first read, made while `guard` is held, which is released afterwards. A failure
-/// with a journal now beside the store is reported as tampering.
+/// `conn`'s first read and its journal-mode check, made while `guard` is held, which is
+/// released afterwards. A failure with a journal now beside the store is reported as
+/// tampering.
 ///
 /// # Errors
-/// `Tampered` as above; `Sqlite` for any other failure.
+/// `Tampered` as above, or when the store is not in WAL mode; `Sqlite` for any other failure.
 pub(crate) fn first_read(
     conn: &Connection,
     path: &Path,
     guard: ReadGuard,
 ) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY).map_err(sq(path))?;
-    let read = first_byte_read(conn);
+    let read = first_byte_read(conn).and_then(|_| {
+        conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+    });
     drop(guard);
     match read {
-        Ok(_) => Ok(()),
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(()),
+        Ok(mode) => Err(StoreError::Tampered(format!(
+            "{} is in journal mode {mode}, not wal: every store is kept in WAL mode, and \
+             another mode is not switched by admin",
+            path.display()
+        ))),
         Err(e) => {
             refuse_journal(path)?;
             Err(sq(path)(e))

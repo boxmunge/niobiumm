@@ -71,7 +71,7 @@ fn admin_open_refuses_symlinked_wal() {
 }
 
 #[test]
-fn planted_trigger_detected_as_tampered() {
+fn stray_trigger_detected_as_tampered() {
     let (_d, path) = fresh();
     raw(&path)
         .execute_batch("CREATE TRIGGER evil AFTER INSERT ON users BEGIN DELETE FROM sessions; END;")
@@ -83,7 +83,7 @@ fn planted_trigger_detected_as_tampered() {
 }
 
 #[test]
-fn planted_view_detected() {
+fn stray_view_detected() {
     let (_d, path) = fresh();
     raw(&path)
         .execute_batch("CREATE VIEW v AS SELECT 1;")
@@ -95,7 +95,7 @@ fn planted_view_detected() {
 }
 
 #[test]
-fn planted_index_and_column_detected() {
+fn stray_index_and_column_detected() {
     let (_d, path) = fresh();
     raw(&path)
         .execute_batch("CREATE INDEX evil ON users(display_name);")
@@ -340,7 +340,7 @@ fn store_one_version_newer_is_refused_and_left_byte_identical() {
 }
 
 /// A journal SQLite would treat as hot: a valid header and no page records.
-fn plant_journal(path: &std::path::Path) -> std::path::PathBuf {
+fn place_journal(path: &std::path::Path) -> std::path::PathBuf {
     let mut j = vec![0u8; 512];
     j[..8].copy_from_slice(&[0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7]);
     j[16..20].copy_from_slice(&1u32.to_be_bytes());
@@ -357,10 +357,28 @@ fn rollback_journal_beside_the_store_is_refused_in_both_modes() {
     for mode in [OpenMode::Admin, OpenMode::Front] {
         let (_d, path) = fresh();
         let before = std::fs::read(&path).unwrap();
-        let journal = plant_journal(&path);
+        let journal = place_journal(&path);
         let r = open_store(&path, &realm(), mode);
         assert!(matches!(r, Err(StoreError::Tampered(_))), "{mode:?}: {r:?}");
         assert!(journal.exists(), "{mode:?}: the journal was played back");
         assert_eq!(std::fs::read(&path).unwrap(), before, "{mode:?}");
     }
+}
+
+#[test]
+fn store_not_in_wal_mode_is_refused_and_left_byte_identical() {
+    let (d, path) = fresh();
+    {
+        let c = raw(&path);
+        let m: String = c
+            .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+            .unwrap();
+        assert_eq!(m, "delete");
+    }
+    let before = dir_bytes(d.path());
+    assert_eq!(before.len(), 1, "only the store file is on disk");
+    let r = open_store(&path, &realm(), OpenMode::Admin);
+    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
+    drop(r);
+    assert_eq!(dir_bytes(d.path()), before);
 }

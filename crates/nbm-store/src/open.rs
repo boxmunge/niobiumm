@@ -342,9 +342,6 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
         first_read(&conn, path, g)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;
-        // A store not yet in WAL mode (a placed snapshot) reads its header again when
-        // `apply_pragmas` switches it; refuse a journal that appeared in between.
-        refuse_journal(path)?;
     }
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {

@@ -330,22 +330,28 @@ async fn basic_halves_are_form_decoded_end_to_end() {
 }
 
 #[tokio::test]
-async fn client_auth_failures_throttle_per_client_and_ip() {
+async fn client_auth_failures_throttle_wrong_secrets_never_the_right_one() {
     let front = Front::new();
     let (a, a_secret) = app_client(&front, "mobile", "https://m.example.com/cb");
     let (b, b_secret) = app_client(&front, "blog", "https://b.example.com/cb");
     let app = probe_app(&front);
-    // Per client: five failures, then even the right secret is throttled.
+    // Per client: five failures, then a wrong secret from anywhere is throttled.
     for _ in 0..5 {
         let got = Call::form(&post_form(&a, &other_secret())).send(&app).await;
         assert_invalid_client(&front, &got);
     }
-    let sixth = Call::form(&post_form(&a, &a_secret))
+    let sixth = Call::form(&post_form(&a, &other_secret()))
         .from(11)
         .send(&app)
         .await;
     assert_eq!(sixth.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(sixth.2.get("retry-after").unwrap(), "60");
+    // The right secret still authenticates: failures by others never lock the client out.
+    let right = Call::form(&post_form(&a, &a_secret))
+        .from(12)
+        .send(&app)
+        .await;
+    assert_eq!(right.0, StatusCode::OK);
     // Per IP: twenty failures across clients from one address.
     for n in 0..20 {
         let got = Call::form(&post_form(&unknown_client(n + 1), &other_secret()))
@@ -448,4 +454,58 @@ async fn unknown_client_ids_count_only_per_ip() {
         StatusCode::OK
     );
     assert_eq!(volume_keys(), 1);
+}
+
+/// A body that arrives when its sender sends it.
+struct Held(Option<tokio::sync::oneshot::Receiver<axum::body::Bytes>>);
+
+impl axum::body::HttpBody for Held {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future as _;
+        let Some(rx) = self.0.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match std::pin::Pin::new(rx).poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(got) => {
+                self.0 = None;
+                std::task::Poll::Ready(got.ok().map(|b| Ok(hyper::body::Frame::data(b))))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_body_sent_late_is_judged_by_the_configuration_when_it_arrives() {
+    let front = Front::new();
+    let (id, secret) = app_client(&front, "mobile", "https://m.example.com/cb");
+    let app = probe_app(&front);
+    let (send, held) = tokio::sync::oneshot::channel();
+    let mut b = proxied("POST", PATH, AUTH);
+    b.headers_mut()
+        .unwrap()
+        .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+    let req = b
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::new(Held(Some(held))))
+        .unwrap();
+    let pending = tokio::spawn(app.clone().oneshot(req));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // While the body is held, the secret is replaced with no grace for the old one.
+    let mut cfg = (*front.config()).clone();
+    let c = cfg.clients.iter_mut().find(|c| c.client_id == id).unwrap();
+    c.secret_hash = Some(Sha256Hex::from_bytes(&[3u8; 32]));
+    c.prev_secret_hash = None;
+    c.prev_valid_until = None;
+    write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    send.send(post_form(&id, &secret).into()).unwrap();
+    let resp = pending.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let got: Value = serde_json::from_str(&body(resp).await).unwrap();
+    assert_eq!(got["error"], "invalid_client");
 }

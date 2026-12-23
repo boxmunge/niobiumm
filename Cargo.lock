@@ -1491,6 +1491,8 @@ dependencies = [
  "getrandom",
  "hmac",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "jsonwebtoken",
  "libc",
  "nbm-journal",

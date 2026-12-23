@@ -10,7 +10,8 @@ const MIB: u64 = 1024 * 1024;
 const ADMIN: u64 = 48 * MIB;
 
 /// front runs under `mem_limit: 96m`: 64 MiB for SQLite (realm stores and the cache) leaves
-/// 32 MiB for the binary, the HTTP stack and request buffers.
+/// 32 MiB for the binary, the HTTP stack and request buffers. Front bounds the last two
+/// itself (`nbm_front::http::serve::BOUNDED_BYTES`); the test below keeps room for both.
 const FRONT: u64 = 64 * MIB;
 
 /// Caps SQLite's heap for `role`'s process, so a statement that would outgrow it fails
@@ -49,6 +50,14 @@ mod tests {
         let value = rest.lines().next().unwrap().trim();
         let mib: u64 = value.strip_suffix('m').expect("in m").parse().unwrap();
         mib * MIB
+    }
+
+    /// Front's SQLite heap, what its connection, request and rate-count bounds allow, and
+    /// 8 MiB for the binary and runtime fit under its memory limit.
+    #[test]
+    fn front_bounds_fit_under_its_memory_limit() {
+        let need = FRONT + nbm_front::http::serve::BOUNDED_BYTES + 8 * MIB;
+        assert!(need <= mem_limit("front"), "front needs {need} bytes");
     }
 
     /// At least 16 MiB of each container's limit stays outside SQLite's heap.

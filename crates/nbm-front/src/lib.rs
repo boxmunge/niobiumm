@@ -29,6 +29,7 @@ pub mod oidc;
 pub mod pages;
 pub mod rate;
 pub mod rate_browser;
+pub mod rate_table;
 pub mod realm_ctx;
 pub mod session;
 pub mod stage;
@@ -155,29 +156,38 @@ async fn serve(
     } = started;
     let closer = state.stores().spawn_idle_closer();
     let watcher = http::signer_health::spawn_watcher(state.clone());
+    let sweeper = rate_table::spawn_sweeper(state.clone());
     let app = http::router::build(state);
     let stopping = Arc::new(tokio::sync::Notify::new());
     let signalled = Arc::clone(&stopping);
-    let graceful = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown.await;
-        logger.emit(Line::new(
-            Level::Info,
-            "stopping",
-            "stopping: finishing requests in flight",
-        ));
-        signalled.notify_one();
-    });
+    let stop_log = logger.clone();
+    let graceful = http::serve::run(
+        listener,
+        app,
+        logger,
+        http::serve::Limits::PRODUCTION,
+        async move {
+            shutdown.await;
+            stop_log.emit(Line::new(
+                Level::Info,
+                "stopping",
+                "stopping: finishing requests in flight",
+            ));
+            signalled.notify_one();
+        },
+    );
     let grace = async {
         stopping.notified().await;
         tokio::time::sleep(STOP_GRACE).await;
     };
-    let served = tokio::select! {
-        r = graceful => r,
-        () = grace => Ok(()),
-    };
+    tokio::select! {
+        () = graceful => {}
+        () = grace => {}
+    }
     closer.abort();
     watcher.abort();
-    served.map_err(|e| internal(format!("front stopped serving: {e}"), "restart front"))
+    sweeper.abort();
+    Ok(())
 }
 
 /// Starts front (see [`bind`]) and serves until `shutdown` resolves. A `shutdown` during

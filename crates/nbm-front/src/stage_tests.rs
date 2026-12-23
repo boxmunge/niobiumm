@@ -182,7 +182,9 @@ fn env(rt: &tokio::runtime::Runtime) -> Env {
         rate_salt,
         clock: Arc::new(SystemClock),
         logger,
-        browser_failures: Default::default(),
+        browser_failures: std::sync::Arc::new(crate::rate_browser::BrowserFailures::new(
+            crate::rate_table::KeyBudget::new(crate::log::Logger::capture().0),
+        )),
     };
     Env {
         _root: root,

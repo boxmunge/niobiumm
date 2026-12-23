@@ -144,20 +144,23 @@ Any mismatch (an unexpected trigger, view, index or table, a changed column, a w
 - If the registry and a configuration file disagree, the **configuration wins**: `front` refuses the request with `503` and logs the disagreement, and `admin` rebuilds the registry on its next tick.
 - A missing registry makes `front` build it read-only in memory from the configuration files. It never writes it.
 
-**Restore checks in `front`.** `front` mounts the witness directory read-only. On opening a store, and whenever a witness file's mtime or inode changes, it runs the three checks of contract §9.1: the witness is present, `data_generation` matches, and the store's `journal_head` `seq` is not behind the witness head `seq`. A failure puts the realm in `awaiting_finalise` for that process.
+**Restore checks in `front`.** `front` mounts the witness directory read-only. On opening a store, and whenever a witness file's mtime or inode changes, it runs the three checks of contract §9.1: the witness is present, `data_generation` matches, and the store's `journal_head` `seq` is not behind the witness head `seq`. A failure puts the realm in `awaiting_finalise` for that process. A check that could not read a file (out of file descriptors, an I/O error, a store SQLite cannot open) is not a failure of the check: that request gets `503`, and the next one checks again. The same holds for the configuration and registry caches. At most 64 requests may hold or wait for one realm's store connection; a further one gets `503` at once, so one busy realm cannot take every request slot.
 
 **The journal** is not mounted in `front` at all (§4.3).
 
 ### 2.3 Request flow and middleware (front)
 
+Before any step, `front` bounds its connections itself: at most 256 open connections (a further one is closed at once), a request head of at most 32 KiB (`431` beyond), and 30 seconds to send a head, which is also how long a kept-alive connection may sit idle.
+
 Each request goes through these steps in order:
 1. Request-id assignment (a ULID, also echoed as `X-Request-Id`).
-2. The proxy-token check (except `/healthz`).
-3. A body size limit: 64 KiB on every POST.
-4. Resolving the client IP: `X-Forwarded-For` must hold exactly one address, which the proxy overwrites (contract §3.3). A missing value, or one with more than one entry, is refused as a proxy misconfiguration (`400` elsewhere, and on the gate the `503` page "This page's sign-in check is misconfigured.", the same page the check gives for a missing or repeated `X-Forwarded-Host`, `X-Forwarded-Method`, `X-Forwarded-Uri` or `route`; contract §5.1 row 2) and logged. The rate-limit **IP key** is the address for IPv4 and the `/64` prefix for IPv6.
-5. Routing by path and `Host`, per contract §3.2.
-6. The realm state check: a realm that isn't `ready` answers every `/r/<realm>/*` path with the `503` maintenance page (contract §4.3, §9.1).
-7. Security headers on every response.
+2. At most 128 requests are served at once (except `/healthz`). A request waits up to 5 seconds for a place, then gets `503` with `Retry-After: 1`.
+3. The proxy-token check (except `/healthz`).
+4. A body size limit: 64 KiB on every POST. The body is read whole before the request goes on, and must arrive within 10 seconds (`408` otherwise).
+5. Resolving the client IP: `X-Forwarded-For` must hold exactly one address, which the proxy overwrites (contract §3.3). A missing value, or one with more than one entry, is refused as a proxy misconfiguration (`400` elsewhere, and on the gate the `503` page "This page's sign-in check is misconfigured.", the same page the check gives for a missing or repeated `X-Forwarded-Host`, `X-Forwarded-Method`, `X-Forwarded-Uri` or `route`; contract §5.1 row 2) and logged. The rate-limit **IP key** is the address for IPv4 and the `/64` prefix for IPv6.
+6. Routing by path and `Host`, per contract §3.2.
+7. The realm state check: a realm that isn't `ready` answers every `/r/<realm>/*` path with the `503` maintenance page (contract §4.3, §9.1).
+8. Security headers on every response.
 
 **Security headers:**
 - `Cache-Control: no-store`, except on discovery and JWKS;
@@ -962,7 +965,7 @@ The realm becomes `ready`. The result's `revision` is the rebuilt configuration'
 
 **Where limits are counted.**
 - **Failure paths** are counted in the store (`rate_buckets`), per realm, in fixed windows. IP keys are hashed with `meta.rate_salt`. At most 50,000 bucket rows per realm. Rows are deleted by the tick as soon as their window has ended (at most 10 minutes). When the table is full, keys that already have a row keep counting, and a new key is not counted: the request proceeds and a `rate_table_full` error line is logged. The limiter never refuses everyone for lack of room.
-- **Volume limits on success paths** are counted in `front`'s memory, per realm, so they never write the store. They are lost on restart. Each limiter holds at most 65,536 keys and drops its oldest window when full.
+- **Volume limits on success paths** are counted in `front`'s memory, per realm, so they never write the store. They are lost on restart. All in-memory counts (the volume limiters and the per-browser failure counter, across every realm) share one budget of 32,768 keys. Ended windows are dropped at least once a minute. When the budget is full, a new key is not counted, the request proceeds, and a `rate_memory_full` error line is logged.
 - **Signing** is limited inside the signer (§2.4).
 
 Over a limit, the response is `429` with `Retry-After` and a plain page or JSON body.
@@ -974,7 +977,7 @@ Over a limit, the response is `429` with `Retry-After` and a plain page or JSON 
 | Ceremony finish failures | 10 per 10 min per pre-auth cookie → that cookie blocked for 10 min (memory); 300 per 10 min per IP key → that IP key blocked for 10 min (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Invite start with an invalid token | 10 per 10 min per pre-auth cookie (memory); 300 per 10 min per IP key (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Authorize, per IP key | 600/min | memory | `authorize_per_ip_per_min` |
-| `/token`, `/revoke` and `/enrol` client-auth failures (one set of buckets) | 5/min per `client_id`; 20/min per IP key | store | fixed |
+| `/token`, `/revoke` and `/enrol` client-auth failures (one set of buckets) | 5/min per `client_id`, applied only to requests whose secret does not verify, so the right secret is never refused by it; 20/min per IP key | store | fixed |
 | `/enrol`, per client | 1,000 per 10 min | the enrolment rows themselves | `enrolments_per_client_per_10min` |
 | Live app enrolments, per realm | 20,000, each enrolling client holding at most an even share | the enrolment rows themselves | `live_enrolments_per_realm` |
 | `/token` total, per client | 300/min | memory | fixed |
@@ -985,7 +988,7 @@ Over a limit, the response is `429` with `Retry-After` and a plain page or JSON 
 
 **Realm limits.** The owner can raise or lower the settable limits per realm with `spec.limits` in `realm.apply` (contract §6.5; keys, defaults and ranges are there). There are seven: the five the app-enrolment design named, plus `ceremony_starts_per_ip_per_min` and `authorize_per_ip_per_min`, because either would refuse a legitimate spike before the other five are reached. The defaults are the limits above. The fixed limits stay fixed: 3 ceremonies per cookie, 10 failures per browser, and every `/token`, userinfo, gate and signer limit. `front` reads them from the realm configuration on every request, so a change applies at once to new counts; a lowered limit does not erase counts already made in the window. A key left out means its default, and the stored values are checked against their ranges when the configuration is read: a configuration that fails the check is damaged, and the realm is not ready until `admin` rewrites it. When a request is refused by a setting, `front` logs a `throttled` line (at most one a minute per setting) whose `limit` field is the key to raise. A fixed limit logs nothing. Raising a limit for an event never weakens the failure counters: the per-browser failure counter and the failure-path limits of `/token` stay fixed.
 
-- **Shared-NAT friendliness:** success paths are never counted towards the failure buckets. Failures are counted at two levels, per browser (the hash of its pre-auth cookie, never the cookie) and per IP key; a failure counts at both and a request is refused when either is over its limit. A few browsers failing therefore block only themselves, and passkeys cannot be guessed, so the IP level exists only to bound the store writes and audit rows an abuser can cause. The IP limits are sized for an in-person event with hundreds of sign-ups a minute behind one address. The per-browser counter is kept in `front`'s memory (at most 65,536 browsers per realm; when full, ended windows go first, then the oldest entry, and nothing is refused), so it never writes the store; losing it lets only that browser try again. For a signed-in member's ceremonies (adding a passkey, recent authentication), the browser is keyed by the hash of the realm session cookie instead of the pre-auth cookie. Only the per-IP counter is in the store. It is written after the finish commits, so a crash between the two loses one count.
+- **Shared-NAT friendliness:** success paths are never counted towards the failure buckets. Failures are counted at two levels, per browser (the hash of its pre-auth cookie, never the cookie) and per IP key; a failure counts at both and a request is refused when either is over its limit. A few browsers failing therefore block only themselves, and passkeys cannot be guessed, so the IP level exists only to bound the store writes and audit rows an abuser can cause. The IP limits are sized for an in-person event with hundreds of sign-ups a minute behind one address. The per-browser counter is kept in `front`'s memory (within the shared in-memory budget above; nothing is refused), so it never writes the store; losing it lets only that browser try again. For a signed-in member's ceremonies (adding a passkey, recent authentication), the browser is keyed by the hash of the realm session cookie instead of the pre-auth cookie. Only the per-IP counter is in the store. It is written after the finish commits, so a crash between the two loses one count.
 - **No user enumeration:** invite and sign-in failures are uniform, and nothing anywhere reveals whether a user exists.
 
 **The anonymous-write invariant.** A request that carries no valid credential (realm session cookie, gate cookie, client secret, code, refresh token, bearer token or live invite token) never causes a store write, with three exceptions: a ceremony start, which writes one capped ceremony row; a failure-path rate bucket; and, when a finish consumes a ceremony row, its `signin.failed` (or `credential.counter_regression`) audit record, at most one per capped start. An authorize that presents a live enrolment token carries a credential: it rewrites that row's token hash and adds no row. Pending authorize requests, gate transactions and form tokens live in MAC-protected cookies (§2.3). A test drives every anonymous path (gate navigation and non-navigation, authorize, the sign-in, invite, enrolment and end-session pages, enrolment cancel, discovery, JWKS, error paths) and asserts that the store's rows are unchanged apart from those exceptions (R33).

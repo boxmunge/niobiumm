@@ -8,20 +8,18 @@
 use crate::log::{Level, Line};
 use crate::mw::client_ip::IpRateKey;
 use crate::rate_browser::BrowserKey;
+use crate::rate_table::{Added, CountTable, KeyBudget};
 use crate::realm_ctx::RealmCtx;
 use nbm_store::limits::Effective;
 use nbm_store::StoreError;
 use nbm_types::{ClientId, ErrorCode, NbmError, RealmId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Most rows `rate_buckets` may hold per realm.
 pub const MAX_BUCKET_ROWS: u32 = 50_000;
-/// Most keys one volume limiter holds per realm.
-pub const MAX_VOLUME_KEYS: usize = 65_536;
 
 /// The failure paths counted in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,57 +335,61 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// `key -> (window start, count)` for one realm.
-type RealmCounts = HashMap<RateKey, (i64, u32)>;
+/// A volume limiter's key in memory: 16 bytes of `SHA-256(kind || key bytes)`, so every
+/// entry has the same small size whatever the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MemKey([u8; 16]);
 
-/// A success-path limiter: fixed windows, counted in memory, per realm. Lost on restart.
+impl MemKey {
+    fn of(key: &RateKey) -> Self {
+        let mut h = Sha256::new();
+        h.update(match key.kind() {
+            KeyKind::Ip => b"i",
+            KeyKind::Client => b"c",
+        });
+        h.update(key.bytes());
+        let digest: [u8; 32] = h.finalize().into();
+        let mut out = [0u8; 16];
+        for (o, d) in out.iter_mut().zip(digest) {
+            *o = d;
+        }
+        Self(out)
+    }
+}
+
+/// A success-path limiter: fixed windows, counted in memory, per realm, within the process's
+/// key budget (`rate_table`). Lost on restart.
 pub struct VolumeLimiter {
     window: i64,
-
-    realms: Mutex<HashMap<RealmId, RealmCounts>>,
+    table: CountTable<MemKey>,
 }
 
 impl VolumeLimiter {
     /// The window is non-zero by type, so the window arithmetic never divides by zero.
     #[must_use]
-    pub fn new(window_secs: NonZeroU32) -> Self {
+    pub fn new(window_secs: NonZeroU32, budget: Arc<KeyBudget>) -> Self {
+        let window = i64::from(window_secs.get());
         Self {
-            window: i64::from(window_secs.get()),
-            realms: Mutex::new(HashMap::new()),
+            window,
+            table: CountTable::new(window, budget),
         }
     }
 
     /// Counts one request from `key` in `realm` at `now` and says whether it may proceed
-    /// under `limit` requests a window.
-    /// A throttled request is not counted. When the realm holds [`MAX_VOLUME_KEYS`] keys, the
-    /// windows before the current one go first; if the table is still full, the oldest window
-    /// (the current one) is dropped.
+    /// under `limit` requests a window. A throttled request is not counted, and neither is a
+    /// new key while the key budget is full: it proceeds.
     pub fn allow(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> Decision {
-        let start = window_start(now, self.window);
-        let mut realms = lock(&self.realms);
-        let keys = realms.entry(*realm).or_default();
-        if !keys.contains_key(key) && keys.len() >= MAX_VOLUME_KEYS {
-            keys.retain(|_, (w, _)| *w >= start);
-            if keys.len() >= MAX_VOLUME_KEYS {
-                keys.clear();
-            }
-        }
-        let entry = keys.entry(key.clone()).or_insert((start, 0));
-        if entry.0 != start {
-            *entry = (start, 0);
-        }
-        if entry.1 >= limit {
-            return Decision::Throttled {
+        match self.table.add(realm, &MemKey::of(key), now, Some(limit)) {
+            Added::Counted(_) | Added::Untracked => Decision::Allowed,
+            Added::AtCap(_) => Decision::Throttled {
                 retry_after: until_window_end(now, self.window),
-            };
+            },
         }
-        entry.1 = entry.1.saturating_add(1);
-        Decision::Allowed
     }
 
     #[cfg(test)]
     pub(crate) fn keys(&self, realm: &RealmId) -> usize {
-        lock(&self.realms).get(realm).map_or(0, HashMap::len)
+        self.table.len(realm)
     }
 }
 
@@ -411,21 +413,30 @@ pub struct VolumeLimiters {
 }
 
 impl VolumeLimiters {
+    /// All five count against `budget`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(budget: &Arc<KeyBudget>) -> Self {
+        let limiter = || VolumeLimiter::new(MINUTE, Arc::clone(budget));
         Self {
-            ceremony_start: VolumeLimiter::new(MINUTE),
-            authorize: VolumeLimiter::new(MINUTE),
-            token_per_client: VolumeLimiter::new(MINUTE),
-            userinfo: VolumeLimiter::new(MINUTE),
-            gate_callback: VolumeLimiter::new(MINUTE),
+            ceremony_start: limiter(),
+            authorize: limiter(),
+            token_per_client: limiter(),
+            userinfo: limiter(),
+            gate_callback: limiter(),
         }
     }
-}
 
-impl Default for VolumeLimiters {
-    fn default() -> Self {
-        Self::new()
+    /// Drops ended windows from all five.
+    pub fn sweep(&self, now: i64) {
+        for l in [
+            &self.ceremony_start,
+            &self.authorize,
+            &self.token_per_client,
+            &self.userinfo,
+            &self.gate_callback,
+        ] {
+            l.table.sweep(now);
+        }
     }
 }
 

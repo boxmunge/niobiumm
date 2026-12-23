@@ -328,3 +328,75 @@ fn busy_realm_does_not_block_another_realm() {
         }
     });
 }
+
+#[test]
+fn full_realm_queue_answers_busy_and_spares_other_realms() {
+    let rt = rt();
+    let e = env(true);
+    let b = realm(REALM_B);
+    create_store(&e.paths.store(&b), &b, GEN).unwrap();
+    put_gen(&e.paths, &b, GEN);
+    let (a_store, _) = rt.block_on(e.stores.get(&e.id)).unwrap();
+    let (b_store, _) = rt.block_on(e.stores.get(&b)).unwrap();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    rt.block_on(async {
+        let held = a_store.clone();
+        let writer = tokio::spawn(async move {
+            held.write(move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+            .await
+        });
+        while entered_rx.try_recv().is_err() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // The writer holds one place; fill the rest of realm A's queue.
+        let queued: Vec<_> = (1..MAX_WAITERS)
+            .map(|_| {
+                let s = a_store.clone();
+                tokio::spawn(async move { s.read(|_| Ok(())).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let over = tokio::time::timeout(Duration::from_secs(1), a_store.read(|_| Ok(())))
+            .await
+            .expect("a full queue answers at once");
+        assert!(over.unwrap_err().message.contains("is busy"));
+        let busy = tokio::time::timeout(Duration::from_secs(1), e.stores.get(&e.id)).await;
+        // The verdict is cached, so a get needs no place in the queue.
+        assert!(busy.unwrap().is_ok());
+        let other = tokio::time::timeout(Duration::from_secs(5), b_store.read(|_| Ok(7))).await;
+        release_tx.send(()).unwrap();
+        assert_eq!(other.expect("realm B was blocked by realm A").unwrap(), 7);
+        writer.await.unwrap().unwrap();
+        for q in queued {
+            q.await.unwrap().unwrap();
+        }
+        // Places are given back: the queue takes requests again.
+        a_store.read(|_| Ok(())).await.unwrap();
+    });
+}
+
+#[test]
+fn store_read_fault_is_not_cached() {
+    use std::os::unix::fs::PermissionsExt;
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        // Running with the power to open any file: the fault cannot be made here.
+        return;
+    }
+    let Err(err) = rt.block_on(e.stores.get(&e.id)) else {
+        panic!("a read fault was answered with a realm state")
+    };
+    assert_eq!(err.code, nbm_types::ErrorCode::Internal);
+    assert!(!err.message.contains("finalis"));
+    assert!(e.failures().is_empty());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(e.state(&rt).is_ready());
+}

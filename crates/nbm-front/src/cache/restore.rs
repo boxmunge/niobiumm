@@ -92,6 +92,53 @@ impl Check {
 pub struct Failure {
     pub check: Check,
     pub detail: String,
+    /// Reading failed for a reason that says nothing about what is on disk (out of file
+    /// descriptors, an I/O error, a busy or unopenable database). Such a verdict is never
+    /// reused: the next call checks again.
+    pub transient: bool,
+}
+
+/// Whether `e` is a reading fault rather than a finding about the file. Every error the OS
+/// returns is one; `InvalidData` is the kind front itself gives a file it refuses to read
+/// (a symbolic link).
+#[must_use]
+pub fn io_is_transient(e: &std::io::Error) -> bool {
+    e.kind() != std::io::ErrorKind::InvalidData
+}
+
+/// As [`io_is_transient`], for a witness read.
+#[must_use]
+pub fn witness_is_transient(e: &WitnessError) -> bool {
+    match e {
+        WitnessError::Io { source, .. } => io_is_transient(source),
+        WitnessError::Bad { .. } => false,
+    }
+}
+
+/// As [`io_is_transient`], for opening the store and reading its `meta` row. SQLite faults
+/// count only when they are about access (cannot open, I/O, memory, locks, permissions);
+/// a corrupt file, a missing row or a value of the wrong type is a finding.
+#[must_use]
+pub fn store_is_transient(e: &StoreError) -> bool {
+    use rusqlite::ErrorCode as C;
+    match e {
+        StoreError::Io { source, .. } => io_is_transient(source),
+        StoreError::Witness(w) => witness_is_transient(w),
+        StoreError::Sqlite {
+            source: rusqlite::Error::SqliteFailure(f, _),
+            ..
+        } => matches!(
+            f.code,
+            C::CannotOpen
+                | C::SystemIoFailure
+                | C::OutOfMemory
+                | C::DatabaseBusy
+                | C::DatabaseLocked
+                | C::PermissionDenied
+                | C::FileLockingProtocolFailed
+        ),
+        _ => false,
+    }
 }
 
 /// What the checks run over.
@@ -108,6 +155,7 @@ fn fail(check: Check, detail: impl Into<String>) -> Failure {
     Failure {
         check,
         detail: detail.into(),
+        transient: false,
     }
 }
 
@@ -126,7 +174,12 @@ pub fn check(inputs: Inputs<'_>) -> Result<Opened, Failure> {
                 format!("store schema {v} is newer than this binary ({STORE_SCHEMA})"),
             ))
         }
-        Some(Err(e)) => return Err(fail(Check::MetaUnreadable, e.to_string())),
+        Some(Err(e)) => {
+            return Err(Failure {
+                transient: store_is_transient(&e),
+                ..fail(Check::MetaUnreadable, e.to_string())
+            })
+        }
         Some(Ok(m)) => m,
     };
     if meta.realm_id != id.to_string() {
@@ -155,7 +208,12 @@ pub fn check(inputs: Inputs<'_>) -> Result<Opened, Failure> {
         ));
     }
     match inputs.gen {
-        Err(e) => return Err(fail(Check::WitnessUnreadable, e.to_string())),
+        Err(e) => {
+            return Err(Failure {
+                transient: witness_is_transient(&e),
+                ..fail(Check::WitnessUnreadable, e.to_string())
+            })
+        }
         Ok(None) => {
             return Err(fail(
                 Check::WitnessMissing,
@@ -171,7 +229,12 @@ pub fn check(inputs: Inputs<'_>) -> Result<Opened, Failure> {
         Ok(Some(_)) => {}
     }
     let head_seq = match inputs.head {
-        Err(e) => return Err(fail(Check::HeadUnreadable, e.to_string())),
+        Err(e) => {
+            return Err(Failure {
+                transient: witness_is_transient(&e),
+                ..fail(Check::HeadUnreadable, e.to_string())
+            })
+        }
         Ok(h) => h.map_or(0, |h| h.seq),
     };
     if meta.journal_head.seq < head_seq {

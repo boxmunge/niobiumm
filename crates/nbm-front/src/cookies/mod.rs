@@ -29,9 +29,9 @@ pub fn origin_matches(headers: &HeaderMap, host: &Host) -> bool {
 /// True when a double-quoted region of the header contains a `;`. A proxy that strips gate
 /// cookies splits on every `;` and one that honours quotes does not; a header they would read
 /// differently is not trusted for any cookie.
-fn quote_spans_separator(text: &str) -> bool {
+fn quote_spans_separator(bytes: &[u8]) -> bool {
     let mut open = false;
-    for b in text.bytes() {
+    for &b in bytes {
         match b {
             b'"' => open = !open,
             b';' if open => return true,
@@ -43,29 +43,40 @@ fn quote_spans_separator(text: &str) -> bool {
 
 /// The value of cookie `name` when the request carries it exactly once across all its
 /// `Cookie` headers. A repeated name is ambiguous (a sibling subdomain can plant a second copy
-/// of a non-`__Host-` cookie) and reads as absent; so does a header that is not UTF-8 or whose
-/// quoting hides a `;`.
+/// of a non-`__Host-` cookie) and reads as absent; so does a value holding a byte outside
+/// visible ASCII, space and tab. Headers are read as bytes, pair by pair: such a byte in
+/// another cookie's pair is skipped with it, so it never hides the one asked for. A header
+/// whose quoting hides a `;` reads as absent.
 #[must_use]
 pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    let mut found = None;
+    let mut found: Option<&'a [u8]> = None;
     for h in headers.get_all(COOKIE) {
-        let Ok(text) = h.to_str() else { return None };
-        if quote_spans_separator(text) {
+        if quote_spans_separator(h.as_bytes()) {
             return None;
         }
-        for pair in text.split(';') {
-            let Some((k, v)) = pair.trim().split_once('=') else {
+        for pair in h.as_bytes().split(|b| *b == b';') {
+            let pair = pair.trim_ascii();
+            let Some(eq) = pair.iter().position(|b| *b == b'=') else {
                 continue;
             };
-            if k == name {
+            let (k, v) = pair.split_at(eq);
+            if k == name.as_bytes() {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(v);
+                found = v.get(1..);
             }
         }
     }
-    found
+    let value = found?;
+    // What `HeaderValue::to_str` accepts: visible ASCII, space and tab.
+    if !value
+        .iter()
+        .all(|b| (0x20..=0x7e).contains(b) || *b == b'\t')
+    {
+        return None;
+    }
+    std::str::from_utf8(value).ok()
 }
 
 #[cfg(test)]
@@ -127,6 +138,7 @@ mod tests {
         assert_eq!(cookie(&cookies(&[b"a=1; a=2"]), "a"), None);
         assert_eq!(cookie(&cookies(&[b"a=1", b"a=1"]), "a"), None);
         assert_eq!(cookie(&cookies(&[b"a=1\xff"]), "a"), None);
+        assert_eq!(cookie(&cookies(&[b"a=1 2"]), "a"), Some("1 2"));
         assert_eq!(cookie(&HeaderMap::new(), "a"), None);
     }
 
@@ -142,5 +154,21 @@ mod tests {
         // Quotes that never span a separator are ordinary values.
         let h = cookies(&[b"a=\"x\"; __Host-bm-gate=S"]);
         assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+    }
+
+    #[test]
+    fn non_ascii_pair_never_hides_another_cookie() {
+        let name = "__Host-bm-gate";
+        let same = cookies(&[b"x=\xc3\xa9; __Host-bm-gate=v.t"]);
+        assert_eq!(cookie(&same, name), Some("v.t"));
+        let after = cookies(&[b"__Host-bm-gate=v.t; x=\xc3\xa9"]);
+        assert_eq!(cookie(&after, name), Some("v.t"));
+        let first = cookies(&[b"x=\xc3\xa9", b"__Host-bm-gate=v.t"]);
+        assert_eq!(cookie(&first, name), Some("v.t"));
+        let second = cookies(&[b"__Host-bm-gate=v.t", b"y=\xff\xfe"]);
+        assert_eq!(cookie(&second, name), Some("v.t"));
+        // A non-ASCII copy of the asked-for name still counts towards exactly-once.
+        let twice = cookies(&[b"__Host-bm-gate=v.t", b"__Host-bm-gate=\xc3\xa9"]);
+        assert_eq!(cookie(&twice, name), None);
     }
 }

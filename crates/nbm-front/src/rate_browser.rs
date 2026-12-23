@@ -1,16 +1,14 @@
-//! Per-browser failure counters (spec §13). Kept in memory, per realm, in fixed windows, and
-//! bounded: when the map is full the oldest entry goes and nothing is ever refused for lack
-//! of room. Losing a counter only lets that one browser try again; the per-address counter in
-//! the store still bounds abuse. Lost on restart.
-use crate::rate::{lock, until_window_end, window_start, Decision, MAX_VOLUME_KEYS};
+//! Per-browser failure counters (spec §13). Kept in memory, per realm, in fixed windows,
+//! within the process's key budget (`rate_table`): nothing is ever refused for lack of room.
+//! Losing a counter only lets that one browser try again; the per-address counter in the
+//! store still bounds abuse. Lost on restart.
+use crate::rate::{until_window_end, Decision};
+use crate::rate_table::{Added, CountTable, KeyBudget};
 use nbm_types::RealmId;
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::Arc;
 
 /// Failures one browser may cause per window.
 pub const BROWSER_LIMIT: u32 = 10;
-/// Most browsers tracked per realm.
-pub const MAX_BROWSER_KEYS: usize = MAX_VOLUME_KEYS;
 /// The window, in seconds.
 pub const BROWSER_WINDOW: i64 = 600;
 
@@ -18,18 +16,17 @@ pub const BROWSER_WINDOW: i64 = 600;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BrowserKey(pub [u8; 32]);
 
-/// `key -> (window start, count)` for one realm.
-type RealmCounts = HashMap<BrowserKey, (i64, u32)>;
-
-#[derive(Default)]
 pub struct BrowserFailures {
-    realms: Mutex<HashMap<RealmId, RealmCounts>>,
+    table: CountTable<BrowserKey>,
 }
 
 impl BrowserFailures {
+    /// Counts against `budget`, the key budget the volume limiters share.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(budget: Arc<KeyBudget>) -> Self {
+        Self {
+            table: CountTable::new(BROWSER_WINDOW, budget),
+        }
     }
 
     fn decide(count: u32, now: i64) -> Decision {
@@ -44,41 +41,20 @@ impl BrowserFailures {
 
     /// Whether `key` is over its limit in the current window. Read-only.
     pub fn check(&self, realm: &RealmId, key: &BrowserKey, now: i64) -> Decision {
-        let start = window_start(now, BROWSER_WINDOW);
-        let realms = lock(&self.realms);
-        let count = realms
-            .get(realm)
-            .and_then(|m| m.get(key))
-            .filter(|(w, _)| *w == start)
-            .map_or(0, |(_, c)| *c);
-        Self::decide(count, now)
+        Self::decide(self.table.count(realm, key, now), now)
     }
 
     /// Counts one failure. Throttled once the key has reached its limit (this failure
-    /// included). When the realm's map is full, ended windows go first, then the oldest entry.
+    /// included). A new key while the key budget is full is not counted, and allowed.
     pub fn record(&self, realm: &RealmId, key: &BrowserKey, now: i64) -> Decision {
-        let start = window_start(now, BROWSER_WINDOW);
-        let mut realms = lock(&self.realms);
-        let keys = realms.entry(*realm).or_default();
-        if !keys.contains_key(key) && keys.len() >= MAX_BROWSER_KEYS {
-            keys.retain(|_, (w, _)| *w >= start);
-            if keys.len() >= MAX_BROWSER_KEYS {
-                let oldest = keys.iter().min_by_key(|(_, (w, _))| *w).map(|(k, _)| *k);
-                if let Some(k) = oldest {
-                    keys.remove(&k);
-                }
-            }
+        match self.table.add(realm, key, now, None) {
+            Added::Counted(n) | Added::AtCap(n) => Self::decide(n, now),
+            Added::Untracked => Decision::Allowed,
         }
-        let entry = keys.entry(*key).or_insert((start, 0));
-        if entry.0 != start {
-            *entry = (start, 0);
-        }
-        entry.1 = entry.1.saturating_add(1);
-        Self::decide(entry.1, now)
     }
 
-    #[cfg(test)]
-    pub(crate) fn len(&self, realm: &RealmId) -> usize {
-        lock(&self.realms).get(realm).map_or(0, HashMap::len)
+    /// Drops ended windows.
+    pub fn sweep(&self, now: i64) {
+        self.table.sweep(now);
     }
 }

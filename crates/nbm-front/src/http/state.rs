@@ -9,6 +9,7 @@ use crate::log::Logger;
 use crate::mw::proxy_token::ProxyToken;
 use crate::rate::VolumeLimiters;
 use crate::rate_browser::BrowserFailures;
+use crate::rate_table::KeyBudget;
 use crate::FrontConfig;
 use nbm_proto::SignerClient;
 use nbm_store::Pool;
@@ -83,6 +84,7 @@ impl AppState {
             sock: paths.signer_sock(),
             uid: cfg.signer_uid,
         };
+        let counted = KeyBudget::new(logger.clone());
         Ok(Self(Arc::new(Inner {
             configs: ConfigCache::new(paths.clone(), logger.clone()),
             registry: RegistryCache::new(paths.clone(), logger.clone()),
@@ -92,8 +94,8 @@ impl AppState {
             clock: Arc::clone(&cfg.clock),
             logger,
             stores,
-            volume: VolumeLimiters::new(),
-            browser_failures: Arc::default(),
+            volume: VolumeLimiters::new(&counted),
+            browser_failures: Arc::new(BrowserFailures::new(counted)),
             signer,
             signer_health: SignerHealth::up_now(),
             #[cfg(any(test, feature = "test-hooks"))]

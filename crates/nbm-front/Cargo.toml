@@ -25,6 +25,8 @@ form_urlencoded.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "service"] }
 libc.workspace = true
 percent-encoding.workspace = true
 rusqlite.workspace = true

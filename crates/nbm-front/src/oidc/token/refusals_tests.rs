@@ -58,9 +58,9 @@ async fn oversize_token_body_is_oauth_json() {
         let got = send(&app, form_post(70_000, true, accept_json)).await;
         assert_oauth(&got, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request");
     }
-    // Undeclared: the body fails when the endpoint reads it.
+    // Undeclared: the body cap refuses it once read, before the endpoint runs.
     let got = send(&app, form_post(70_000, false, false)).await;
-    assert_oauth(&got, StatusCode::BAD_REQUEST, "invalid_request");
+    assert_oauth(&got, StatusCode::PAYLOAD_TOO_LARGE, "invalid_request");
 }
 
 #[tokio::test]

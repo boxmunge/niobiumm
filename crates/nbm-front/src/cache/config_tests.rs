@@ -160,3 +160,35 @@ fn slow_reload_does_not_block_other_realm() {
         assert_eq!(slow.join().unwrap().realm.slug.as_str(), "shop");
     });
 }
+
+#[test]
+fn config_read_fault_is_not_recorded_as_bad() {
+    let (_r, paths, cache, cap) = setup();
+    let id = realm(REALM_A);
+    write_config(
+        &paths.config_dir(),
+        &sample_config(REALM_A, "shop", "auth.example.com", &[]),
+    )
+    .unwrap();
+    let p = paths.config(&id);
+    let aside = paths.config_dir().join("aside");
+    let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    cache.pause_load_of(id, Arc::clone(&entered), Arc::clone(&release));
+    std::thread::scope(|s| {
+        let load = s.spawn(|| cache.get(&id));
+        entered.wait();
+        // Stamped, but gone when read: a reading fault, not a finding about the file.
+        fs::rename(&p, &aside).unwrap();
+        release.wait();
+        assert!(matches!(
+            load.join().unwrap(),
+            Err(Unavailable::ConfigInvalid)
+        ));
+    });
+    fs::rename(&aside, &p).unwrap();
+    let slot = Arc::clone(lock(&cache.slots).get(&id).unwrap());
+    assert!(!matches!(*lock(&slot), State::Bad(_)));
+    assert_eq!(count(&cap, "config_read_failed"), 1);
+    assert_eq!(count(&cap, "config_invalid"), 0);
+    assert_eq!(cache.get(&id).unwrap().unwrap().realm.slug.as_str(), "shop");
+}

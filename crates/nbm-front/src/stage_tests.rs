@@ -2,7 +2,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
 )]
 use super::*;
 use crate::cache::fixtures::{realm, sample_config, REALM_A};
@@ -380,7 +381,7 @@ fn staged_write_with_stages_returned_events() {
     let rt = rt();
     let e = env(&rt);
     let out = rt
-        .block_on(staged_write_with(&e.ctx, |tx| {
+        .block_on(granting_write_with(&e.ctx, |tx| {
             Ok((insert_user(tx)?, two_events()))
         }))
         .unwrap();
@@ -525,15 +526,31 @@ fn a_large_backlog_pauses_grants_and_still_stages_revocations() {
 }
 
 fn write_intent_op(e: &Env, op: &str) {
-    let path = nbm_store::witness::witness_intent_path(&e.paths.witness_dir(), &e.ctx.realm_id);
-    fs::write(path, format!("{{\"op\": \"{op}\"}}")).unwrap();
+    fs::write(intent_path(e), format!("{{\"op\": \"{op}\"}}")).unwrap();
+}
+
+fn intent_path(e: &Env) -> PathBuf {
+    nbm_store::witness::witness_intent_path(&e.paths.witness_dir(), &e.ctx.realm_id)
+}
+
+/// An intent record older than a running op leaves one: an interrupted op's.
+fn write_interrupted_intent(e: &Env, op: &str) {
+    write_intent_op(e, op);
+    let old =
+        std::time::SystemTime::now() - crate::admin_busy::RUNNING_AGE - Duration::from_secs(5);
+    fs::File::options()
+        .write(true)
+        .open(intent_path(e))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
 }
 
 #[test]
 fn an_unfinished_admin_op_pauses_grants_and_still_stages_revocations() {
     let rt = rt();
     let e = env(&rt);
-    write_intent_op(&e, "member.disable");
+    write_interrupted_intent(&e, "member.disable");
     let err = rt
         .block_on(staged_write(&e.ctx, insert_user, two_events()))
         .unwrap_err();
@@ -572,20 +589,90 @@ fn a_grant_waits_for_an_admin_record_that_clears_within_the_wait() {
     assert_eq!(e.users(&rt), 1);
 }
 
+fn insert_member(id: &'static str) -> impl FnOnce(&Transaction) -> Result<(), StoreError> {
+    move |tx| {
+        tx.execute(
+            "INSERT INTO users VALUES (?1, randomblob(16), 'Ann', 'active', 0, 1, 1)",
+            [id],
+        )
+        .map_err(|e| StoreError::Tampered(e.to_string()))?;
+        Ok(())
+    }
+}
+
+fn created(id: &str) -> Vec<Staged> {
+    vec![Staged {
+        event: FrontEvent::UserCreated { user_id: ulid(id) },
+        actor: ClaimedActor::System,
+    }]
+}
+
 #[test]
-fn after_one_full_wait_grants_refuse_at_once_and_revocations_never_wait_behind_them() {
+fn grants_keep_working_through_a_long_admin_op() {
     let rt = rt();
     let e = env(&rt);
-    write_intent_op(&e, "member.reinvite");
+    write_intent_op(&e, "realm.apply");
+    let path = intent_path(&e);
+    // The op runs for 2.5 seconds; grants arrive at its start and in its middle.
+    let clear = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(2500));
+        fs::remove_file(path).unwrap();
+    });
+    let first = staged_write(&e.ctx, insert_member(USER), created(USER));
+    let second = async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let other = "01jf0000000000000000000011";
+        staged_write(&e.ctx, insert_member(other), created(other)).await
+    };
+    let (first, second) = rt.block_on(async { tokio::join!(first, second) });
+    first.unwrap();
+    second.unwrap();
+    clear.join().unwrap();
+    assert_eq!(e.users(&rt), 2);
+}
+
+#[test]
+fn a_grant_waits_for_a_running_op_at_most_the_wait_holding_no_lock() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, "keys.rotate");
     let start = std::time::Instant::now();
-    let err = rt
-        .block_on(staged_write(&e.ctx, insert_user, two_events()))
-        .unwrap_err();
+    let grant = staged_write(&e.ctx, insert_user, two_events());
+    // Meanwhile a sign-out goes through at once: the waiting grant holds no lock.
+    let revoke = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let start = std::time::Instant::now();
+        staged_write(&e.ctx, |_| Ok(()), revocation())
+            .await
+            .unwrap();
+        start.elapsed()
+    };
+    let (granted, revoked) = rt.block_on(async { tokio::join!(grant, revoke) });
+    let err = granted.unwrap_err();
     assert_eq!(err.code, ErrorCode::RealmNotReady);
+    assert!(err.message.contains("keys.rotate"), "{}", err.message);
+    let waited = start.elapsed();
     assert!(
-        start.elapsed() >= crate::admin_busy::WAIT,
-        "the first grant waited"
+        waited >= crate::admin_busy::WAIT,
+        "the grant waited {waited:?}"
     );
+    assert!(
+        waited < crate::admin_busy::WAIT + Duration::from_secs(2),
+        "the grant waited {waited:?}"
+    );
+    assert!(
+        revoked < Duration::from_millis(500),
+        "the sign-out took {revoked:?}"
+    );
+    assert_eq!(e.users(&rt), 0);
+    assert_eq!(e.rows(&rt).len(), 1);
+}
+
+#[test]
+fn an_interrupted_op_refuses_grants_at_once_and_sign_outs_never_wait() {
+    let rt = rt();
+    let e = env(&rt);
+    write_interrupted_intent(&e, "member.reinvite");
     let grants = async {
         let start = std::time::Instant::now();
         for _ in 0..20 {
@@ -602,16 +689,45 @@ fn after_one_full_wait_grants_refuse_at_once_and_revocations_never_wait_behind_t
         start.elapsed()
     };
     let (grants, revoked) = rt.block_on(async { tokio::join!(grants, revoke) });
+    assert!(grants < Duration::from_secs(1), "20 grants took {grants:?}");
     assert!(
-        grants < crate::admin_busy::WAIT,
-        "20 later grants took {grants:?}"
-    );
-    assert!(
-        revoked < crate::admin_busy::WAIT,
-        "the revocation took {revoked:?}"
+        revoked < Duration::from_millis(500),
+        "the sign-out took {revoked:?}"
     );
     assert_eq!(e.users(&rt), 0);
     assert_eq!(e.rows(&rt).len(), 1);
+}
+
+#[test]
+fn a_sign_out_never_waits_for_a_running_admin_op() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, "member.disable");
+    let start = std::time::Instant::now();
+    rt.block_on(staged_write_with(&e.ctx, |_| Ok(((), revocation()))))
+        .unwrap();
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
+        .unwrap();
+    let took = start.elapsed();
+    assert!(
+        took < Duration::from_millis(500),
+        "the sign-outs took {took:?}"
+    );
+    assert_eq!(e.rows(&rt).len(), 2);
+}
+
+#[test]
+fn a_grant_through_the_non_granting_write_is_refused_as_a_bug() {
+    let rt = rt();
+    let e = env(&rt);
+    let err = rt
+        .block_on(staged_write_with(&e.ctx, |tx| {
+            Ok((insert_user(tx)?, two_events()))
+        }))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Internal);
+    assert_eq!(e.users(&rt), 0);
+    assert!(e.rows(&rt).is_empty());
 }
 
 /// Commits configuration revision 2 (the request still holds revision 1): `edit` changes it.

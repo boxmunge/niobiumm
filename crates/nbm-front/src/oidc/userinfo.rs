@@ -12,14 +12,15 @@ use super::token::claims::active_roles;
 use super::token::{no_store_json, throttled, unavailable};
 use crate::http::state::AppState;
 use crate::mw::request_id::ClientIp;
+use crate::mw::source_share::ShareTicket;
 use crate::rate::{Decision, RateKey, USERINFO};
 use crate::realm_ctx::RealmCtx;
 use axum::extract::Path;
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use axum::Router;
+use axum::{Extension, Router};
 use nbm_store::families;
 use nbm_store::members::{self, UserFacts, UserState};
 use nbm_store::{deny, refresh, sessions, StoreError};
@@ -166,6 +167,7 @@ async fn userinfo(
     Path((_realm,)): Path<(String,)>,
     realm: RealmCtx,
     ip: ClientIp,
+    Extension(ticket): Extension<ShareTicket>,
     headers: HeaderMap,
 ) -> Response {
     let now = realm.clock.now();
@@ -185,6 +187,10 @@ async fn userinfo(
         Ok(c) => c,
         Err(bearer::Invalid(why)) => return refused(&realm, why),
     };
+    // A valid access token moves the request to its client's share of front.
+    if ticket.to_client(realm.realm_id, claims.aud).await.is_err() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // The same configuration snapshot as `active_roles` below. `verify_access` found the
     // client in it, so its absence is a broken invariant: refused, never empty roles.
     let Some(client) = (realm.config.clients.iter()).find(|c| c.client_id == claims.aud) else {

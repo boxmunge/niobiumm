@@ -17,7 +17,7 @@ use crate::mw::request_id::{ClientIp, RequestId};
 use crate::rate::{self, Decision, FailureBucket, Levels, RateKey};
 use crate::rate_browser::BrowserKey;
 use crate::realm_ctx::RealmCtx;
-use crate::stage::{staged_write_with, Staged};
+use crate::stage::{granting_write_with, Staged};
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -370,7 +370,7 @@ pub async fn finish<T: Send + 'static>(
     let (now, epoch) = (realm.clock.now(), realm.restore_epoch);
     let origin = Origin::new(realm, ip, rid);
     let (logger, salt) = (realm.logger.clone(), realm.rate_salt);
-    let outcome = staged_write_with(realm, move |tx| {
+    let write = move |tx: &Transaction| {
         let row = match ceremonies::take(tx, &hash, &bound_hash, kind, now, epoch)? {
             Taken::Missing => return Ok((Outcome::Failed(FailReason::Missing, None), Vec::new())),
             Taken::Expired => return Ok((Outcome::Failed(FailReason::Expired, None), Vec::new())),
@@ -401,8 +401,10 @@ pub async fn finish<T: Send + 'static>(
         tx.execute_batch("RELEASE effects")
             .map_err(|e| sqlite(tx, e))?;
         Ok((done, events))
-    })
-    .await;
+    };
+    // A finish may grant access (a new member, a new passkey, an enrolment claimed at
+    // sign-in), so it waits for a running admin op as any grant does.
+    let outcome = granting_write_with(realm, write).await;
     let failure = match outcome {
         Ok(Outcome::Done(value)) => return Ok(Ok(value)),
         Ok(Outcome::Failed(reason, unrecorded)) => {

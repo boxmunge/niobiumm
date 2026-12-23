@@ -19,6 +19,7 @@ use super::userinfo;
 use crate::audit_origin::Origin;
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::mw::source_share::ShareTicket;
 use crate::realm_ctx::RealmCtx;
 use crate::stage::{
     journal_held, staged_write_with, ClaimedActor, FrontEvent, RevokeReason, Staged,
@@ -27,7 +28,7 @@ use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use axum::routing::post;
-use axum::Router;
+use axum::{Extension, Router};
 use nbm_store::{audit, deny, members, refresh, StoreError};
 use nbm_types::{ClientId, RealmId, Ulid};
 use rusqlite::Transaction;
@@ -134,9 +135,10 @@ async fn revoke(
     realm: RealmCtx,
     ip: ClientIp,
     rid: RequestId,
+    Extension(ticket): Extension<ShareTicket>,
     req: Request,
 ) -> Response {
-    run(&state, &realm, &ip, &rid, req)
+    run(&state, &realm, &ip, &rid, &ticket, req)
         .await
         .unwrap_or_else(|r| r)
 }
@@ -146,12 +148,14 @@ async fn run(
     realm: &RealmCtx,
     ip: &ClientIp,
     rid: &RequestId,
+    ticket: &ShareTicket,
     req: Request,
 ) -> Result<Response, Response> {
     let (headers, form) = read_form(req).await?;
     let p = client_auth::presented(&headers, &form).map_err(|_| invalid_client(realm, ROUTE))?;
     client_auth::throttle(state, realm, ip, ROUTE, &p).await?;
     let client = client_auth::verify(realm, ip, ROUTE, &p).await?;
+    client_auth::to_client_share(realm, ticket, &p).await?;
     let text = form.get("token").ok_or_else(|| invalid_request(MISSING))?;
     let origin = Origin::new(realm, ip, rid);
     let cid = client.client_id;

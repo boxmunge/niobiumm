@@ -61,12 +61,14 @@ fn gate_pairs(line: &[u8]) -> Vec<usize> {
 }
 
 /// Under one quote grammar, where the pair begins whose quoted region is still open at one of
-/// `starts`, if any.
+/// `starts` (ascending, as [`gate_pairs`] gives them), if any. One pass over `line`.
 fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool) -> Option<usize> {
     let (mut open, mut escaped, mut in_name, mut value_start) = (false, false, true, false);
     let (mut pair, mut opened_in) = (0, 0);
+    let mut next = starts.iter().copied().peekable();
     for (i, &b) in line.iter().enumerate() {
-        if open && starts.contains(&i) {
+        while next.next_if(|&s| s < i).is_some() {}
+        if open && next.peek() == Some(&i) {
             return Some(opened_in);
         }
         if open {
@@ -173,6 +175,22 @@ pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
 mod tests {
     use super::*;
     use axum::http::HeaderValue;
+
+    /// Many short quoted values, each followed by a gate pair, filling twice the largest head:
+    /// the check stays a few passes over the line, however many gate pairs it holds.
+    #[test]
+    fn the_quote_check_is_linear_in_the_cookie_line() {
+        let unit = "a=\"abcdefghijklmnopqrstuvwxy\";__Host-bm-gate=1;";
+        let line = unit.repeat(64 * 1024 / unit.len());
+        let mut h = HeaderMap::new();
+        h.append(COOKIE, HeaderValue::from_str(&line).unwrap());
+        let start = std::time::Instant::now();
+        for _ in 0..3 {
+            assert_eq!(gate_hider(&h), None);
+        }
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(60), "took {took:?}");
+    }
 
     fn with(origins: &[&str]) -> HeaderMap {
         let mut h = HeaderMap::new();

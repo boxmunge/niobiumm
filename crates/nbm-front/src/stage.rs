@@ -14,7 +14,8 @@ use nbm_types::{
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 /// WebAuthn credential ids are 1-1023 bytes; base64url without padding is at most 1364
 /// characters, and a length of 1 mod 4 never occurs.
@@ -318,13 +319,9 @@ fn refuse_grant_while_held(
 /// the realm is unfinished (its intent record names anything but a plain flush): until it
 /// is finished, the store may not yet show what it removes, such as an invite it voids.
 /// `admin` writes an intent while holding the store's write lock, so this check can't race
-/// one. A moment-long record gets time to clear, before the lock and here, but only once per
-/// record ([`crate::admin_busy`]), so an interrupted op's record is refused at once. A
-/// record that can't be read refuses too. The whole change rolls back.
+/// one. A record that can't be read refuses too. The whole change rolls back. A running op's
+/// record has been waited for before this ([`crate::admin_busy`]); nothing waits here.
 fn refuse_grant_while_admin_busy(witness_dir: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
-    if crate::admin_busy::clears_in_txn(witness_dir, realm_id) {
-        return Ok(());
-    }
     let why = match intent_op(witness_dir, realm_id) {
         Ok(None) => return Ok(()),
         Ok(Some(op)) if op == FLUSH_INTENT_OP => return Ok(()),
@@ -418,7 +415,8 @@ fn still_granted(
 ///
 /// The change and its events commit together or not at all. A marker that cannot be touched
 /// after the commit is logged (`marker_touch_failed`) and the call still succeeds: the rows are
-/// committed, and `admin` flushes on every tick anyway.
+/// committed, and `admin` flushes on every tick anyway. When `events` grant access the write
+/// first waits for a running admin op, as [`granting_write_with`] does.
 ///
 /// # Errors
 /// `internal` for an empty `events` (a change with nothing to journal uses
@@ -436,39 +434,120 @@ pub async fn staged_write<T: Send + 'static>(
             "use RealmStore::write for a change that journals nothing",
         ));
     }
-    staged_write_with(realm, move |tx| Ok((f(tx)?, events))).await
+    let grants = events.iter().any(|e| e.event.grants_access());
+    write_with(realm, grants, move |tx| Ok((f(tx)?, events))).await
 }
 
 /// Like [`staged_write`], but `f` returns the events along with its result, so a change that
 /// decides inside the transaction whether anything is journaled can say so. The marker is
-/// touched only when the returned events are non-empty.
+/// touched only when the returned events are non-empty. `f` must grant no access: a change
+/// that may uses [`granting_write_with`]. This one never waits for an admin op.
 ///
 /// # Errors
-/// `realm_not_ready`; a store error from `f` or from staging, logged.
+/// `internal` when `f` returns an event that grants access; a store error from `f` or from
+/// staging, logged.
 pub async fn staged_write_with<T: Send + 'static>(
     realm: &RealmCtx,
     f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
 ) -> Result<T, NbmError> {
+    write_with(realm, false, f).await
+}
+
+/// Like [`staged_write_with`], for a change that may grant access. While the realm's admin
+/// record looks like a running op's ([`crate::admin_busy`]), the write waits for it, holding
+/// nothing, for at most [`crate::admin_busy::WAIT`] in all: before it starts, and again if
+/// admin started another op before the write took the lock (the transaction is then let go
+/// before `f` runs). An interrupted op's record, or one still there after the wait, refuses
+/// the grants with `realm_not_ready` (retryable); a change that turns out to grant nothing
+/// goes through.
+///
+/// # Errors
+/// `realm_not_ready`; a store error from `f` or from staging, logged.
+pub async fn granting_write_with<T: Send + 'static>(
+    realm: &RealmCtx,
+    f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
+) -> Result<T, NbmError> {
+    write_with(realm, true, f).await
+}
+
+/// `f` waits in its slot until a transaction may run it: one let go for a running admin op
+/// leaves it there for the next try.
+type Slot<F> = Arc<Mutex<Option<F>>>;
+
+async fn write_with<T: Send + 'static, F>(
+    realm: &RealmCtx,
+    may_grant: bool,
+    f: F,
+) -> Result<T, NbmError>
+where
+    F: FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
+{
     let claimed_at = realm.clock.now();
+    let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
+    let deadline = Instant::now()
+        .checked_add(crate::admin_busy::WAIT)
+        .unwrap_or_else(Instant::now);
+    let slot: Slot<F> = Arc::new(Mutex::new(Some(f)));
+    loop {
+        if may_grant {
+            crate::admin_busy::settle(&witness_dir, &realm_id, deadline).await;
+        }
+        if let Some(out) = attempt(realm, may_grant, deadline, claimed_at, &slot).await? {
+            return Ok(out);
+        }
+    }
+}
+
+/// One transaction. With `may_grant`, a record that looks like a running op's, before
+/// `deadline`, ends the transaction before `f` runs, having written nothing: `None`.
+async fn attempt<T: Send + 'static, F>(
+    realm: &RealmCtx,
+    may_grant: bool,
+    deadline: Instant,
+    claimed_at: i64,
+    slot: &Slot<F>,
+) -> Result<Option<T>, NbmError>
+where
+    F: FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
+{
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
     let (logger, slug) = (realm.logger.clone(), realm.slug.clone());
     let (decided, config_path) = (Arc::clone(&realm.config), realm.store.config_path());
-    crate::admin_busy::settle(&witness_dir, &realm_id).await;
+    let slot = Arc::clone(slot);
     realm
         .store
         .write_staged(
             move |tx| {
+                // Admin writes an intent only while it holds this lock, so what this sees
+                // holds for the whole transaction.
+                if may_grant
+                    && Instant::now() < deadline
+                    && crate::admin_busy::record(&witness_dir, &realm_id)
+                        == crate::admin_busy::Record::Running
+                {
+                    return Ok((None, false));
+                }
+                let f = slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                    .ok_or_else(|| internal("a staged write ran its change twice"))?;
                 let (out, events) = f(tx)?;
                 if events.iter().any(|e| e.event.grants_access()) {
+                    if !may_grant {
+                        return Err(internal(
+                            "a change that grants access was written with staged_write_with; use granting_write_with",
+                        ));
+                    }
+                    refuse_grant_while_admin_busy(&witness_dir, &realm_id)?;
                     // What it grants was decided from the request's configuration.
                     still_granted(tx, &decided, &config_path, &realm_id, &events)?;
-                    refuse_grant_while_admin_busy(&witness_dir, &realm_id)?;
                     refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
                 }
                 for event in &events {
                     outbox::stage(tx, &event.to_row(claimed_at))?;
                 }
-                Ok((out, !events.is_empty()))
+                Ok((Some(out), !events.is_empty()))
             },
             move |marker, e| {
                 logger.emit_coalesced(
@@ -486,6 +565,15 @@ pub async fn staged_write_with<T: Send + 'static>(
             },
         )
         .await
+}
+
+fn internal(what: &str) -> StoreError {
+    StoreError::Refused(NbmError::new(
+        ErrorCode::Internal,
+        None,
+        what.to_owned(),
+        "report this as a bug",
+    ))
 }
 
 #[cfg(test)]

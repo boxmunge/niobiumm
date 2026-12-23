@@ -56,6 +56,13 @@ fn page_invited<'h>(
     b
 }
 
+/// The admin page's "More members" link, if it has one.
+fn next_members(page: &str) -> Option<String> {
+    let (_, rest) = page.split_once(&format!("href=\"/r/{SLUG}/admin?after="))?;
+    let id = rest.split('"').next()?;
+    Some(format!("/r/{SLUG}/admin?after={id}"))
+}
+
 /// One members-table row of the admin page: (user id, name, roles text, passkey count).
 fn rows(page: &str) -> Vec<(String, String, String, u64)> {
     let body = page.split("<tbody>").nth(1).expect("members table");
@@ -285,12 +292,27 @@ fn members_1000_admin_page_timed() {
     let mut auth = TestAuthenticator::new();
     let mut a = admin_browser(&h, SLUG, "192.0.2.31", &mut auth);
     let path = format!("/r/{SLUG}/admin");
+    // The page shows the first 50 members and a "More members" link; following the links
+    // reaches all 1,000.
     let mut page_times = [Duration::ZERO; 3];
     for t in &mut page_times {
         let (page, took) = a.get_timed(&path);
-        assert_eq!(rows(&page.0).len(), 1000);
+        assert_eq!(rows(&page.0).len(), 50);
+        assert!(page.0.contains("More members"));
         *t = took;
     }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut next = Some(path.clone());
+    let walk = std::time::Instant::now();
+    while let Some(at) = next {
+        let (page, _) = a.get_timed(&at);
+        for (href, ..) in rows(&page.0) {
+            assert!(seen.insert(href), "a member listed twice");
+        }
+        next = next_members(&page.0);
+    }
+    let walk = walk.elapsed();
+    assert_eq!(seen.len(), 1000);
     let mut list_times = [Duration::ZERO; 3];
     for t in &mut list_times {
         let start = std::time::Instant::now();
@@ -302,7 +324,7 @@ fn members_1000_admin_page_timed() {
     }
     let (page, list) = (median(page_times), median(list_times));
     println!(
-        "admin page median {page:?} {page_times:?}; member.list median {list:?} {list_times:?}"
+        "admin page median {page:?} {page_times:?}; all 20 pages {walk:?}; member.list median {list:?} {list_times:?}"
     );
     assert!(h.scan_all().is_empty());
 }

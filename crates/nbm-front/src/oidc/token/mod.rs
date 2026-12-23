@@ -10,6 +10,7 @@ use crate::http::state::AppState;
 use crate::log::{Level, Line, Logger};
 use crate::mw::body_limit::MAX_BODY;
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::mw::source_share::ShareTicket;
 use crate::realm_ctx::RealmCtx;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
@@ -20,7 +21,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 use axum::routing::post;
-use axum::Router;
+use axum::{Extension, Router};
 use nbm_types::{canonical_json, NbmError};
 use percent_encoding::percent_decode;
 use std::collections::BTreeMap;
@@ -264,8 +265,9 @@ pub async fn read_form(req: Request) -> Result<(HeaderMap, Form), Response> {
     Ok((parts.headers, form))
 }
 
-/// The form and the presented credentials, past the cheap throttles; the secret is not yet
-/// checked, so a throttled request burns nothing (a code included).
+/// The form and the presented credentials, past the cheap throttles; the secret is only
+/// compared in memory, so a throttled request burns nothing (a code included). A request
+/// whose secret verifies moves to its client's share of front ([`client_auth::to_client_share`]).
 ///
 /// # Errors
 /// The `invalid_request`, `invalid_client`, `429` or `503` response.
@@ -273,12 +275,14 @@ pub async fn throttled_form(
     state: &AppState,
     realm: &RealmCtx,
     ip: &ClientIp,
+    ticket: &ShareTicket,
     req: Request,
 ) -> Result<(Form, client_auth::Presented), Response> {
     let (headers, form) = read_form(req).await?;
     let presented =
         client_auth::presented(&headers, &form).map_err(|_| invalid_client(realm, ROUTE))?;
     client_auth::throttle(state, realm, ip, ROUTE, &presented).await?;
+    client_auth::to_client_share(realm, ticket, &presented).await?;
     Ok((form, presented))
 }
 
@@ -288,9 +292,10 @@ async fn token(
     realm: RealmCtx,
     ip: ClientIp,
     rid: RequestId,
+    Extension(ticket): Extension<ShareTicket>,
     req: Request,
 ) -> Response {
-    let (form, p) = match throttled_form(&state, &realm, &ip, req).await {
+    let (form, p) = match throttled_form(&state, &realm, &ip, &ticket, req).await {
         Ok(v) => v,
         Err(resp) => return resp,
     };

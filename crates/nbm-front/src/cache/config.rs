@@ -1,12 +1,13 @@
 //! Per-realm configuration cache: stat on every call, reload when the file's stamp changes.
 //! A file that fails to load is unavailable for as long as its stamp stands; there is no
-//! last-good copy.
+//! last-good copy. A load that failed because reading failed is not recorded: the next call
+//! loads again.
 use super::Unavailable;
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
 use nbm_store::{read_config, RealmConfig};
 use nbm_types::paths::Paths;
-use nbm_types::RealmId;
+use nbm_types::{ErrorCode, RealmId};
 use std::collections::HashMap;
 use std::io;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -117,6 +118,19 @@ impl ConfigCache {
                 let cfg = Arc::new(cfg);
                 *state = State::Good(now, Arc::clone(&cfg));
                 Ok(Some(cfg))
+            }
+            // Reading failed (out of descriptors, an I/O error): nothing is learned about
+            // the file, so nothing is recorded and the next call loads again.
+            Err(e) if e.code == ErrorCode::Internal => {
+                self.logger.emit_coalesced(
+                    &format!("config_read_failed {id}"),
+                    Line::new(
+                        Level::Error,
+                        "config_read_failed",
+                        format!("{} ({}): {}", e.message, e.code.as_str(), e.fix),
+                    ),
+                );
+                Err(Unavailable::ConfigInvalid)
             }
             Err(e) => {
                 self.log(format!("{} ({}): {}", e.message, e.code.as_str(), e.fix));

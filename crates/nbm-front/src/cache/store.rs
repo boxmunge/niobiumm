@@ -5,7 +5,13 @@
 //! The async side only stats files and takes short locks. A realm's connection lock is an
 //! async lock, taken before a pool permit is: requests queued on one busy realm hold no pool
 //! thread, so they cannot stall other realms. Every SQLite call, and every connection open or
-//! close, runs on the pool with that lock held.
+//! close, runs on the pool with that lock held. The queue on that lock is bounded
+//! ([`MAX_WAITERS`]): a realm with a full queue answers busy at once, so requests piling up on
+//! one realm cannot take the memory every realm shares.
+//!
+//! A check that failed because reading failed (out of descriptors, an I/O error) says nothing
+//! about the files, so it is never reused: the request answers `503` and the next one checks
+//! again.
 use super::restore::{self, Check, Inputs, NotReadyState, Opened};
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
@@ -23,11 +29,33 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
+/// The most requests that may hold or wait for one realm's connection at once. Half of
+/// front's in-flight cap, so one realm can never hold every request slot.
+pub const MAX_WAITERS: usize = crate::http::serve::MAX_IN_FLIGHT / 2;
+
 type Conn = Option<Store>;
-type ConnGuard = OwnedMutexGuard<Conn>;
+
+/// The connection lock, with the queue place that was taken to wait for it.
+struct ConnGuard {
+    conn: OwnedMutexGuard<Conn>,
+    _place: OwnedSemaphorePermit,
+}
+
+impl std::ops::Deref for ConnGuard {
+    type Target = Conn;
+    fn deref(&self) -> &Conn {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for ConnGuard {
+    fn deref_mut(&mut self) -> &mut Conn {
+        &mut self.conn
+    }
+}
 
 /// A witness file's stamp, or the kind of error stamping it gave.
 type Mark = Result<Option<FileStamp>, io::ErrorKind>;
@@ -49,6 +77,8 @@ struct Checked {
 
 struct Slot {
     conn: Arc<tokio::sync::Mutex<Conn>>,
+    /// Places in the queue for `conn`: [`MAX_WAITERS`].
+    places: Arc<Semaphore>,
     last_used: Mutex<Instant>,
     checked: Mutex<Checked>,
 }
@@ -57,6 +87,7 @@ impl Slot {
     fn new() -> Self {
         Self {
             conn: Arc::new(tokio::sync::Mutex::new(None)),
+            places: Arc::new(Semaphore::new(MAX_WAITERS)),
             last_used: Mutex::new(Instant::now()),
             checked: Mutex::new(Checked::default()),
         }
@@ -71,8 +102,22 @@ impl Slot {
     }
 
     /// Waits for the connection lock without holding a pool thread.
-    async fn conn(&self) -> ConnGuard {
-        Arc::clone(&self.conn).lock_owned().await
+    ///
+    /// # Errors
+    /// `internal` (answered `503`) when [`MAX_WAITERS`] requests already hold or wait for it.
+    async fn conn(&self, id: &RealmId) -> Result<ConnGuard, NbmError> {
+        let place = Arc::clone(&self.places).try_acquire_owned().map_err(|_| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("realm {id} is busy: {MAX_WAITERS} requests already wait for its store"),
+                "Retry shortly. If this persists, check what sends this realm so many requests.",
+            )
+        })?;
+        Ok(ConnGuard {
+            conn: Arc::clone(&self.conn).lock_owned().await,
+            _place: place,
+        })
     }
 
     /// Blocking: drops the connection and forgets the verdict, so a reopen checks again.
@@ -180,7 +225,11 @@ impl Inner {
     /// Blocking, with the slot's connection lock held: reuses the last verdict while the
     /// witness marks are unchanged (and a ready realm's connection is open); otherwise opens
     /// the store if needed and runs the checks again.
-    fn refresh(&self, id: &RealmId, slot: &Slot, conn: &mut Conn) -> Opened {
+    ///
+    /// # Errors
+    /// `internal` when the check failed because reading failed; nothing is cached, so the
+    /// next call checks again.
+    fn refresh(&self, id: &RealmId, slot: &Slot, conn: &mut Conn) -> Result<Opened, NbmError> {
         // Stamp before reading, so a change after the stamp is seen by the next call.
         let marks = self.marks(id);
         let reusable = {
@@ -193,7 +242,7 @@ impl Inner {
             }
         };
         if let Some(o) = reusable {
-            return o;
+            return Ok(o);
         }
         let path = self.paths.store(id);
         let store = match stamp(&path) {
@@ -228,6 +277,12 @@ impl Inner {
             gen,
             head,
         });
+        if let Err(f) = &verdict {
+            if f.transient {
+                slot.close(conn);
+                return Err(self.unreadable(id, f));
+            }
+        }
         let (opened, line) = {
             let mut c = lock(&slot.checked);
             c.open = conn.is_some();
@@ -246,7 +301,28 @@ impl Inner {
         if let Some(line) = line {
             self.logger.emit(line);
         }
-        opened
+        Ok(opened)
+    }
+
+    /// A check that failed because reading failed: logged once a minute, and the call is
+    /// refused. The caller has forgotten any verdict.
+    fn unreadable(&self, id: &RealmId, f: &restore::Failure) -> NbmError {
+        let msg = format!(
+            "realm {id}: could not read its store or witness files ({}): {}; checked again on \
+             the next request",
+            f.check.name(),
+            f.detail
+        );
+        self.logger.emit_coalesced(
+            &format!("store_read_failed {id}"),
+            Line::new(Level::Error, "store_read_failed", msg.clone()),
+        );
+        NbmError::new(
+            ErrorCode::Internal,
+            None,
+            msg,
+            "Check the data volume and front's file-descriptor limit if this persists.",
+        )
     }
 
     fn open_and_read(
@@ -329,6 +405,14 @@ impl RealmStores {
         match stamp(&inner.paths.store(id)) {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(self.missing(id, None).await),
+            Err(e) if restore::io_is_transient(&e) => {
+                let f = restore::Failure {
+                    check: restore::Check::StoreUnreadable,
+                    detail: format!("{}: {e}", inner.paths.store(id).display()),
+                    transient: true,
+                };
+                return Err(inner.unreadable(id, &f));
+            }
             Err(e) => return Ok(self.missing(id, Some(e)).await),
         }
         let slot = Arc::clone(
@@ -347,9 +431,12 @@ impl RealmStores {
         let opened = match fast {
             Some(o) => o,
             None => {
-                let mut conn = slot.conn().await;
+                let mut conn = slot.conn(id).await?;
                 let (i, s, rid) = (Arc::clone(inner), Arc::clone(&slot), *id);
-                inner.pool.run(move || i.refresh(&rid, &s, &mut conn)).await
+                inner
+                    .pool
+                    .run(move || i.refresh(&rid, &s, &mut conn))
+                    .await?
             }
         };
         let store = RealmStore {
@@ -364,17 +451,20 @@ impl RealmStores {
         let inner = &self.0;
         let removed = lock(&inner.slots).remove(id);
         if let Some(old) = removed {
-            let mut conn = old.conn().await;
+            // Not bounded by the queue: the slot is gone, so no request queues behind this.
+            let mut conn = Arc::clone(&old.conn).lock_owned().await;
             inner.pool.run(move || old.close(&mut conn)).await;
         }
         let f = match err {
             None => restore::Failure {
                 check: restore::Check::StoreMissing,
                 detail: "the realm store does not exist".into(),
+                transient: false,
             },
             Some(e) => restore::Failure {
                 check: restore::Check::StoreUnreadable,
                 detail: format!("{}: {e}", inner.paths.store(id).display()),
+                transient: false,
             },
         };
         inner.logger.emit_coalesced(
@@ -478,12 +568,12 @@ impl RealmStore {
             return Err(not_ready(&self.id, NotReadyState::AwaitingFinalise));
         };
         slot.touch();
-        let mut conn = slot.conn().await;
+        let mut conn = slot.conn(&self.id).await?;
         let (inner, id) = (Arc::clone(&self.inner), self.id);
         self.inner
             .pool
             .run(move || {
-                let opened = inner.refresh(&id, &slot, &mut conn);
+                let opened = inner.refresh(&id, &slot, &mut conn)?;
                 match (opened, conn.as_mut()) {
                     (Opened::Ready { .. }, Some(s)) => Ok(op(s)),
                     (Opened::Ready { .. }, None) => Err(NbmError::new(

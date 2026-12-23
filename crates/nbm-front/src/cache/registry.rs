@@ -1,13 +1,14 @@
 //! The registry cache: stat `config/registry.json` on every call and reload when its stamp
 //! changes. When the file is missing the registry is built read-only in memory from the
 //! configuration files, and rebuilt when the configuration directory changes. Front never
-//! writes the registry.
+//! writes the registry. A load that failed because reading failed is not kept: the next call
+//! loads again.
 use super::Unavailable;
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
 use nbm_store::{read_config, read_registry, RealmConfig, Registry};
 use nbm_types::paths::Paths;
-use nbm_types::RealmId;
+use nbm_types::{ErrorCode, RealmId};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -32,6 +33,9 @@ struct Loaded {
     value: Result<Registry, String>,
     /// Configuration files skipped while building.
     skipped: Vec<String>,
+    /// A file could not be read (out of descriptors, an I/O error): the result says nothing
+    /// about the files, so it is not kept and the next call loads again.
+    transient: bool,
 }
 
 #[derive(Default)]
@@ -123,19 +127,27 @@ impl RegistryCache {
 
     fn load(&self, source: &Source, stat_err: Option<String>) -> Loaded {
         match source {
-            Source::File(_) => Loaded {
-                value: read_registry(&self.paths.config_dir())
-                    .map_err(|e| format!("{} ({}): {}", e.message, e.code.as_str(), e.fix)),
-                skipped: Vec::new(),
-            },
+            Source::File(_) => {
+                let read = read_registry(&self.paths.config_dir());
+                let transient = matches!(&read, Err(e) if e.code == ErrorCode::Internal);
+                Loaded {
+                    value: read
+                        .map_err(|e| format!("{} ({}): {}", e.message, e.code.as_str(), e.fix)),
+                    skipped: Vec::new(),
+                    transient,
+                }
+            }
+            // Stamped again on every call, so the entry is replaced as soon as the error goes.
             Source::StatErr(..) => Loaded {
                 value: Err(stat_err.unwrap_or_default()),
                 skipped: Vec::new(),
+                transient: false,
             },
             Source::Built { files, .. } => {
                 let dir = self.paths.config_dir();
                 let mut configs: Vec<RealmConfig> = Vec::new();
                 let mut skipped = Vec::new();
+                let mut transient = false;
                 for (name, _) in files {
                     let path = dir.join(name);
                     let read = rlm_stem(name)
@@ -143,8 +155,12 @@ impl RegistryCache {
                         .transpose()
                         .map_err(|e| e.message)
                         .and_then(|id| {
-                            id.ok_or_else(|| "bad name".to_owned())
-                                .and_then(|id| read_config(&path, &id).map_err(|e| e.message))
+                            id.ok_or_else(|| "bad name".to_owned()).and_then(|id| {
+                                read_config(&path, &id).map_err(|e| {
+                                    transient |= e.code == ErrorCode::Internal;
+                                    e.message
+                                })
+                            })
                         });
                     match read {
                         Ok(c) => configs.push(c),
@@ -156,6 +172,7 @@ impl RegistryCache {
                 Loaded {
                     value: Registry::build(&configs, &[]).map_err(|e| e.message),
                     skipped,
+                    transient,
                 }
             }
         }
@@ -181,6 +198,15 @@ impl RegistryCache {
             if slot.generation != seen {
                 // Another caller stored while we loaded: discard ours and look again.
                 continue;
+            }
+            if loaded.transient {
+                let why = loaded.skipped.join("; ");
+                let why = loaded.value.err().unwrap_or(why);
+                self.logger.emit_coalesced(
+                    "registry_read_failed",
+                    Line::new(Level::Error, "registry_read_failed", why),
+                );
+                return Err(Unavailable::RegistryInvalid);
             }
             for msg in loaded.skipped {
                 self.log("config_invalid", msg);

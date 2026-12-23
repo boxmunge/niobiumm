@@ -135,3 +135,22 @@ fn registry_reload_on_inode_change_with_older_mtime() {
     fs::rename(&staged, dir.join("registry.json")).unwrap();
     assert_eq!(cache.get().unwrap().slugs.len(), 2);
 }
+
+#[test]
+fn registry_read_fault_is_not_kept() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_r, paths, cache) = setup();
+    let dir = paths.config_dir();
+    let a = Registry::build(&[sample_config(REALM_A, "shop", "a.example.com", &[])], &[]).unwrap();
+    write_registry(&dir, &a).unwrap();
+    let file = dir.join("registry.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        // Running with the power to read any file: the fault cannot be made here.
+        return;
+    }
+    assert_eq!(cache.get().unwrap_err(), Unavailable::RegistryInvalid);
+    assert!(cache.entry.lock().unwrap().entry.is_none());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(cache.get().unwrap().slugs.len(), 1);
+}

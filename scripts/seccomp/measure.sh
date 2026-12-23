@@ -8,7 +8,7 @@
 # Usage: measure.sh <x86_64|aarch64> <image> <out-dir>. Needs passwordless sudo, docker,
 # bpftrace, auditd, scmp_sys_resolver, cargo-zigbuild (install-zig.sh) and the musl target.
 # Writes <out>/fresh/{native,inproc,container}-<arch>.txt, <out>/draft/*.json (profiles generated
-# from the fresh lists alone) and <out>/raw/.
+# from the fresh lists plus the committed lines carry-over.txt names) and <out>/raw/.
 set -eu
 die() { echo "measure: $*" >&2; exit 1; }
 [ "$#" -eq 3 ] || die "usage: measure.sh <x86_64|aarch64> <image> <out-dir>"
@@ -110,21 +110,31 @@ stop_trace
 [ "$rc" -eq 0 ] || die "the in-process suites failed under the trace (exit $rc)"
 sh scripts/seccomp/collect.sh inproc "$out/raw/inproc.bt" "$arch" "$out/fresh/inproc-$arch.txt"
 
-# A repo root for the generator holding only this run's lists: the committed lists and
-# test-only.txt may not exist yet (first measurement).
+# A repo root for the generator holding this run's lists, each with the committed lines that
+# carry-over.txt names (the lines the drift check accepts a run missing, so the draft and the
+# log-mode profiles allow what the committed profiles do). The committed lists, test-only.txt
+# and the rest may not exist yet (first measurement).
 draft=$out/draft-root
 mkdir -p "$draft/deploy/seccomp/measured"
-for f in test-only.txt inproc-only.txt; do
+for f in test-only.txt inproc-only.txt carry-over.txt; do
   if [ -f "deploy/seccomp/$f" ]; then cp "deploy/seccomp/$f" "$draft/deploy/seccomp/"; else : > "$draft/deploy/seccomp/$f"; fi
 done
-cp "$out/fresh/native-$arch.txt" "$out/fresh/inproc-$arch.txt" "$draft/deploy/seccomp/measured/"
+awk '!/^[ \t]*(#|$)/ { print $1, $2, $3 }' "$draft/deploy/seccomp/carry-over.txt" > "$out/raw/carried.txt"
+# draft_list <lane>: the fresh list plus its committed lines that carry-over.txt names.
+draft_list() {
+  l=$1-$arch.txt
+  { cat "$out/fresh/$l"; [ ! -f "deploy/seccomp/measured/$l" ] || grep -Fxf "$out/raw/carried.txt" "deploy/seccomp/measured/$l" || true; } \
+    | LC_ALL=C sort -u > "$draft/deploy/seccomp/measured/$l"
+}
+draft_list native
+draft_list inproc
 
 # Container lane. The two seccomp:: tests assert enforcement, which log mode does not do.
 lost() { sudo auditctl -s | awk '$1 == "lost" { print $2 }'; }
 sudo auditctl -b 65536 -r 0 > /dev/null
 lost_before=$(lost)
 [ -n "$lost_before" ] || die "auditctl -s reports no lost counter: is auditd running?"
-NBM_SECCOMP_ROOT=$draft NBM_SECCOMP_ARCHS=$arch sh scripts/seccomp-profiles.sh log "$out/logmode" "$out/fresh/native-$arch.txt"
+NBM_SECCOMP_ROOT=$draft NBM_SECCOMP_ARCHS=$arch sh scripts/seccomp-profiles.sh log "$out/logmode" "$draft/deploy/seccomp/measured/native-$arch.txt"
 # Canaries: a container under a log-everything profile, as a uid the collector drops, before
 # (64198) and after (64199) the suite. Their records prove the SCMP_ACT_LOG -> auditd ->
 # ausearch path works over the whole run (a rotated-away log loses the first canary), so an
@@ -157,7 +167,7 @@ sh scripts/seccomp/collect.sh container "$out/raw/container.raw" "$arch" "$out/f
 docker version --format '{{range .Server.Components}}{{.Name}} {{.Version}}{{"\n"}}{{end}}' \
   > "$out/fresh/runtime-$arch.info"
 
-# Draft profiles from this run's lists alone.
-cp "$out/fresh/container-$arch.txt" "$draft/deploy/seccomp/measured/"
+# Draft profiles from this run's lists and the carried lines.
+draft_list container
 NBM_SECCOMP_ROOT=$draft NBM_SECCOMP_ARCHS=$arch sh scripts/seccomp-profiles.sh generate "$out/draft"
 echo "measure: $arch done; lists in $out/fresh, draft profiles in $out/draft"

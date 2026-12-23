@@ -115,6 +115,7 @@ sys front mmap
 sys front mprotect
 sys front mremap
 sys front munmap
+sys front nanosleep
 sys front open
 sys front openat
 sys front pipe2

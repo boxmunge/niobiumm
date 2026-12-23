@@ -87,7 +87,13 @@ pub(crate) async fn keys_consistent(ctx: &Ctx, id: RealmId, cfg: &RealmConfig) -
 /// A refusal stays in `journal_refused` for 24 hours of admin's clock.
 const REFUSED_WINDOW_SECS: i64 = 86_400;
 
-fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Vec<Value> {
+fn realm_warnings(
+    id: &RealmId,
+    f: &Inspection,
+    throttled: bool,
+    now: i64,
+    starting: bool,
+) -> Vec<Value> {
     let mut w = Vec::new();
     if f.journal
         .as_ref()
@@ -105,7 +111,8 @@ fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Ve
             "The realm's store failed its integrity check, so the realm is awaiting finalise.",
         ));
     }
-    if f.state == RealmState::StoreNotMigrated {
+    // Start-up migrates the stores: one below the schema before then has not failed.
+    if f.state == RealmState::StoreNotMigrated && !starting {
         w.push(migration_failed(id, f));
     }
     if f.intent_open {
@@ -234,6 +241,8 @@ fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> 
 
 pub async fn health(ctx: &Ctx) -> Value {
     let (signer, throttled, audit) = signer_status(ctx).await;
+    // Taken before the reads: a read made while start-up work runs may predate it.
+    let starting = ctx.starting.is_on();
     let found = inspect_all(ctx).await;
     let now = ctx.clock.now();
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
@@ -249,7 +258,8 @@ pub async fn health(ctx: &Ctx) -> Value {
             .as_ref()
             .and_then(|k| rfc3339_u64(k.active_since.saturating_add(ROTATE_AFTER_SECS)).ok());
         realms.push(json!({
-            "realm": entry.slug, "realm_id": id, "state": f.state,
+            "realm": entry.slug, "realm_id": id,
+            "state": crate::startup::shown_state(starting, f.state),
             "store_schema": f.meta.as_ref().map(|m| m.store_schema),
             "active_kid": keys.as_ref().map(|k| k.active_kid.clone()),
             "journal_last_seq": f.journal.as_ref().map_or(0, |j| j.head.seq),
@@ -258,7 +268,7 @@ pub async fn health(ctx: &Ctx) -> Value {
             "journal_pending": f.stats.as_ref().map(|s| s.outbox_pending),
             "journal_head_ok": f.journal_head_ok,
             "keys_consistent": consistent,
-            "warnings": realm_warnings(id, f, throttled.contains(&id.to_string()), now),
+            "warnings": realm_warnings(id, f, throttled.contains(&id.to_string()), now, starting),
             "key_rotation_due_at": due,
         }));
     }
@@ -280,6 +290,9 @@ pub async fn health(ctx: &Ctx) -> Value {
         })
         .await;
     unknown.extend(audit);
+    if starting {
+        unknown.push(crate::startup::warning());
+    }
     json!({
         "version": env!("CARGO_PKG_VERSION"), "contract": 2, "store_schema": STORE_SCHEMA,
         "signer": signer, "journal_writable": journal_writable,

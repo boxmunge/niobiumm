@@ -183,67 +183,6 @@ fn create_shared_dir(dir: &std::path::Path, mode: rustix::fs::RawMode) -> Result
         .map_err(|e| io_fail("cannot chmod", dir, &e))
 }
 
-/// Notes, in admin's own run directory, that start-up has not finished its work on the
-/// stores. If the note is already there, the last start-up ended before admin was serving
-/// (a store open that ended the process, say), so this one binds the socket first and does
-/// that work afterwards: no store can keep admin from serving.
-struct StartUp {
-    note: std::path::PathBuf,
-    serve_first: bool,
-}
-
-impl StartUp {
-    fn begin(paths: &Paths) -> Result<Self, NbmError> {
-        let dir = paths.admin_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
-        let note = dir.join("starting");
-        let serve_first = match std::fs::symlink_metadata(&note) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => return Err(io_fail("cannot inspect", &note, &e)),
-        };
-        if !serve_first {
-            std::fs::File::create(&note).map_err(|e| io_fail("cannot create", &note, &e))?;
-        }
-        Ok(Self { note, serve_first })
-    }
-
-    fn done(&self) {
-        if let Err(e) = std::fs::remove_file(&self.note) {
-            eprintln!("admin: cannot remove {}: {e}", self.note.display());
-        }
-    }
-}
-
-/// Migrates every store, finishes every interrupted operation, rebuilds the registry and
-/// flushes every realm.
-async fn start_up_work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
-    crate::migrate_stores::migrate_all(ctx).await;
-    let recovery = crate::recover::recover_all(ctx).await?;
-    // A crash after an op's last commit step but before its registry rebuild leaves no
-    // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
-    // instance with no registry file keeps none). A too-new instance journal leaves the
-    // registry as the only realm set admin has, so it is not rebuilt then: every realm
-    // in it is marked journal_too_new instead.
-    let (reg_paths, (reg_realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
-    let has_registry = reg_paths.config_dir().join("registry.json").exists();
-    if too_new {
-        let marked = ctx
-            .pool
-            .run(move || crate::registry::mark_all_too_new(&reg_paths))
-            .await;
-        if let Err(e) = marked {
-            eprintln!("admin: the registry could not mark every realm journal_too_new: {e}");
-        }
-    } else if !reg_realms.is_empty() || has_registry {
-        ctx.pool
-            .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
-            .await;
-    }
-    crate::flush::flush_all(ctx).await;
-    Ok(recovery)
-}
-
 impl Server {
     /// Opens the realm set, connects to the signer (retrying for 30 s), finishes every
     /// interrupted operation, flushes every realm, and only then binds the socket at mode
@@ -264,8 +203,9 @@ impl Server {
             })
     }
 
-    /// As [`Server::bind`], but `None` when `stop` resolves while admin still waits for the
-    /// signer: a stop during start-up ends it at once, before anything was recovered.
+    /// As [`Server::bind`], but `None` when `stop` resolves before the socket is bound: while
+    /// admin waits for the signer, or during the start-up work on the stores, which the next
+    /// start does again.
     ///
     /// # Errors
     /// As [`Server::bind`].
@@ -280,9 +220,10 @@ impl Server {
         ensure_stores_dir(&paths)?;
         crate::to_wal::clear(&paths)?;
         let realms = RealmTable::load(&paths)?;
+        let mut stop = std::pin::pin!(stop);
         let signer = tokio::select! {
             s = SignerHandle::connect(paths.clone(), cfg.signer_uid, cfg.signer_window) => s?,
-            () = stop => return Ok(None),
+            () = stop.as_mut() => return Ok(None),
         };
         let ctx = Arc::new(Ctx {
             config_lock: tokio::sync::Mutex::new(()),
@@ -292,21 +233,30 @@ impl Server {
             realms,
             locks: RealmLocks::default(),
             pool: Pool::new(),
+            starting: crate::startup::Starting::default(),
         });
         let swept = crate::export_file::sweep_partials(&ctx.paths.export_dir())?;
         if swept > 0 {
             eprintln!("admin: removed {swept} partial export file(s)");
         }
-        let starting = StartUp::begin(&ctx.paths)?;
-        let recovery = if starting.serve_first {
+        let serve_first = crate::startup::begin(&ctx.paths)?;
+        let recovery = if serve_first {
             eprintln!(
                 "admin: the last start-up ended before admin was serving; this one serves first and finishes recovery and the flush afterwards"
             );
             RecoveryReport::default()
         } else {
             // A refusal is not an interrupted start-up: the next start refuses the same way.
-            let report = start_up_work(&ctx).await;
-            starting.done();
+            // Nor is a stop: it ends the work where it is, and the next start does it again.
+            let report = tokio::select! {
+                r = crate::startup::work(&ctx) => r,
+                () = stop.as_mut() => {
+                    crate::startup::clear_note(&ctx.paths);
+                    eprintln!("admin: stopped during start-up; the next start finishes its work on the stores");
+                    return Ok(None);
+                }
+            };
+            crate::startup::clear_note(&ctx.paths);
             report?
         };
         let sock = ctx.paths.admin_sock();
@@ -317,14 +267,8 @@ impl Server {
         let listener = UnixListener::bind(&sock).map_err(|e| io_fail("cannot bind", &sock, &e))?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| io_fail("cannot chmod", &sock, &e))?;
-        if starting.serve_first {
-            let ctx = Arc::clone(&ctx);
-            tokio::spawn(async move {
-                if let Err(e) = start_up_work(&ctx).await {
-                    eprintln!("admin: start-up recovery failed: {} ({})", e.message, e.fix);
-                }
-                starting.done();
-            });
+        if serve_first {
+            crate::startup::spawn_in_background(&ctx);
         }
         Ok(Some(Self {
             listener,
@@ -374,6 +318,10 @@ impl Server {
         // realm's lock behind whatever is running.
         for task in &background {
             task.abort();
+        }
+        if self.ctx.starting.is_on() {
+            // Stopped, not failed: the next start does the work before it serves.
+            crate::startup::clear_note(&self.ctx.paths);
         }
         eprintln!("admin: shutting down; flushing staged events");
         final_flush(&self.ctx).await

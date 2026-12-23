@@ -45,6 +45,14 @@ pub async fn dispatch(ctx: &Ctx, req: Request) -> Value {
 }
 
 async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
+    // While start-up work on the stores runs, only the reports answer.
+    let report = matches!(
+        req.op,
+        Op::Ping | Op::Health | Op::RealmList | Op::RealmStatus
+    );
+    if !report && ctx.starting.is_on() {
+        return Err(crate::startup::refusal());
+    }
     match req.op {
         Op::Ping => {
             envelope::parse_args::<NoArgs>(&req.args)?;

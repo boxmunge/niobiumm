@@ -20,6 +20,8 @@ pub enum ErrorCode {
     CapExceeded,
     Conflict,
     Internal,
+    /// Admin is serving while it finishes its start-up work on the stores: retry later.
+    AdminStarting,
 }
 
 impl ErrorCode {
@@ -40,6 +42,7 @@ impl ErrorCode {
             Self::CapExceeded => "cap_exceeded",
             Self::Conflict => "conflict",
             Self::Internal => "internal",
+            Self::AdminStarting => "admin_starting",
         }
     }
 }

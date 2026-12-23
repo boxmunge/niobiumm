@@ -40,6 +40,7 @@ async fn ctx_for(env: &Env) -> Ctx {
         clock: Arc::new(nbm_types::SystemClock),
         locks: RealmLocks::default(),
         pool: nbm_store::Pool::new(),
+        starting: Default::default(),
     }
 }
 

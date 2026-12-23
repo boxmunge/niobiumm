@@ -133,7 +133,7 @@ Any mismatch (an unexpected trigger, view, index or table, a changed column, a w
 
 **Accepted residual:** a crafted database file can attack SQLite's own parser in `admin` before any of these checks runs. This is mitigated by defensive mode, the schema check, and SQLite's long fuzzing record, and it needs code execution in `front` first.
 
-**Accepted residual:** the `-shm` (the WAL index) is shared memory between `front` and `admin`, which is what lets both use a store at once. `front` can shorten it while `admin` has it mapped, which ends `admin`. A start-up that ended before `admin` was serving makes the next start bind the socket first and finish its start-up work afterwards, so this can't keep `admin` from serving.
+**Accepted residual:** the `-shm` (the WAL index) is shared memory between `front` and `admin`, which is what lets both use a store at once. `front` can shorten it while `admin` has it mapped, which ends `admin`. A start-up that ended before `admin` was serving makes the next start bind the socket first and finish its start-up work afterwards, so this can't keep `admin` from serving. Until that work is done every realm reports `starting`, and ops other than `ping`, `health`, `realm.status` and `realm.list` are refused with the retryable `admin_starting` (contract §9.1). A stop during start-up work ends it and removes the note, so only a start-up that ended without a stop leads to this.
 
 **The configuration.**
 - `admin` writes it atomically: write a temp file, fsync it, rename it over the old one, then fsync the directory. Mode 0640, group 64100.

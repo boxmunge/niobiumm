@@ -353,4 +353,6 @@ pub struct Ctx {
     pub realms: RealmTable,
     pub locks: RealmLocks,
     pub pool: Pool,
+    /// On while start-up work on the stores runs with the socket bound (see `startup`).
+    pub starting: crate::startup::Starting,
 }

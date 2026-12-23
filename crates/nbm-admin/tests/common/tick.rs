@@ -53,6 +53,7 @@ pub async fn ctx_for(env: &Env, clock: Moving) -> Ctx {
         clock: Arc::new(clock),
         locks: RealmLocks::default(),
         pool: nbm_store::Pool::new(),
+        starting: Default::default(),
     }
 }
 

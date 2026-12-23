@@ -54,6 +54,7 @@ pub fn resolve(ctx: &Ctx, slug: &RealmSlug) -> Result<(RealmId, RealmEntry, bool
 }
 
 pub async fn realm_list(ctx: &Ctx) -> Result<Value, NbmError> {
+    let starting = ctx.starting.is_on();
     let mut rows = Vec::new();
     for (id, entry, found) in inspect_all(ctx).await {
         rows.push(json!({
@@ -61,7 +62,7 @@ pub async fn realm_list(ctx: &Ctx) -> Result<Value, NbmError> {
             "realm": entry.slug,
             "auth_host": entry.auth_host,
             "display_name": found.config.as_ref().map(|c| c.realm.display_name.clone()),
-            "state": found.state,
+            "state": crate::startup::shown_state(starting, found.state),
             "revision": found.config.as_ref().map(|c| c.realm.revision),
             "clients": found.config.as_ref()
                 .map(|c| c.clients.iter().filter(|c| c.kind == nbm_store::ClientKind::App).count()),

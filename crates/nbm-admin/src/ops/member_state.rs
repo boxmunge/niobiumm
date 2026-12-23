@@ -8,7 +8,6 @@ use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
 use crate::fault_point;
 use crate::paths::Paths;
-use nbm_journal::commit::EffectLines;
 use nbm_journal::{Event, JournalFile};
 use nbm_store::members::UserState;
 use nbm_store::StoreError;
@@ -52,8 +51,9 @@ impl MemberOp {
         }
     }
 
-    /// Commits the op's `user.*` line, then the lines `hook` returns, with its audit record.
-    /// The hook runs the op's guards and store changes inside the commit's transaction.
+    /// Commits the op's one `user.*` line, whose `details` the hook returns, with its audit
+    /// record. The hook runs the op's guards and store changes inside the commit's
+    /// transaction; the line stands for every holding they end.
     ///
     /// # Errors
     /// A refusal from the hook (nothing is written), or anything the commit refuses.
@@ -64,10 +64,14 @@ impl MemberOp {
         audit_event: &str,
         audit_details: Value,
         intent_rows: Option<Value>,
-        hook: &EffectLines<'_>,
+        hook: &dyn Fn(&Transaction) -> Result<Value, StoreError>,
     ) -> Result<(), NbmError> {
         let mut journal = JournalFile::open(&self.paths.realm_journal(&self.realm_id))?;
         let none = |_: &Transaction, _: i64| -> Result<(), StoreError> { Ok(()) };
+        let subject = json!({"user_id": self.user.to_string()});
+        let line = |tx: &Transaction| -> Result<Vec<(Event, Value, Value)>, StoreError> {
+            Ok(vec![(event, subject.clone(), hook(tx)?)])
+        };
         commit_op::run(
             Commit {
                 paths: &self.paths,
@@ -78,9 +82,9 @@ impl MemberOp {
                 args: &self.args,
                 target: None,
                 intent_rows,
-                lines: vec![(event, json!({"user_id": self.user.to_string()}), json!({}))],
+                lines: Vec::new(),
                 effects: &none,
-                lines_from_effects: Some(hook),
+                lines_from_effects: Some(&line),
                 audit_event,
                 audit_details,
                 write_file: false,
@@ -120,14 +124,14 @@ impl MemberOp {
         ready(&self.paths, &self.realm_id, now)?;
         let counts = Cell::new((0u64, 0u64, 0u64));
         let user = self.user;
-        let hook = |tx: &Transaction| -> Result<Vec<(Event, Value, Value)>, StoreError> {
+        let hook = |tx: &Transaction| -> Result<Value, StoreError> {
             match to {
                 UserState::Disabled => {
                     let e = disable(tx, &user, now)?;
                     counts.set((e.sessions_ended, e.families_revoked, e.invites_voided));
-                    Ok(e.lines)
+                    Ok(e.details())
                 }
-                UserState::Active => enable(tx, &user, now).map(|()| Vec::new()),
+                UserState::Active => enable(tx, &user, now).map(|()| json!({})),
             }
         };
         let (op, event, audit, fault) = match to {

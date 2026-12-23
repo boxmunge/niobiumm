@@ -81,10 +81,12 @@ fn run(job: &MemberOp, ttl: i64) -> Result<Value, NbmError> {
         )
     })?;
     let counts = Cell::new((0u64, 0u64, 0u64));
-    let hook = |tx: &Transaction| -> Result<Vec<(Event, Value, Value)>, StoreError> {
+    let hook = |tx: &Transaction| -> Result<Value, StoreError> {
         let (e, removed) = reinvite(tx, &user, &rows, now)?;
         counts.set((removed, e.sessions_ended, e.families_revoked));
-        Ok(e.lines)
+        let mut details = e.details();
+        details["passkeys_removed"] = json!(removed);
+        Ok(details)
     };
     let details = json!({"user_id": user.to_string(), "invite_id": invite_id.to_string()});
     job.commit(

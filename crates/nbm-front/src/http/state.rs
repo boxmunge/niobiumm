@@ -19,6 +19,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Where the signer listens and the uid it must run as.
 #[derive(Debug, Clone)]
@@ -27,13 +28,33 @@ pub struct SignerLink {
     pub uid: u32,
 }
 
+/// How long a request waits for a connection to the signer.
+pub const SIGNER_CONNECT_WINDOW: Duration = Duration::from_secs(2);
+/// The bound on one call to the signer from a request.
+pub const SIGNER_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+// A request's connection and its two signing calls finish inside the handler's own time, so
+// a signer that is away is answered, and cleaned up after, by the request itself.
+const _: () = assert!(
+    SIGNER_CONNECT_WINDOW.as_secs() + 2 * SIGNER_CALL_TIMEOUT.as_secs()
+        < crate::http::serve::HANDLER_TIMEOUT.as_secs()
+);
+
 impl SignerLink {
-    /// A new connection to the signer, refused unless the socket belongs to `uid`.
+    /// A new connection to the signer for a request, refused unless the socket belongs to
+    /// `uid`. Waits up to [`SIGNER_CONNECT_WINDOW`] for the signer; each call is bounded by
+    /// [`SIGNER_CALL_TIMEOUT`].
     ///
     /// # Errors
     /// The signer is unreachable or the socket belongs to another uid.
     pub async fn connect(&self) -> Result<SignerClient, NbmError> {
-        SignerClient::connect(&self.sock, self.uid).await
+        SignerClient::connect_with_timeouts(
+            &self.sock,
+            self.uid,
+            SIGNER_CONNECT_WINDOW,
+            SIGNER_CALL_TIMEOUT,
+        )
+        .await
     }
 }
 

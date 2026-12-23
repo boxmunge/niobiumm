@@ -470,3 +470,59 @@ async fn disable_of_disabled_member_ends_leftover_holdings() {
     holdings_gone(&front, &u);
     bystander_untouched(&front, &v);
 }
+
+/// Two pending admin-page invites made by `by` (one granting realm admin) and one made by
+/// someone else; returns the ids of `by`'s.
+fn minted_by(front: &Front, by: &Ulid) -> [&'static str; 2] {
+    let ids = [
+        "inv_01jf0000000000000000000a01",
+        "inv_01jf0000000000000000000a02",
+    ];
+    front.sql(&format!(
+        "INSERT INTO invites (invite_id, token_hash, roles, realm_admin, created_by, created_at, \
+         expires_at) VALUES ('{}', randomblob(32), '[]', 1, 'admin_page:{by}', 1, 99999999999), \
+         ('{}', randomblob(32), '[]', 0, 'admin_page:{by}', 1, 99999999999), \
+         ('inv_01jf0000000000000000000a03', randomblob(32), '[]', 1, 'admin', 1, 99999999999);",
+        ids[0], ids[1]
+    ));
+    ids
+}
+
+fn live_invites(front: &Front) -> String {
+    front.sql_text(
+        "SELECT group_concat(invite_id) FROM (SELECT invite_id FROM invites \
+         WHERE voided_at IS NULL AND consumed_at IS NULL ORDER BY invite_id)",
+    )
+}
+
+/// The invites a realm admin minted from the admin page stop working when they are
+/// disabled or lose the realm-admin flag.
+#[tokio::test]
+async fn invites_minted_by_an_admin_end_with_their_removal() {
+    for (path, body) in [
+        (STATE, json!({"state": "disabled"})),
+        (ADMIN, json!({"realm_admin": false})),
+    ] {
+        let front = Front::new();
+        let mut b = signed_in_as(&front, &user(1), true, 0).await;
+        let other = user(2);
+        seed(&front, &other, "Oz", true, 1);
+        let ids = minted_by(&front, &other);
+        let mut body = body;
+        body["user_id"] = json!(other);
+        let (status, v, _) = act(&front, &mut b, path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {v}");
+        assert_eq!(
+            live_invites(&front),
+            "inv_01jf0000000000000000000a03",
+            "{path}"
+        );
+        let events = outbox_events(&front);
+        let voided: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["event"] == "invite.voided")
+            .map(|e| &e["subject"]["invite_id"])
+            .collect();
+        assert_eq!(voided, ids, "{path}");
+    }
+}

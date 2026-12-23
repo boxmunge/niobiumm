@@ -11,8 +11,8 @@ use crate::error::StoreError;
 use crate::members::{
     clear_user_access, credential_ids, delete_credentials, end_session, insert_invite,
     list_members, live_gids, live_sids, other_active_admins, other_signable_admins,
-    pending_invite_ids_for, pending_invites, revoke_family, set_state, sql, tampered, user_facts,
-    void_invite, MemberRow, NewInvite, UserFacts, UserState,
+    pending_invite_ids_created_by, pending_invite_ids_for, pending_invites, revoke_family,
+    set_state, sql, tampered, user_facts, void_invite, MemberRow, NewInvite, UserFacts, UserState,
 };
 use nbm_types::{InviteId, RoleName, Ulid, UserId};
 use rusqlite::{params, Transaction};
@@ -90,7 +90,8 @@ pub fn may_reinvite(tx: &Transaction, user: &UserId) -> Guarded<UserFacts> {
     Ok(Ok(f))
 }
 
-/// The holdings of one member: sessions, token families and bound invites, by public id.
+/// The holdings of one member: sessions, token families, and the invites bound to them or
+/// created by them from the admin page, by public id.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HoldingIds {
     pub sids: Vec<Ulid>,
@@ -100,7 +101,8 @@ pub struct HoldingIds {
 
 impl HoldingIds {
     /// Every live holding of `user`: each session not ended, each family not revoked and
-    /// each bound invite neither consumed nor voided (whatever its expiry), each in id order.
+    /// each invite bound to or created by them neither consumed nor voided (whatever its
+    /// expiry), each in id order.
     ///
     /// # Errors
     /// `Sqlite` on failure; `Tampered` if a stored id does not parse.
@@ -351,6 +353,24 @@ pub fn set_realm_admin(tx: &Transaction, user: &UserId, on: bool, now: i64) -> G
     )
     .map_err(|e| sql(tx, e))?;
     Ok(Ok(true))
+}
+
+/// Voids every pending invite `user` created from the admin page (and drops their
+/// ceremonies): a member who stops being a realm admin can no longer stand behind them.
+/// Returns the ids voided, in id order.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if an id does not parse.
+pub fn void_created_invites(
+    tx: &Transaction,
+    user: &UserId,
+    now: i64,
+) -> Result<Vec<InviteId>, StoreError> {
+    let ids = pending_invite_ids_created_by(tx, user)?;
+    for id in &ids {
+        void_invite(tx, id, now)?;
+    }
+    Ok(ids)
 }
 
 /// One member as [`list_members`] reports them (same validation: a malformed row anywhere

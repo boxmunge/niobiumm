@@ -1,8 +1,8 @@
 //! Per-browser failure counters (spec §13), and the per-address failure counters while a
 //! realm's store table has no room for them. Kept in memory, per realm, in fixed windows,
-//! within the process's key budget (`rate_table`): nothing is ever refused for lack of room.
-//! Losing a counter only lets that one browser try again; the per-address counter in the
-//! store still bounds abuse. Lost on restart.
+//! within the process's key budget (`rate_table`), each with its own share of it. A browser
+//! counter dropped to make room only lets that one browser try again; the per-address
+//! counter in the store still bounds abuse. Lost on restart.
 use crate::rate::{lock, until_window_end, window_start, Decision};
 use crate::rate_table::{Added, CountTable, KeyBudget};
 use nbm_types::RealmId;
@@ -50,11 +50,13 @@ impl BrowserFailures {
     }
 
     /// Counts one failure. Throttled once the key has reached its limit (this failure
-    /// included). A new key while the key budget is full is not counted, and allowed.
+    /// included), or when the key budget has no room for a new key.
     pub fn record(&self, realm: &RealmId, key: &BrowserKey, now: i64) -> Decision {
         match self.table.add(realm, key, now, None) {
             Added::Counted(n) | Added::AtCap(n) => Self::decide(n, now),
-            Added::Untracked => Decision::Allowed,
+            Added::Untracked => Decision::Throttled {
+                retry_after: until_window_end(now, BROWSER_WINDOW),
+            },
         }
     }
 

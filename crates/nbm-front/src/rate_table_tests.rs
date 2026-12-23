@@ -20,9 +20,16 @@ fn ip(n: u32) -> RateKey {
 }
 
 #[test]
-fn every_limiter_of_every_realm_shares_one_key_budget() {
-    let (log, cap) = Logger::capture();
-    let budget = KeyBudget::with_max(4_096, log);
+fn the_process_budget_has_one_share_per_table() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let _volume = VolumeLimiters::new(&budget);
+    let _browsers = BrowserFailures::new(Arc::clone(&budget));
+    assert_eq!(budget.registered(), TABLES);
+}
+
+#[test]
+fn every_limiter_of_every_realm_counts_within_one_key_budget() {
+    let budget = KeyBudget::with_shape(4_096, TABLES, Logger::capture().0);
     let volume = VolumeLimiters::new(&budget);
     let browsers = BrowserFailures::new(Arc::clone(&budget));
     let mut n = 0u32;
@@ -36,25 +43,15 @@ fn every_limiter_of_every_realm_shares_one_key_budget() {
                 &volume.userinfo,
                 &volume.gate_callback,
             ] {
-                assert_eq!(l.allow(&id, &ip(n), T0, 5), Decision::Allowed);
+                l.allow(&id, &ip(n), T0, 5);
             }
             let mut k = [0u8; 32];
             k[..4].copy_from_slice(&n.to_be_bytes());
-            assert_eq!(browsers.record(&id, &BrowserKey(k), T0), Decision::Allowed);
+            browsers.record(&id, &BrowserKey(k), T0);
         }
     }
-    // 64 realms x 64 keys x 5 tables asked for 20,480 keys; the budget held 4,096.
-    assert_eq!(budget.used(), 4_096);
-    assert!(cap.lines().iter().any(|l| l["event"] == "rate_memory_full"));
-    // Keys already held keep counting.
-    let first = realm_n(0);
-    for _ in 0..4 {
-        volume.ceremony_start.allow(&first, &ip(1), T0, 5);
-    }
-    assert!(matches!(
-        volume.ceremony_start.allow(&first, &ip(1), T0, 5),
-        Decision::Throttled { .. }
-    ));
+    // 64 realms x 64 keys x 5 tables asked for 20,480 keys; the budget holds at most 4,096.
+    assert!(budget.used() <= 4_096, "{}", budget.used());
     // Once the window ends, the sweep gives every key back.
     volume.sweep(T0 + 60);
     browsers.sweep(T0 + 600);
@@ -62,8 +59,99 @@ fn every_limiter_of_every_realm_shares_one_key_budget() {
 }
 
 #[test]
+fn a_new_key_with_no_room_is_refused_not_waved_through() {
+    // The whole budget held by other realms, and nothing of this realm's to drop.
+    let (log, cap) = Logger::capture();
+    let budget = KeyBudget::with_shape(8, 1, log);
+    let volume = VolumeLimiters::new(&budget);
+    let browsers = BrowserFailures::new(Arc::clone(&budget));
+    for r in 1..=4 {
+        for k in 0..2 {
+            assert_eq!(
+                volume.userinfo.allow(&realm_n(r), &ip(k), T0, 5),
+                Decision::Allowed
+            );
+        }
+    }
+    let quiet = realm_n(5);
+    assert!(matches!(
+        volume.authorize.allow(&quiet, &ip(1), T0, 5),
+        Decision::Throttled { .. }
+    ));
+    assert!(matches!(
+        browsers.record(&quiet, &BrowserKey([1; 32]), T0),
+        Decision::Throttled { .. }
+    ));
+    assert!(cap.lines().iter().any(|l| l["event"] == "rate_memory_full"));
+    // A realm holding keys in the table drops its lowest counts instead.
+    assert_eq!(
+        volume.userinfo.allow(&realm_n(1), &ip(9), T0, 5),
+        Decision::Allowed
+    );
+}
+
+#[test]
+fn keys_one_counter_mints_never_take_the_room_of_another() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let browsers = BrowserFailures::new(Arc::clone(&budget));
+    let a = realm_n(1);
+    // Far more fresh browser keys than the realm's whole share.
+    for i in 0..20_000u32 {
+        let mut k = [0u8; 32];
+        k[..4].copy_from_slice(&i.to_be_bytes());
+        browsers.record(&a, &BrowserKey(k), T0);
+    }
+    let member = RateKey::User(nbm_types::UserId::parse("01jf0000000000000000000001").unwrap());
+    for _ in 0..crate::rate::PASSKEY_RENAMES {
+        assert_eq!(
+            volume
+                .passkey_renames
+                .allow(&a, &member, T0, crate::rate::PASSKEY_RENAMES),
+            Decision::Allowed
+        );
+    }
+    assert!(matches!(
+        volume
+            .passkey_renames
+            .allow(&a, &member, T0, crate::rate::PASSKEY_RENAMES),
+        Decision::Throttled { .. }
+    ));
+    // Fresh address keys flooding one limiter leave a counted key counted.
+    let heavy = ip(0);
+    for _ in 0..5 {
+        volume.authorize.allow(&a, &heavy, T0, 5);
+    }
+    for n in 1..20_000 {
+        volume.authorize.allow(&a, &ip(n), T0, 5);
+    }
+    assert!(matches!(
+        volume.authorize.allow(&a, &heavy, T0, 5),
+        Decision::Throttled { .. }
+    ));
+}
+
+#[test]
+fn a_table_at_its_share_drops_its_lowest_counts() {
+    // 64 keys: 16 a realm, 4 a table of the four.
+    let budget = KeyBudget::with_shape(64, 4, Logger::capture().0);
+    let t = CountTable::<u32>::new(60, Arc::clone(&budget));
+    let a = realm_n(1);
+    for _ in 0..3 {
+        t.add(&a, &0, T0, None);
+    }
+    for k in 1..4 {
+        assert_eq!(t.add(&a, &k, T0, None), Added::Counted(1));
+    }
+    assert_eq!(t.add(&a, &9, T0, None), Added::Counted(1));
+    assert_eq!(t.len(&a), 2);
+    assert_eq!(t.count(&a, &0, T0), 3);
+    assert_eq!(budget.used(), 2);
+}
+
+#[test]
 fn a_full_budget_drops_ended_windows_before_refusing_to_count() {
-    let budget = KeyBudget::with_max(8, Logger::capture().0);
+    let budget = KeyBudget::with_shape(8, 1, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));
     let other = CountTable::<u32>::new(60, Arc::clone(&budget));
     let (a, b) = (realm_n(1), realm_n(2));
@@ -87,52 +175,53 @@ fn a_full_budget_drops_ended_windows_before_refusing_to_count() {
 
 #[test]
 fn one_realm_never_takes_the_room_of_the_others() {
-    let budget = KeyBudget::with_max(8, Logger::capture().0);
+    // A quarter of 64 is 16 keys a realm: 8 for each of the two tables.
+    let budget = KeyBudget::with_shape(64, 2, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));
     let other = CountTable::<u32>::new(60, Arc::clone(&budget));
     let (a, b) = (realm_n(1), realm_n(2));
-    assert_eq!(t.add(&a, &0, T0, None), Added::Counted(1));
-    assert_eq!(other.add(&a, &10, T0, None), Added::Counted(1));
-    // A quarter of 8 is 2 keys a realm, across every table.
-    assert_eq!(t.add(&a, &99, T0, None), Added::Untracked);
-    assert_eq!(other.add(&a, &99, T0, None), Added::Untracked);
-    assert_eq!(t.add(&a, &0, T0, None), Added::Counted(2));
-    assert_eq!(t.add(&b, &99, T0, None), Added::Counted(1));
-    assert_eq!(budget.used(), 3);
+    for k in 0..1_000 {
+        t.add(&a, &k, T0, None);
+        other.add(&a, &k, T0, None);
+    }
+    assert!(t.len(&a) <= 8 && other.len(&a) <= 8);
+    for k in 0..8 {
+        assert_eq!(t.add(&b, &k, T0, None), Added::Counted(1));
+    }
     t.sweep(T0 + 60);
     other.sweep(T0 + 60);
     assert_eq!(budget.used(), 0);
-    assert_eq!(t.add(&a, &99, T0 + 60, None), Added::Counted(1));
 }
 
 #[test]
 fn every_realm_keeps_its_reserved_share_when_others_fill_the_rest() {
     // 1,024 keys: 256 a realm at most, 4 reserved a realm, 256 kept as the reserve.
-    let budget = KeyBudget::with_max(1_024, Logger::capture().0);
+    let budget = KeyBudget::with_shape(1_024, 1, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));
     for r in 1..=4 {
         for k in 0..1_000 {
-            t.add(&realm_n(r), &k, T0, None);
+            assert!(matches!(
+                t.add(&realm_n(r), &k, T0, None),
+                Added::Counted(1)
+            ));
         }
     }
     // Four busy realms hold what the reserve leaves them, and the reserved shares are free.
-    assert_eq!(budget.used(), 784);
+    assert!(budget.used() <= 1_024 - 256 + 16, "{}", budget.used());
     let quiet = realm_n(5);
     for k in 0..4 {
         assert_eq!(t.add(&quiet, &k, T0, None), Added::Counted(1), "key {k}");
     }
-    assert_eq!(t.add(&quiet, &4, T0, None), Added::Untracked);
-    // Ended windows give the excess back as well: a busy realm counts again.
+    // Beyond its reserved share it still counts, replacing its own lowest counts.
+    assert_eq!(t.add(&quiet, &4, T0, None), Added::Counted(1));
+    // Ended windows give the excess back as well.
     t.sweep(T0 + 60);
     assert_eq!(budget.used(), 0);
-    for k in 0..256 {
-        assert_eq!(t.add(&realm_n(1), &k, T0 + 60, None), Added::Counted(1));
-    }
 }
 
 #[test]
 fn a_swept_table_gives_its_room_back() {
-    let budget = KeyBudget::with_max(100_000, Logger::capture().0);
+    let budget = KeyBudget::with_shape(100_000, 1, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));
     let a = realm_n(1);
     for k in 0..50_000 {
@@ -146,7 +235,7 @@ fn a_swept_table_gives_its_room_back() {
 
 #[test]
 fn caps_and_counts_follow_the_window() {
-    let t = CountTable::<u32>::new(60, KeyBudget::with_max(10, Logger::capture().0));
+    let t = CountTable::<u32>::new(60, KeyBudget::with_shape(10, 1, Logger::capture().0));
     let a = realm_n(1);
     assert_eq!(t.add(&a, &1, T0, Some(2)), Added::Counted(1));
     assert_eq!(t.add(&a, &1, T0, Some(2)), Added::Counted(2));

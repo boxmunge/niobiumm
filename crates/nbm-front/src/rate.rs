@@ -274,8 +274,8 @@ pub async fn check_failure(
 /// Counts one failure. Returns `Throttled` once the key has reached its limit in this window
 /// (the failure that reaches it included). A new address key the table has no room for is
 /// counted in memory instead, and logged as `rate_table_full`; a key the configuration bounds
-/// has room kept for it. Only when even that is full is a failure left uncounted and allowed,
-/// so the limiter never refuses everyone.
+/// has room kept for it. An address key with no room in memory either is refused until the
+/// window ends.
 ///
 /// # Errors
 /// As [`check_failure`].
@@ -336,7 +336,9 @@ pub async fn record_failure(
     overflow.mark_full(&realm.realm_id, now);
     Ok(match overflow.record(&realm.realm_id, &hash, window, now) {
         Some(n) => decide(i64::from(n), limit, realm, bucket, window),
-        None => Decision::Allowed,
+        None => Decision::Throttled {
+            retry_after: until_window_end(now, window),
+        },
     })
 }
 
@@ -458,12 +460,12 @@ impl VolumeLimiter {
     }
 
     /// Counts one request from `key` in `realm` at `now` and says whether it may proceed
-    /// under `limit` requests a window. A throttled request is not counted, and neither is a
-    /// new key while the key budget is full: it proceeds.
+    /// under `limit` requests a window. A throttled request is not counted. A new key the key
+    /// budget has no room for (see `rate_table`) is refused until the window ends.
     pub fn allow(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> Decision {
         match self.table.add(realm, &MemKey::of(key), now, Some(limit)) {
-            Added::Counted(_) | Added::Untracked => Decision::Allowed,
-            Added::AtCap(_) => Decision::Throttled {
+            Added::Counted(_) => Decision::Allowed,
+            Added::AtCap(_) | Added::Untracked => Decision::Throttled {
                 retry_after: until_window_end(now, self.window),
             },
         }
@@ -473,13 +475,6 @@ impl VolumeLimiter {
     /// but still use up what [`Self::allow`] grants.
     pub fn count(&self, realm: &RealmId, key: &RateKey, now: i64) {
         self.table.add(realm, &MemKey::of(key), now, None);
-    }
-
-    /// Uses up `key`'s remaining requests in the current window: it is throttled until the
-    /// window ends. Returns the seconds until then.
-    pub fn use_up(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> u64 {
-        self.table.raise_to(realm, &MemKey::of(key), now, limit);
-        until_window_end(now, self.window)
     }
 
     #[cfg(test)]

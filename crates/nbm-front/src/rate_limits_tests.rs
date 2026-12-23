@@ -100,7 +100,7 @@ async fn limits_raise_lets_event_spike_through() {
 }
 
 #[tokio::test]
-async fn raised_start_rate_alone_still_meets_the_open_ceremony_cap() {
+async fn raised_start_rate_alone_keeps_open_ceremonies_at_the_address_cap() {
     let front = Front::new();
     let realm = realm_with(
         &front,
@@ -112,14 +112,8 @@ async fn raised_start_rate_alone_still_meets_the_open_ceremony_cap() {
     .await;
     starts(&front, &realm, 200).await;
     let r = start_from(&front, &realm, 250).await;
-    assert!(matches!(r, Err(StartError::Throttled(_))), "{r:?}");
-    let lines = front.cap.lines();
-    assert!(
-        lines
-            .iter()
-            .any(|l| l["event"] == "throttled" && l["limit"] == "ceremonies_per_ip"),
-        "{lines:?}"
-    );
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(count(&front, "ceremonies"), 200);
 }
 
 #[tokio::test]

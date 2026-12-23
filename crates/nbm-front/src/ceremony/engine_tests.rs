@@ -142,24 +142,17 @@ async fn start_refuses_oversized_state() {
 }
 
 #[tokio::test]
-async fn start_caps_answer_429_with_retry_after() {
+async fn a_start_at_the_address_cap_replaces_the_oldest() {
     let front = Front::new();
     let mut b = front.browser();
-    for i in 0..=200 {
+    for _ in 0..=200 {
         let pre = cookie::new_secret().unwrap();
         b.set_cookie(cookie::PRE, &pre);
         let token = crate::ceremony::harness::form_token(&front, FormPurpose::CeremonyStart, &pre);
         let (status, v, h) = b
             .post_json("/r/shop/probe/start", json!({"token": token, "state": "s"}))
             .await;
-        if i < 200 {
-            assert_eq!(status, StatusCode::OK, "{v}");
-        } else {
-            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
-            let wait: u64 = h["retry-after"].to_str().unwrap().parse().unwrap();
-            assert!((1..=300).contains(&wait), "{wait}");
-            assert_eq!(v["error"]["code"], "throttled");
-        }
+        assert_eq!(status, StatusCode::OK, "{v} {h:?}");
     }
     assert_eq!(count(&front, "ceremonies"), 200);
 }

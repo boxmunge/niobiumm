@@ -122,7 +122,10 @@ async fn run(
     };
     let (old, new) = (ask.old, ask.new);
     let (state2, realm2, cid) = (state.clone(), realm.clone(), client.client_id);
-    let work = async move { rotate_and_sign(&state2, &realm2, ask, cid, jti, now).await };
+    // The rotation and the signing keep the request's deadline in the task; the undo after a
+    // stopped request does not, so it always gets to run.
+    let deadline = crate::deadline::current();
+    let work = async move { rotate_and_sign(&state2, &realm2, ask, cid, jti, now, deadline).await };
     let late = realm.clone();
     // The rotation, the signing and the hand-over run as one detached task, so a request that
     // stops waiting at any point after this never leaves a committed rotation in place: its
@@ -163,7 +166,8 @@ struct Delivered {
     minted: Minted,
 }
 
-/// The rotation transaction, then signing; a signing failure undoes the rotation.
+/// The rotation transaction, then signing, both by `deadline`; a signing failure undoes the
+/// rotation (the undo itself is not held to the deadline).
 async fn rotate_and_sign(
     state: &AppState,
     realm: &RealmCtx,
@@ -171,9 +175,16 @@ async fn rotate_and_sign(
     cid: ClientId,
     jti: Ulid,
     now: i64,
+    deadline: Option<std::time::Instant>,
 ) -> Result<Result<Delivered, Refusal>, NbmError> {
+    use crate::deadline::carry;
     let (old, new) = (ask.old, ask.new);
-    let g = match staged_write_with(realm, move |tx| decide(tx, &ask)).await? {
+    let rotated = carry(
+        deadline,
+        staged_write_with(realm, move |tx| decide(tx, &ask)),
+    )
+    .await?;
+    let g = match rotated {
         Ok(g) => g,
         Err(r) => return Ok(Err(r)),
     };
@@ -203,7 +214,7 @@ async fn rotate_and_sign(
         &g.gid,
         sid,
     );
-    match mint::sign_both(state, realm, id, at).await {
+    match carry(deadline, mint::sign_both(state, realm, id, at)).await {
         Ok(minted) => Ok(Ok(Delivered {
             family_id: g.family_id,
             gid: g.gid,

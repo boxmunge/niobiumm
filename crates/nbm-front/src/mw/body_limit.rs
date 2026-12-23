@@ -1,12 +1,13 @@
 //! Fourth layer: request bodies are capped at 64 KiB and must arrive within
-//! [`BODY_TIMEOUT`]; the body is read whole here, before admission and any handler. At most
+//! [`BODY_TIMEOUT`], and at no less than [`BODY_MIN_RATE`] once [`BODY_GRACE`] has passed;
+//! the body is read whole here, before admission and any handler. At most
 //! [`BODY_PLACES`] requests with a body are read or held at once: a request waits up to
 //! [`IN_FLIGHT_WAIT`] for a place, then gets `503`. A request without a body takes no place.
 use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
-use crate::http::serve::{BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
+use crate::http::serve::{BODY_GRACE, BODY_MIN_RATE, BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
 use crate::mw::headers::{self, CspNonce};
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::body::HttpBody as _;
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
@@ -20,6 +21,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -28,7 +30,7 @@ pub const MAX_BODY: usize = 65_536;
 const MAX_BODY_DECLARED: u64 = 65_536;
 
 /// Refuses a declared `Content-Length` over the cap with `413`, a body that turns out longer
-/// with `413` too, and a body that has not arrived within [`BODY_TIMEOUT`] with `408`.
+/// with `413` too, and a body that falls behind its deadline ([`body_deadline`]) with `408`.
 pub fn layer() -> impl Layer<
     Route,
     Service: Service<Request, Response = Response, Error = Infallible, Future: Send>
@@ -118,21 +120,60 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
     };
     // Read whole here, against the clock: a body sent slowly, or never finished, is dropped
     // with its connection's place rather than held for as long as the sender likes.
-    let read = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
-    let bytes = match read {
-        Ok(Ok(collected)) => collected.to_bytes(),
-        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
-            return refuse(StatusCode::PAYLOAD_TOO_LARGE)
-        }
-        Ok(Err(_)) => return refuse(StatusCode::BAD_REQUEST),
-        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT),
+    let bytes = match read_paced(body).await {
+        Ok(bytes) => bytes,
+        Err(status) => return refuse(status),
     };
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
 }
 
+/// When a body that started arriving at `start` and has delivered `received` bytes so far must
+/// have delivered more: [`BODY_GRACE`] plus the time [`BODY_MIN_RATE`] allows for `received`,
+/// and never later than [`BODY_TIMEOUT`] after `start`. Each chunk buys time in proportion to
+/// its size, so an ordinary upload finishes well inside its deadline while a body sent a few
+/// bytes at a time loses its place soon after the grace.
+// At most ten seconds past a monotonic instant, so the addition cannot overflow.
+#[allow(clippy::arithmetic_side_effects)]
+fn body_deadline(start: Instant, received: usize) -> Instant {
+    let earned_ms = u64::try_from(received)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(1000)
+        / BODY_MIN_RATE;
+    let paced = BODY_GRACE.saturating_add(Duration::from_millis(earned_ms));
+    start + paced.min(BODY_TIMEOUT)
+}
+
+/// Reads `body` whole, up to [`MAX_BODY`], against [`body_deadline`]. A refusal carries its
+/// status: `413` for too long, `408` for too slow, `400` for a broken body.
+async fn read_paced(body: Body) -> Result<Bytes, StatusCode> {
+    let start = Instant::now();
+    let mut body = Limited::new(body, MAX_BODY);
+    let mut buf = Vec::new();
+    loop {
+        let frame = tokio::time::timeout_at(body_deadline(start, buf.len()), body.frame()).await;
+        match frame {
+            Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+            Ok(None) => return Ok(Bytes::from(buf)),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    buf.extend_from_slice(&data);
+                }
+            }
+            Ok(Some(Err(e))) if e.downcast_ref::<LengthLimitError>().is_some() => {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE)
+            }
+            Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
+        }
+    }
+}
+
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
@@ -164,7 +205,8 @@ mod tests {
             .route("/p", post(echo_len))
             .route("/g", axum::routing::get(|| async { "ok" }))
             .layer(layer_with(1, Duration::from_secs(5)));
-        let held = tokio::spawn(app.clone().oneshot(stalled()));
+        // Keeps pace (2 KiB a second) for longer than the place wait, then stops at 20 KiB.
+        let held = tokio::spawn(app.clone().oneshot(drip(2048, Duration::from_secs(1), 10)));
         tokio::task::yield_now().await;
         let started = tokio::time::Instant::now();
         let over = app.clone().oneshot(stalled()).await.unwrap();
@@ -176,10 +218,9 @@ mod tests {
             app.clone().oneshot(get).await.unwrap().status(),
             StatusCode::OK
         );
-        assert_eq!(
-            held.await.unwrap().unwrap().status(),
-            StatusCode::REQUEST_TIMEOUT
-        );
+        let held = held.await.unwrap().unwrap();
+        assert_eq!(held.status(), StatusCode::OK);
+        assert_eq!(text(held).await, "20480");
         let ok = HttpRequest::post("/p").body(Body::from("abc")).unwrap();
         assert_eq!(app.oneshot(ok).await.unwrap().status(), StatusCode::OK);
     }
@@ -297,12 +338,90 @@ mod tests {
         }
     }
 
+    /// A body that sends `chunk` bytes every `every`, `count` times, then ends.
+    struct Drip {
+        chunk: usize,
+        left: usize,
+        every: Duration,
+        sleep: std::pin::Pin<Box<tokio::time::Sleep>>,
+    }
+
+    fn drip(chunk: usize, every: Duration, count: usize) -> HttpRequest<Body> {
+        let body = Drip {
+            chunk,
+            left: count,
+            every,
+            sleep: Box::pin(tokio::time::sleep(every)),
+        };
+        HttpRequest::post("/p")
+            .header("content-length", chunk * count)
+            .body(Body::new(body))
+            .unwrap()
+    }
+
+    impl axum::body::HttpBody for Drip {
+        type Data = axum::body::Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            use std::task::Poll;
+            if self.left == 0 {
+                return Poll::Ready(None);
+            }
+            if self.sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.left -= 1;
+            let next = tokio::time::Instant::now() + self.every;
+            self.sleep.as_mut().reset(next);
+            let data = axum::body::Bytes::from(vec![b'a'; self.chunk]);
+            Poll::Ready(Some(Ok(hyper::body::Frame::data(data))))
+        }
+    }
+
+    use std::future::Future as _;
+
     #[tokio::test(start_paused = true)]
-    async fn stalled_body_is_dropped_with_408() {
+    async fn stalled_body_is_dropped_with_408_after_the_grace() {
         let started = tokio::time::Instant::now();
         let r = app().oneshot(stalled()).await.unwrap();
         assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(started.elapsed(), BODY_TIMEOUT);
+        assert_eq!(started.elapsed(), BODY_GRACE);
         assert_eq!(r.headers()["x-frame-options"], "DENY");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_below_the_minimum_rate_loses_its_place_early() {
+        // 16 bytes every half second: far below the minimum rate once the grace is over.
+        let started = tokio::time::Instant::now();
+        let r = app()
+            .oneshot(drip(16, Duration::from_millis(500), 100))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_at_a_steady_ordinary_rate_is_read_whole() {
+        // 64 KiB at 8 KiB a second takes 8 s, inside the overall limit.
+        let r = app()
+            .oneshot(drip(8192, Duration::from_secs(1), 8))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(text(r).await, "65536");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn body_still_arriving_at_the_overall_limit_is_dropped() {
+        // Keeps pace, but would take 16 s in all.
+        let r = app()
+            .oneshot(drip(4096, Duration::from_secs(1), 16))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
     }
 }

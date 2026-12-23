@@ -24,7 +24,12 @@ pub async fn migrate_all(ctx: &Ctx) {
 }
 
 fn migrate_one(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    // An unopenable store (missing, tampered, too new) is reported by the realm's state.
+    // An unopenable store (missing, tampered, too new, a -wal it doesn't own) is reported by
+    // the realm's state.
+    if let Err(e) = crate::wal_fold::settle(paths, id) {
+        eprintln!("admin: the store of {id} was not opened: {}", e.message);
+        return Ok(());
+    }
     let Ok(mut store) = open_store(&paths.store(id), id, OpenMode::Admin) else {
         return Ok(());
     };

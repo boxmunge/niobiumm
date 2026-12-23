@@ -60,16 +60,25 @@ pub const COOKIE_UNREADABLE: Page = Page::Notice {
     text: Msg::GateCookieUnreadableText,
 };
 
-/// [`COOKIE_UNREADABLE`] in the realm's look, logged once a minute per realm.
+/// [`COOKIE_UNREADABLE`] in the realm's look, logged once a minute per realm. `hider` is the
+/// name of the cookie whose quoting hides the gate cookie (`cookies::gate_hider`), never its
+/// value.
 #[must_use]
-pub fn cookie_unreadable(state: &AppState, realm: &RealmCtx, nonce: &CspNonce) -> Response {
+pub fn cookie_unreadable(
+    state: &AppState,
+    realm: &RealmCtx,
+    nonce: &CspNonce,
+    hider: &str,
+) -> Response {
     state.logger().emit_coalesced(
         &format!("gate_cookie_unreadable {}", realm.realm_id),
         Line::new(
             Level::Warn,
             "gate_cookie_unreadable",
-            "a browser's cookies for a gate host hold quoting that could hide the gate cookie; \
-             it was asked to clear them",
+            format!(
+                "a browser's cookies for a gate host hold quoting that could hide the gate \
+                 cookie, opened in the value of cookie `{hider}`; it was asked to clear them"
+            ),
         )
         .realm(&realm.slug),
     );

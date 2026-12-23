@@ -45,6 +45,7 @@ pub mod sessions;
 pub mod snapshot;
 pub mod stats;
 pub mod to_wal;
+pub mod wal_guard;
 pub mod witness;
 
 pub use admin_conn::ADMIN_STATEMENT_LIMIT;

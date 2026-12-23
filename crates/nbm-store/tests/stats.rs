@@ -53,7 +53,7 @@ fn invite(
 fn empty_store_counts_are_zero() {
     let (_d, path) = fresh();
     let store = admin(&path);
-    let s = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap();
+    let s = store.read_tx(|tx| stats::realm_stats(tx, 100, &[])).unwrap();
     assert_eq!(s, stats::RealmStats::default());
 }
 
@@ -76,7 +76,9 @@ fn counts_users_admins_roles_invites_and_outbox() {
             Ok(())
         })
         .unwrap();
-    let s = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap();
+    let s = store
+        .read_tx(|tx| stats::realm_stats(tx, 100, &["admin", "staff"]))
+        .unwrap();
     assert_eq!((s.users_active, s.users_disabled, s.invited), (3, 1, 1));
     assert_eq!((s.realm_admins, s.realm_admins_signable), (2, 1));
     assert_eq!(s.role_assignments.get("admin"), Some(&3));
@@ -95,24 +97,28 @@ fn role_counts_refuse_a_malformed_role_name() {
             Ok(())
         })
         .unwrap();
-    let e = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap_err();
+    let e = store
+        .read_tx(|tx| stats::realm_stats(tx, 100, &["admin"]))
+        .unwrap_err();
     assert!(matches!(e, nbm_store::StoreError::Tampered(_)), "{e}");
 }
 
 #[test]
-fn role_counts_refuse_more_distinct_roles_than_any_configuration_holds() {
+fn role_counts_cover_only_configured_roles_however_many_names_are_left() {
     let (_d, path) = fresh();
     let mut store = admin(&path);
-    let names: Vec<String> = (0..=stats::MAX_DISTINCT_ROLES)
-        .map(|i| format!("r{i}"))
-        .collect();
+    let names: Vec<String> = (0..1000).map(|i| format!("r{i}")).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     store
         .write_tx(|tx| {
             user(tx, 1, "active", 0, 0, &refs);
+            user(tx, 2, "active", 0, 0, &["r999"]);
             Ok(())
         })
         .unwrap();
-    let e = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap_err();
-    assert!(matches!(e, nbm_store::StoreError::Tampered(_)), "{e}");
+    let s = store
+        .read_tx(|tx| stats::realm_stats(tx, 100, &["r999", "unused"]))
+        .unwrap();
+    assert_eq!(s.role_assignments.len(), 1);
+    assert_eq!(s.role_assignments.get("r999"), Some(&2));
 }

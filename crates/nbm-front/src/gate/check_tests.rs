@@ -662,8 +662,30 @@ async fn quoting_that_could_hide_the_gate_cookie_asks_to_clear_cookies() {
         assert!(got.1.get("location").is_none(), "{line}");
     }
     assert_eq!(before, g.snapshot());
-    assert!(g.log_text().contains("gate_cookie_unreadable"));
+    let log = g.log_text();
+    assert!(log.contains("gate_cookie_unreadable"), "{log}");
+    assert!(log.contains("cookie `x`") && !log.contains(&c), "{log}");
     let mut h = forwarded(SITE, "GET", URI);
     h.push(("cookie".into(), format!("__Host-bm-gate={c}; x=\"a")));
     ok(&g.raw("GET", "/gate/check?route=web", &h).await);
+}
+
+/// Ordinary app cookies with balanced quoting before the gate cookie never hide it, in one
+/// `Cookie` header or split across two.
+#[tokio::test]
+async fn app_cookies_with_quotes_before_the_gate_cookie_pass() {
+    let g = Gated::new().await;
+    let c = g.seed_gate(SITE).await;
+    for app in [r#"prefs="{\"a\": 1}""#, r#"prefs={"a":"b"}"#, r#"x="a b""#] {
+        let gate = format!("__Host-bm-gate={c}");
+        for cookies in [vec![format!("{app}; {gate}")], vec![app.to_owned(), gate]] {
+            let mut h = forwarded(SITE, "GET", URI);
+            for v in &cookies {
+                h.push(("cookie".into(), v.clone()));
+            }
+            let got = g.raw("GET", "/gate/check?route=web", &h).await;
+            assert_eq!(got.0, StatusCode::OK, "{cookies:?}: {}", got.2);
+        }
+    }
+    assert!(!g.log_text().contains("gate_cookie_unreadable"));
 }

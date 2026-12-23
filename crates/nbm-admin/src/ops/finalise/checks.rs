@@ -157,6 +157,15 @@ pub(super) fn store_error(slug: &str) -> impl Fn(StoreError) -> NbmError + '_ {
 /// Check 2's store half: the defensive open, `PRAGMA integrity_check` and the audit tail.
 pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta, NbmError> {
     let to_nbm = store_error(slug);
+    crate::state::own_wal(paths, id).map_err(|e| match e {
+        StoreError::Tampered(m) => refuse(
+            ErrorCode::Conflict,
+            "/args/realm",
+            format!("The restored store of {slug} can't be used: {m}."),
+            "Put the snapshot back as contract §9.2 step 3 describes, then run restore.finalise again.",
+        ),
+        other => to_nbm(other),
+    })?;
     let store = open_store(&paths.store(id), id, OpenMode::Admin).map_err(&to_nbm)?;
     restore::integrity_check(&store).map_err(&to_nbm)?;
     store

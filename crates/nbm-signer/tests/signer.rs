@@ -652,6 +652,29 @@ async fn bind_refuses_non_socket_at_socket_path() {
     assert!(err.message.contains(sock.to_str().unwrap()), "{err}");
 }
 
+#[tokio::test]
+async fn bind_names_an_audit_file_it_cannot_open() {
+    let root = tempfile::tempdir().unwrap();
+    let u = my_uid();
+    let cfg = || SignerConfig {
+        root: root.path().to_path_buf(),
+        front_uid: u,
+        admin_uid: u,
+        gid: my_gid(),
+    };
+    let clock = Arc::new(TestClock(AtomicI64::new(T0)));
+    drop(Server::bind_with_clock(cfg(), clock.clone()).unwrap());
+    let held = root
+        .path()
+        .join("var/lib/niobiumm/keys/signer-audit.held.json");
+    // An empty held set is never written, so the first start may leave no file.
+    let _ = std::fs::remove_file(&held);
+    std::fs::create_dir(&held).unwrap();
+    let err = Server::bind_with_clock(cfg(), clock).err().unwrap();
+    assert!(err.message.contains(held.to_str().unwrap()), "{err}");
+    assert!(!err.fix.is_empty(), "{err}");
+}
+
 #[test]
 fn release_refuses_equal_uids() {
     let cfg = SignerConfig {

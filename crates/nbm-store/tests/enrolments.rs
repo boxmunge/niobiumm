@@ -170,7 +170,7 @@ fn stats_invited_excludes_enrolments() {
     s.write_tx(|tx| enrolments::insert(tx, &new(1, CLIENT, NOW, NOW + 600)))
         .unwrap();
     let stats = s
-        .read_tx(|tx| nbm_store::stats::realm_stats(tx, NOW))
+        .read_tx(|tx| nbm_store::stats::realm_stats(tx, NOW, &[]))
         .unwrap();
     assert_eq!(stats.invited, 0);
 }

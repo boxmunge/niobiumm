@@ -60,12 +60,14 @@ fn gate_pairs(line: &[u8]) -> Vec<usize> {
     starts
 }
 
-/// Whether, under one quote grammar, a quoted region is open at any of `starts`.
-fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool) -> bool {
+/// Under one quote grammar, where the pair begins whose quoted region is still open at one of
+/// `starts`, if any.
+fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool) -> Option<usize> {
     let (mut open, mut escaped, mut in_name, mut value_start) = (false, false, true, false);
+    let (mut pair, mut opened_in) = (0, 0);
     for (i, &b) in line.iter().enumerate() {
         if open && starts.contains(&i) {
-            return true;
+            return Some(opened_in);
         }
         if open {
             match b {
@@ -77,15 +79,20 @@ fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool)
             continue;
         }
         match b {
-            b';' => (in_name, value_start) = (true, false),
+            b';' => (in_name, value_start, pair) = (true, false, i.saturating_add(1)),
             b'=' if in_name => (in_name, value_start) = (false, true),
-            b'"' if !value_start_only || value_start => (open, value_start) = (true, false),
+            b'"' if !value_start_only || value_start => {
+                (open, value_start, opened_in) = (true, false, pair);
+            }
             b' ' | b'\t' => {}
             _ => value_start = false,
         }
     }
-    false
+    None
 }
+
+/// The longest cookie name [`gate_hider`] reports, in bytes.
+const HIDER_NAME_MAX: usize = 64;
 
 /// True when a parser that honours double quotes, in any of [`GRAMMARS`], would read a gate
 /// cookie's pair as part of an earlier cookie's value: a quoted region opened before it is
@@ -94,12 +101,33 @@ fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool)
 /// that does not. Quoting that opens only after every gate pair never hides one.
 #[must_use]
 pub fn gate_hidden(headers: &HeaderMap) -> bool {
+    gate_hider(headers).is_some()
+}
+
+/// When [`gate_hidden`], the name of the cookie whose quoted value is still open at a gate
+/// pair: at most its first 64 bytes, escaped to one line, so an owner can find which app sets
+/// it. Never any part of a value.
+#[must_use]
+pub fn gate_hider(headers: &HeaderMap) -> Option<String> {
     let line = joined(headers);
     let starts = gate_pairs(&line);
-    !starts.is_empty()
-        && GRAMMARS
-            .iter()
-            .any(|&(value_start_only, escapes)| open_at(&line, &starts, value_start_only, escapes))
+    if starts.is_empty() {
+        return None;
+    }
+    let at = GRAMMARS.iter().find_map(|&(value_start_only, escapes)| {
+        open_at(&line, &starts, value_start_only, escapes)
+    })?;
+    let pair = line.get(at..).unwrap_or_default();
+    let pair = pair.get(pair.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
+    let name = pair
+        .split(|b| matches!(b, b'=' | b';'))
+        .next()
+        .unwrap_or_default();
+    let name = name.get(..HIDER_NAME_MAX).unwrap_or(name);
+    Some(nbm_types::logtext::one_line(
+        &String::from_utf8_lossy(name),
+        HIDER_NAME_MAX,
+    ))
 }
 
 /// The value of cookie `name` when the request carries it exactly once across all its
@@ -235,6 +263,34 @@ mod tests {
         assert_eq!(cookie(&h, "__Host-bm-gate-txn"), None);
         let h = cookies(&[b"__Host-bm-gate=S", b"a=\"x"]);
         assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+    }
+
+    #[test]
+    fn hider_is_the_name_of_the_cookie_whose_quote_is_open() {
+        let h = cookies(&[b"a=1; prefs=\"x; __Host-bm-gate=S"]);
+        assert_eq!(gate_hider(&h).as_deref(), Some("prefs"));
+        let h = cookies(&[b"c\"x=y; __Host-bm-gate=S; z=\"w"]);
+        assert_eq!(gate_hider(&h).as_deref(), Some("c\"x"));
+        let long = format!("{}=\"v; __Host-bm-gate=S", "n".repeat(100));
+        let h = cookies(&[long.as_bytes()]);
+        assert_eq!(gate_hider(&h).unwrap(), "n".repeat(64));
+        let h = cookies(&[b"a=\"x\"; __Host-bm-gate=S"]);
+        assert_eq!(gate_hider(&h), None);
+    }
+
+    #[test]
+    fn app_cookies_with_balanced_quotes_never_hide_the_gate_cookie() {
+        for app in [
+            &br#"prefs="{\"a\": 1}""#[..],
+            br#"prefs={"a":"b"}"#,
+            br#"x="a b""#,
+        ] {
+            let joined = [app, b"; __Host-bm-gate=S"].concat();
+            for h in [cookies(&[&joined]), cookies(&[app, b"__Host-bm-gate=S"])] {
+                assert!(!gate_hidden(&h), "{}", String::from_utf8_lossy(app));
+                assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+            }
+        }
     }
 
     #[test]

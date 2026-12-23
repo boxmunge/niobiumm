@@ -114,8 +114,8 @@ pub async fn callback(
     if !state.signer_health().is_up() {
         return gate::signer_down(&nonce);
     }
-    if cookies::gate_hidden(&headers) {
-        return gate::cookie_unreadable(&state, realm, &nonce);
+    if let Some(hider) = cookies::gate_hider(&headers) {
+        return gate::cookie_unreadable(&state, realm, &nonce, &hider);
     }
     let cb = Callback {
         state: &state,

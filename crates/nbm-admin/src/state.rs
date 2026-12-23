@@ -138,7 +138,19 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
     }
 }
 
-fn read_store(paths: &Paths, id: &RealmId, now: i64) -> StoreRead {
+/// The store's `-wal`, if it holds frames, is its own: one beside a put-back store is
+/// refused before anything opens the store (`nbm_store::wal_guard`).
+pub(crate) fn own_wal(paths: &Paths, id: &RealmId) -> Result<(), StoreError> {
+    let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
+    nbm_store::wal_guard::refuse_foreign_wal(&paths.store(id), gen)
+}
+
+fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
+    match own_wal(paths, id) {
+        Ok(()) => {}
+        Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
+        Err(_) => return StoreRead::Unreadable { tampered: false },
+    }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
     let opened = open_store(&paths.store(id), id, OpenMode::Admin).and_then(|store| {
@@ -147,7 +159,7 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64) -> StoreRead {
             if m.store_schema < STORE_SCHEMA {
                 return Ok(Err(Box::new(m)));
             }
-            Ok(Ok(Box::new((m, realm_stats(tx, now)?))))
+            Ok(Ok(Box::new((m, realm_stats(tx, now, roles)?))))
         })
     });
     match opened {
@@ -211,7 +223,12 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
     // such a realm as ready (contract §6.16 forbids a null `active_kid` there).
     let keyless = out.config.as_ref().is_some_and(|c| key_info(c).is_err());
     let mut awaiting = out.config.is_none() || gen.is_none() || keyless;
-    match read_store(paths, id, now) {
+    let roles: Vec<&str> = out
+        .config
+        .iter()
+        .flat_map(|c| c.roles.iter().map(|r| r.name.as_str()))
+        .collect();
+    match read_store(paths, id, now, &roles) {
         StoreRead::TooNew => {
             out.state = RealmState::StoreTooNew;
             return out;

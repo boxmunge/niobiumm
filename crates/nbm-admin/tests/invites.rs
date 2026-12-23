@@ -398,6 +398,33 @@ async fn member_list_1000_members_timed() {
     assert_eq!(r["members"].as_array().unwrap().len(), 1000);
 }
 
+#[tokio::test]
+async fn member_list_refuses_an_answer_longer_than_one_line() {
+    let l = live().await;
+    let id = l.shop_id().await;
+    let name = "N".repeat(64);
+    let roles: Vec<String> = (0..64).map(|r| format!("r{r:031}")).collect();
+    let add = |from: usize, to: usize| -> String {
+        let mut s = String::from("BEGIN;");
+        for n in from..to {
+            let u = format!("01jf3{n:021}");
+            s.push_str(&member_sql(&u, &name, false, 1, i64::try_from(n).unwrap()));
+            for r in &roles {
+                s.push_str(&format!("INSERT INTO user_roles VALUES ('{u}', '{r}');"));
+            }
+        }
+        s + "COMMIT;"
+    };
+    l.sql(&id, &add(0, 100));
+    let v = l.members("shop").await;
+    assert!(v.to_string().len() <= 524_288);
+    assert_eq!(ok("member.list", &v)["members"].as_array().unwrap().len(), 100);
+    l.sql(&id, &add(100, 300));
+    let v = l.members("shop").await;
+    assert_eq!(refused(&v), ("cap_exceeded".into(), None), "{v}");
+    assert!(!v.to_string().contains(&name), "{v}");
+}
+
 /// Removes the realm's configuration file: the realm is no longer `ready`.
 fn break_realm(l: &Live, id: &str) {
     std::fs::remove_file(l.env.lib(&format!("config/{id}.json"))).unwrap();

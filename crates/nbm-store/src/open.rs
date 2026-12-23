@@ -1,5 +1,5 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
-use crate::admin_conn::{explain_interrupt, harden};
+use crate::admin_conn::{explain_interrupt, configure_admin_conn};
 use crate::error::StoreError;
 use crate::hot_journal::{first_read, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::migrate::compiled_migrations;
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 pub enum OpenMode {
     /// Full tamper policy: path checks, schema hash, realm id, schema re-check per write.
     Admin,
-    /// Same connection hardening, no tamper policy (front's own checks live elsewhere).
+    /// Same connection settings, no tamper policy (front's own checks live elsewhere).
     Front,
 }
 
@@ -377,7 +377,7 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {
         if mode == OpenMode::Admin {
-            harden(&mut conn)?;
+            configure_admin_conn(&mut conn)?;
             admin_busy_wait(&mut conn)?;
             let tx = conn
                 .unchecked_transaction()

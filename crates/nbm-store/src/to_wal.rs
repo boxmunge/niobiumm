@@ -5,7 +5,7 @@
 //! holds the store halves of that: reading such a store without a write connection, the
 //! guarded copy, and the switch of the copy. Every connection gets admin's settings
 //! (`admin_conn`) before it reads the file.
-use crate::admin_conn::{explain_interrupt, harden};
+use crate::admin_conn::{explain_interrupt, configure_admin_conn};
 use crate::error::StoreError;
 use crate::hot_journal::{refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::meta::{self, Meta};
@@ -34,7 +34,7 @@ fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
 /// A read-only connection with admin's settings.
 fn read_only(path: &Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
-    harden(&mut conn)?;
+    configure_admin_conn(&mut conn)?;
     Ok(conn)
 }
 
@@ -138,7 +138,7 @@ pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let mut conn = Connection::open_with_flags(copy, flags).map_err(sq(copy))?;
-    harden(&mut conn)?;
+    configure_admin_conn(&mut conn)?;
     let checked = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         verify(&conn, &realm_id.to_string(), &[])?;

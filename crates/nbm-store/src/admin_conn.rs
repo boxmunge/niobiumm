@@ -44,11 +44,11 @@ fn limit_ms(limit: Duration) -> u64 {
 ///
 /// # Errors
 /// `Sqlite` when a setting can't be applied.
-pub(crate) fn harden(conn: &mut Connection) -> Result<(), StoreError> {
-    harden_with(conn, ADMIN_STATEMENT_LIMIT)
+pub(crate) fn configure_admin_conn(conn: &mut Connection) -> Result<(), StoreError> {
+    configure_admin_conn_with(conn, ADMIN_STATEMENT_LIMIT)
 }
 
-pub(crate) fn harden_with(conn: &mut Connection, limit: Duration) -> Result<(), StoreError> {
+pub(crate) fn configure_admin_conn_with(conn: &mut Connection, limit: Duration) -> Result<(), StoreError> {
     settings(conn).map_err(|e| StoreError::sqlite(conn, e))?;
     bound_statements(conn, limit).map_err(|e| StoreError::sqlite(conn, e))
 }
@@ -111,15 +111,15 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
     use super::*;
 
-    fn hardened(limit: Duration) -> Connection {
+    fn configured(limit: Duration) -> Connection {
         let mut c = Connection::open_in_memory().unwrap();
-        harden_with(&mut c, limit).unwrap();
+        configure_admin_conn_with(&mut c, limit).unwrap();
         c
     }
 
     #[test]
     fn a_statement_that_runs_past_its_limit_is_stopped() {
-        let c = hardened(Duration::from_millis(200));
+        let c = configured(Duration::from_millis(200));
         let started = Instant::now();
         let r: rusqlite::Result<i64> = c.query_row(
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn triggers_and_views_do_not_run() {
-        let c = hardened(ADMIN_STATEMENT_LIMIT);
+        let c = configured(ADMIN_STATEMENT_LIMIT);
         c.execute_batch(
             "CREATE TABLE t (x INTEGER); CREATE TABLE seen (x INTEGER);
              CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO seen VALUES (1); END;
@@ -161,7 +161,7 @@ mod tests {
     fn the_main_file_is_not_mapped_and_long_values_are_refused() {
         let d = tempfile::tempdir().unwrap();
         let mut c = Connection::open(d.path().join("s.sqlite")).unwrap();
-        harden(&mut c).unwrap();
+        configure_admin_conn(&mut c).unwrap();
         let mmap: i64 = c.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
         assert_eq!(mmap, 0);
         let r: rusqlite::Result<i64> = c.query_row(

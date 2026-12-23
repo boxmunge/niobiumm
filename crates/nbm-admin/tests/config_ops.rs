@@ -522,3 +522,31 @@ async fn previous_next_key_deleted_on_rotate() {
     }
     assert_eq!(l.status("shop").await["state"], "ready");
 }
+
+#[tokio::test]
+async fn keys_rotate_retire_previous_now_also_retires_a_retiring_key() {
+    let l = live().await;
+    let r = l.create_shop().await;
+    let id = r["realm_id"].as_str().unwrap().to_owned();
+    let first = ok(
+        "keys.rotate",
+        &l.call("keys.rotate", json!({"realm": "shop"})).await,
+    );
+    let retiring = first["retiring_kid"].as_str().unwrap().to_owned();
+    let out = ok(
+        "keys.rotate",
+        &l.call(
+            "keys.rotate",
+            json!({"realm": "shop", "retire_previous_now": true}),
+        )
+        .await,
+    );
+    assert!(out["retiring_kid"].is_null());
+    let states = key_states(&l.config(&id));
+    assert!(states.contains(&(retiring.clone(), "retired".into())));
+    assert!(!states.iter().any(|(_, s)| s == "retiring"));
+    let held = l.signer_kids(&id).await;
+    assert!(!held.contains(&retiring));
+    assert_eq!(held.len(), 2);
+    assert_eq!(l.status("shop").await["state"], "ready");
+}

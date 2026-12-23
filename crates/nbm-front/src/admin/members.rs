@@ -285,19 +285,21 @@ pub(super) async fn admin_flag(
             if !changed {
                 return Ok(Ok(effect(self_revoked, Vec::new(), Vec::new())));
             }
-            let (event, name) = if on {
-                (
-                    FrontEvent::RealmAdminGranted { user_id: user },
-                    "realm_admin.granted",
-                )
-            } else {
-                (
-                    FrontEvent::RealmAdminRevoked { user_id: user },
-                    "realm_admin.revoked",
-                )
-            };
-            let audit = draft(name, &user, json!({}));
-            Ok(Ok(effect(self_revoked, vec![event], vec![audit])))
+            if on {
+                let event = FrontEvent::RealmAdminGranted { user_id: user };
+                let audit = draft("realm_admin.granted", &user, json!({}));
+                return Ok(Ok(effect(self_revoked, vec![event], vec![audit])));
+            }
+            // The invites they minted as a realm admin go with the flag.
+            let voided = member_admin::void_created_invites(tx, &user, now)?;
+            let mut events = vec![FrontEvent::RealmAdminRevoked { user_id: user }];
+            events.extend(
+                voided
+                    .iter()
+                    .map(|&invite_id| FrontEvent::InviteVoided { invite_id }),
+            );
+            let audit = draft("realm_admin.revoked", &user, json!({}));
+            Ok(Ok(effect(self_revoked, events, vec![audit])))
         },
     )
     .await;

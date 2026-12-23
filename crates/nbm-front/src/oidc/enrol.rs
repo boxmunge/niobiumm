@@ -50,6 +50,8 @@ const NOT_ENABLED: &str = "This app is not set up to create enrolments.";
 const CLIENT_FULL: &str = "Too many enrolment requests. Try again after the Retry-After interval.";
 const UNSHAPED: &str = "The identity service could not complete this request.";
 const REALM_FULL: &str = "This realm holds too many open enrolments. Try again later.";
+const SHARE_FULL: &str =
+    "This app holds its share of the realm's open enrolments. Try again later.";
 
 /// The body. No `Debug`: it holds the client secret.
 #[derive(Deserialize)]
@@ -221,8 +223,17 @@ fn name_hint(cfg: &EnrolmentCfg, hint: Option<String>) -> Result<Option<String>,
 enum Full {
     /// `enrolments_per_client_per_10min`; retry after this many seconds.
     Client(u64),
+    /// The client's share of `live_enrolments_per_realm`.
+    Share,
     /// `live_enrolments_per_realm`.
     Realm,
+}
+
+/// One client's share of the realm's live enrolments: the cap split evenly between the
+/// `enrolling` clients, rounded up, so no client can fill the cap for the others.
+fn share(live: u64, enrolling: usize) -> u64 {
+    let clients = u64::try_from(enrolling).unwrap_or(u64::MAX).max(1);
+    live.div_ceil(clients)
 }
 
 async fn create(
@@ -296,6 +307,7 @@ async fn create(
         u64::from(limits.enrolments_per_client_per_10min),
         u64::from(limits.live_enrolments_per_realm),
     );
+    let own_share = share(live, enrolling.len());
     let written = realm
         .store
         .write(move |tx| {
@@ -307,6 +319,9 @@ async fn create(
                 // `oldest` is set whenever `n` is not zero.
                 let left = oldest.map_or(WINDOW, |o| o.saturating_add(WINDOW).saturating_sub(now));
                 return Ok(Err(Full::Client(u64::try_from(left).unwrap_or(0).max(1))));
+            }
+            if enrolments::live_count(tx, now, &[row.client_id])? >= own_share {
+                return Ok(Err(Full::Share));
             }
             if enrolments::live_count(tx, now, &enrolling)? >= live {
                 return Ok(Err(Full::Realm));
@@ -325,6 +340,26 @@ async fn create(
         Err(Full::Client(retry)) => {
             rate::throttled_by(realm, Some("enrolments_per_client_per_10min"));
             Err(too_many(CLIENT_FULL, retry))
+        }
+        Err(Full::Share) => {
+            rate::throttled_by(realm, Some("live_enrolments_per_realm"));
+            realm.logger.emit_coalesced(
+                &format!(
+                    "enrolment_share_full {} {}",
+                    realm.realm_id, client.client_id
+                ),
+                Line::new(
+                    Level::Warn,
+                    "enrolment_share_full",
+                    format!(
+                        "client {} holds its share of live_enrolments_per_realm ({own_share})",
+                        client.client_id
+                    ),
+                )
+                .route(ROUTE)
+                .realm(&realm.slug),
+            );
+            Err(too_many(SHARE_FULL, REALM_FULL_RETRY))
         }
         Err(Full::Realm) => {
             rate::throttled_by(realm, Some("live_enrolments_per_realm"));

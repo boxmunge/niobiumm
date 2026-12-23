@@ -9,7 +9,7 @@
 )]
 use super::harness::{
     attr, authorize, create, edit, enrolling, enrolment, exchange, finish_body, live, redirect,
-    role, staged, start, value, with_roles, CB,
+    role, staged, start, value, with_roles, AUTHZ, CB,
 };
 use crate::ceremony::harness::Front;
 use crate::http::router;
@@ -119,8 +119,9 @@ async fn enrolment_concurrent_finishes_one_member() {
     let (client, _) = enrolling(&front, "shop", CB, &["member"]);
     let (token, _) = enrolment(&front, client, &["member"], None).await;
     let (mut one, mut two) = (front.browser(), front.browser().on_ip(20));
+    // The token is accepted once, so both browsers carry the one transaction it opened.
     authorize(&mut one, &client, CB, &token, "a").await;
-    authorize(&mut two, &client, CB, &token, "b").await;
+    two.jar.insert(AUTHZ.into(), one.jar[AUTHZ].clone());
     let (html1, s1) = start(&mut one).await;
     let (html2, s2) = start(&mut two).await;
     let body1 = finish_body(&html1, &s1, &mut TestAuthenticator::new());

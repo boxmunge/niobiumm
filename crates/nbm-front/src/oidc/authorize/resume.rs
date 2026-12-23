@@ -79,7 +79,7 @@ async fn resume(
             Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
         };
     };
-    if p.needs_ceremony(open.created_at, s.auth_time) {
+    if p.needs_ceremony(open.created_at, s.auth_time, realm.clock.now()) {
         return back(&realm, &ctx, &p);
     }
     // An enrolment continues only for the user who consumed it, and reports how.

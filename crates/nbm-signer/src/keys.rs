@@ -269,8 +269,9 @@ impl KeyStore {
         Ok(())
     }
 
-    fn persist(&self) -> Result<(), SignerError> {
-        let p = Persisted {
+    /// The registry as memory holds it now.
+    fn persisted(&self) -> Persisted {
+        Persisted {
             realms: self
                 .realms
                 .iter()
@@ -284,8 +285,11 @@ impl KeyStore {
                     )
                 })
                 .collect(),
-        };
-        let bytes = serde_json::to_vec(&p).map_err(|e| SignerError::internal(e.to_string()))?;
+        }
+    }
+
+    fn write_registry(&self, p: &Persisted) -> Result<(), SignerError> {
+        let bytes = serde_json::to_vec(p).map_err(|e| SignerError::internal(e.to_string()))?;
         let path = self.dir.join(REALMS_FILE);
         atomic_write(&path, &bytes, 0o600).map_err(|e| io_err("cannot write", &path, &e))
     }
@@ -310,6 +314,16 @@ impl KeyStore {
                 "issuer must be a non-empty URL without whitespace",
             ));
         }
+        // The registry is written first; memory changes only once it is on disk.
+        let mut next = self.persisted();
+        next.realms.insert(
+            id.to_string(),
+            PersistedRealm {
+                issuer: issuer.to_owned(),
+                active: self.realms.get(&id).and_then(|r| r.active.clone()),
+            },
+        );
+        self.write_registry(&next)?;
         match self.realms.get_mut(&id) {
             Some(r) => r.issuer = issuer.to_owned(),
             None => {
@@ -323,14 +337,17 @@ impl KeyStore {
                 );
             }
         }
-        self.persist()
+        Ok(())
     }
 
-    /// Removes the realm and every key it has (idempotent).
+    /// Removes the realm and every key it has (idempotent). The registry is
+    /// rewritten on every call, before memory or key files change, so a retry
+    /// after a failed write leaves no stale entry naming the realm.
     pub fn drop_realm(&mut self, id: &RealmId) -> Result<(), SignerError> {
-        if self.realms.remove(id).is_some() {
-            self.persist()?;
-        }
+        let mut next = self.persisted();
+        next.realms.remove(&id.to_string());
+        self.write_registry(&next)?;
+        self.realms.remove(id);
         let dir = self.dir.join(id.to_string());
         match fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
@@ -370,15 +387,19 @@ impl KeyStore {
 
     pub fn activate(&mut self, id: &RealmId, kid: &str) -> Result<(), SignerError> {
         check_kid(kid)?;
-        let realm = self.realm_mut(id)?;
-        if !realm.keys.contains_key(kid) {
+        if !self.realm_mut(id)?.keys.contains_key(kid) {
             return Err(SignerError::new(
                 SignerCode::NotFound,
                 format!("realm {id} has no key {kid}"),
             ));
         }
-        realm.active = Some(kid.to_owned());
-        self.persist()
+        let mut next = self.persisted();
+        if let Some(r) = next.realms.get_mut(&id.to_string()) {
+            r.active = Some(kid.to_owned());
+        }
+        self.write_registry(&next)?;
+        self.realm_mut(id)?.active = Some(kid.to_owned());
+        Ok(())
     }
 
     /// Deletes the named keys; refuses (deleting nothing) if one is active.
@@ -463,3 +484,7 @@ impl KeyStore {
         Ok((&realm.issuer, key))
     }
 }
+
+#[cfg(test)]
+#[path = "keys_tests.rs"]
+mod tests;

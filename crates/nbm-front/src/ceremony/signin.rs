@@ -56,11 +56,11 @@ async fn page(
     const ROUTE: &str = "/r/{realm}/sign-in";
     const EVENT: &str = "sign_in_page_unavailable";
     let open = realm.open_authz(state.mac(), &headers);
-    let fresh = open
+    let pending = open
         .as_ref()
-        .filter(|o| Pending::from_data(&o.data).is_some_and(|p| p.fresh));
-    if let Some(txn) = fresh {
-        match confirm(&state, &realm, &headers, &txn.id).await {
+        .and_then(|o| Pending::from_data(&o.data).map(|p| (o, p)));
+    if let Some((txn, p)) = pending {
+        match confirm(&state, &realm, &headers, &txn.id, &p).await {
             Ok(Some(view)) => return respond(&Page::SignIn(view), &ctx, &realm.logger),
             Ok(None) => {}
             Err(e) => {
@@ -95,10 +95,16 @@ async fn confirm(
     realm: &RealmCtx,
     headers: &HeaderMap,
     txn: &str,
+    p: &Pending,
 ) -> Result<Option<CeremonyView>, NbmError> {
     let Some(s) = session::current(realm, headers).await? else {
         return Ok(None);
     };
+    // The signed-in member confirms when the request asked for a fresh ceremony, or when
+    // their session aged past the request's `max_age` while it waited.
+    if !p.fresh && !p.past_max_age(s.auth_time, realm.clock.now()) {
+        return Ok(None);
+    }
     let user = s.user_id;
     let facts = realm
         .store

@@ -481,7 +481,10 @@ pub fn revoke_family(
     Ok(())
 }
 
-/// Ids of unconsumed, unvoided invites bound to `user` (expired ones included).
+/// Ids of unconsumed, unvoided invites bound to `user`, or created by `user` from the admin
+/// page (`created_by` is `admin_page:<user_id>`), expired ones included. A member who is
+/// disabled or reinvited loses both: an invite they minted as a realm admin does not outlive
+/// their removal.
 ///
 /// App-enrolment rows (`client_id` set) bind to no user, so the disable and reinvite sweeps
 /// built on this leave them alone on purpose: they die by expiry and purge, and the
@@ -493,15 +496,40 @@ pub fn pending_invite_ids_for(
     tx: &Transaction,
     user: &UserId,
 ) -> Result<Vec<InviteId>, StoreError> {
-    strings(
+    invite_ids(
         tx,
-        "SELECT invite_id FROM invites WHERE for_user_id = ?1 AND consumed_at IS NULL \
-         AND voided_at IS NULL ORDER BY invite_id",
-        &user.to_string(),
-    )?
-    .iter()
-    .map(|s| InviteId::parse(s).map_err(|_| tampered("invites", s, "the invite id does not parse")))
-    .collect()
+        "SELECT invite_id FROM invites WHERE (for_user_id = ?1 \
+         OR (client_id IS NULL AND created_by = 'admin_page:' || ?1)) \
+         AND consumed_at IS NULL AND voided_at IS NULL ORDER BY invite_id",
+        user,
+    )
+}
+
+/// Ids of unconsumed, unvoided invites `user` created from the admin page, expired ones
+/// included: what a member who stops being a realm admin can no longer stand behind.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if an id does not parse.
+pub fn pending_invite_ids_created_by(
+    tx: &Transaction,
+    user: &UserId,
+) -> Result<Vec<InviteId>, StoreError> {
+    invite_ids(
+        tx,
+        "SELECT invite_id FROM invites WHERE client_id IS NULL \
+         AND created_by = 'admin_page:' || ?1 \
+         AND consumed_at IS NULL AND voided_at IS NULL ORDER BY invite_id",
+        user,
+    )
+}
+
+fn invite_ids(tx: &Transaction, query: &str, user: &UserId) -> Result<Vec<InviteId>, StoreError> {
+    strings(tx, query, &user.to_string())?
+        .iter()
+        .map(|s| {
+            InviteId::parse(s).map_err(|_| tampered("invites", s, "the invite id does not parse"))
+        })
+        .collect()
 }
 
 /// Voids an unconsumed, unvoided invite and deletes its ceremonies; a no-op otherwise.

@@ -33,28 +33,27 @@ pub(crate) fn key(jwk: PublicJwk, state: KeyState, now: u64) -> KeyEntry {
 }
 
 /// The previous active key retires (now, or after the grace period), the previous next key
-/// retires at once, and the two new keys take their places.
+/// retires at once, and the two new keys take their places. Retiring at once also retires
+/// any key still retiring from an earlier rotation, so only the two new keys stay verifiable.
 fn emergency(current: &RealmConfig, fresh: Vec<PublicJwk>, retire_now: bool, now: u64) -> Plan {
     let mut target = current.clone();
     let (mut retiring_kid, mut delete) = (None, Vec::new());
     for k in &mut target.keys {
-        match k.state {
-            KeyState::Active if retire_now => {
-                k.state = KeyState::Retired;
-                k.retired_at = Some(now);
-                delete.push(k.kid.clone());
-            }
-            KeyState::Active => {
+        let retire = match k.state {
+            KeyState::Active if !retire_now => {
                 k.state = KeyState::Retiring;
                 k.retiring_at = Some(now);
                 retiring_kid = Some(k.kid.clone());
+                false
             }
-            KeyState::Next => {
-                k.state = KeyState::Retired;
-                k.retired_at = Some(now);
-                delete.push(k.kid.clone());
-            }
-            KeyState::Retiring | KeyState::Retired => {}
+            KeyState::Active | KeyState::Next => true,
+            KeyState::Retiring => retire_now,
+            KeyState::Retired => false,
+        };
+        if retire {
+            k.state = KeyState::Retired;
+            k.retired_at = Some(now);
+            delete.push(k.kid.clone());
         }
     }
     let mut fresh = fresh.into_iter();

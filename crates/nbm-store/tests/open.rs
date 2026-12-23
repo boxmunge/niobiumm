@@ -378,7 +378,7 @@ fn store_not_in_wal_mode_is_refused_and_left_byte_identical() {
     let before = dir_bytes(d.path());
     assert_eq!(before.len(), 1, "only the store file is on disk");
     let r = open_store(&path, &realm(), OpenMode::Admin);
-    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
+    assert!(matches!(r, Err(StoreError::NotWal(_))), "{r:?}");
     drop(r);
     assert_eq!(dir_bytes(d.path()), before);
 }

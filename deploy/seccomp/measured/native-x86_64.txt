@@ -17,10 +17,12 @@ sys admin eventfd2
 sys admin exit
 sys admin exit_group
 sys admin fchmod
+sys admin fchown
 sys admin fcntl
 sys admin fdatasync
 sys admin flock
 sys admin fstat
+sys admin fstatfs
 sys admin fsync
 sys admin ftruncate
 sys admin futex
@@ -35,6 +37,7 @@ sys admin listen
 sys admin lseek
 sys admin lstat
 sys admin mkdir
+sys admin mkdirat
 sys admin mmap
 sys admin mprotect
 sys admin mremap

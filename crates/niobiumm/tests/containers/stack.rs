@@ -23,8 +23,8 @@ pub struct Stack {
     seccomp: PathBuf,
     extra_files: Vec<PathBuf>,
     network: String,
-    /// The private network override, removed on drop.
-    net_file: Option<PathBuf>,
+    /// Override files this stack wrote, removed on drop.
+    own_files: Vec<PathBuf>,
 }
 
 /// cgroup v2 memory figures of one container, in bytes.
@@ -105,7 +105,7 @@ impl Stack {
             seccomp,
             extra_files: Vec::new(),
             network: NETWORK.to_owned(),
-            net_file: None,
+            own_files: Vec::new(),
         };
         // The container proofs run under Docker's runtime default profile.
         if std::env::var_os("NBM_SECCOMP_RUNTIME_DEFAULT").is_some() {
@@ -113,11 +113,8 @@ impl Stack {
         }
         // Constructed first so Drop removes the root even if preparation fails.
         if private {
-            let f = std::env::temp_dir().join(format!("{}.net.yaml", stack.project));
             let yaml = format!("networks:\n  ingress:\n    name: {}\n", stack.project);
-            std::fs::write(&f, yaml).unwrap_or_else(|e| panic!("write {}: {e}", f.display()));
-            stack.extra_files.push(f.clone());
-            stack.net_file = Some(f);
+            stack.add_own_file("net", &yaml);
             stack.network.clone_from(&stack.project);
         }
         run_ok(sudo);
@@ -229,6 +226,25 @@ impl Stack {
         self
     }
 
+    /// Writes an override file for this stack, applied after the others and removed on drop.
+    fn add_own_file(&mut self, kind: &str, yaml: &str) {
+        let f = std::env::temp_dir().join(format!("{}.{kind}.yaml", self.project));
+        std::fs::write(&f, yaml).unwrap_or_else(|e| panic!("write {}: {e}", f.display()));
+        self.extra_files.push(f.clone());
+        self.own_files.push(f);
+    }
+
+    /// Sets `restart: "no"` on every role, so a role that exits stays exited with its exit
+    /// code (the reference `unless-stopped` would start it again at once).
+    pub fn without_restart(mut self) -> Stack {
+        let yaml: String = SERVICES
+            .iter()
+            .map(|svc| format!("  {svc}:\n    restart: \"no\"\n"))
+            .collect();
+        self.add_own_file("norestart", &format!("services:\n{yaml}"));
+        self
+    }
+
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
@@ -317,13 +333,20 @@ impl Stack {
         )
     }
 
-    /// Waits until the service's container has exited and returns its exit code. Under the
-    /// reference restart policy a container that exited non-zero shows as `restarting`.
+    /// Waits until the service's container has exited and returns its exit code. Needs a
+    /// stack built [`Stack::without_restart`]: under a restart policy the container is
+    /// started again at once, so its exit is seen only by chance.
     pub fn wait_exited(&self, service: &str, within: Duration) -> i64 {
+        let info = self.inspect(service);
+        let policy = &info["HostConfig"]["RestartPolicy"]["Name"];
+        assert!(
+            policy == "no",
+            "{service} has restart policy {policy}; build the stack with Stack::without_restart"
+        );
         let start = Instant::now();
         loop {
             let state = self.inspect(service)["State"].clone();
-            if state["Status"] == "exited" || state["Status"] == "restarting" {
+            if state["Status"] == "exited" {
                 return state["ExitCode"].as_i64().expect("ExitCode is an integer");
             }
             assert!(
@@ -595,7 +618,7 @@ impl Drop for Stack {
             ),
             Err(e) => eprintln!("cannot run sudo rm -rf {}: {e}", self.root.display()),
         }
-        if let Some(f) = &self.net_file {
+        for f in &self.own_files {
             if let Err(e) = std::fs::remove_file(f) {
                 eprintln!("cannot remove {}: {e}", f.display());
             }

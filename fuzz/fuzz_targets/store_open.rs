@@ -76,7 +76,7 @@ fn file(data: &[u8]) -> Option<Vec<u8>> {
 fn check_err(e: &StoreError, name: &str) {
     match e {
         // Classified outcomes: the caller names the realm (state.rs::read_store).
-        StoreError::Tampered(_) | StoreError::TooNew(_) => {}
+        StoreError::Tampered(_) | StoreError::TooNew(_) | StoreError::NotWal(_) => {}
         StoreError::SymlinkedPath(_) | StoreError::Io { .. } | StoreError::Sqlite { .. } => {
             assert!(
                 e.to_string().contains(name),

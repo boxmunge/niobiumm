@@ -314,7 +314,7 @@ fn image_contains_only_runtime_files() {
 #[test]
 #[ignore = "container test: needs Docker, the built image and passwordless sudo; run by the CI image job"]
 fn front_exits_naming_signer_socket_without_signer() {
-    let s = Stack::prepare("nosigner");
+    let s = Stack::prepare("nosigner").without_restart();
     s.compose_ok(&["up", "-d", "--no-deps", "front"]);
     assert_ne!(s.wait_exited("front", Duration::from_secs(60)), 0);
     let logs = s.logs("front");
@@ -327,7 +327,7 @@ fn front_exits_naming_signer_socket_without_signer() {
 #[test]
 #[ignore = "container test: needs Docker, the built image and passwordless sudo; run by the CI image job"]
 fn front_refuses_malformed_proxy_token() {
-    let s = Stack::prepare("badtoken");
+    let s = Stack::prepare("badtoken").without_restart();
     s.overwrite_root_file("etc/niobiumm/proxy-token", b"abc\n");
     s.compose_ok(&[
         "up",

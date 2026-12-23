@@ -207,6 +207,29 @@ pub fn touch(
     Ok(n == 1)
 }
 
+/// Brings every open session within the realm's session lifetime: an idle expiry past
+/// `last_seen_at + idle_seconds` and an absolute expiry past `created_at + absolute_seconds`
+/// move in to those. Expiries already within it are untouched, so it only ever shortens and
+/// is safe to repeat. Returns how many sessions moved.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub fn fit_to_lifetime(
+    tx: &Transaction,
+    idle_seconds: i64,
+    absolute_seconds: i64,
+) -> Result<usize, StoreError> {
+    tx.execute(
+        "UPDATE sessions SET \
+         idle_expires_at = MIN(idle_expires_at, last_seen_at + ?1), \
+         absolute_expires_at = MIN(absolute_expires_at, created_at + ?2) \
+         WHERE ended_at IS NULL AND (idle_expires_at > last_seen_at + ?1 \
+         OR absolute_expires_at > created_at + ?2)",
+        params![idle_seconds, absolute_seconds],
+    )
+    .map_err(|e| sql(tx, e))
+}
+
 /// Stamps a live session's `auth_time` and `amr` after a fresh re-authentication: both describe
 /// the ceremony just completed. The session's credential binding is untouched.
 ///

@@ -46,11 +46,22 @@ pub(crate) fn internal(message: String, fix: &str) -> NbmError {
 }
 
 /// `config_copy` mirrors the configuration for a person inspecting a snapshot (spec §2.2).
+/// The open sessions are brought within the configuration's session lifetime in the same
+/// transaction, so a shortened lifetime applies to sessions that already exist. Every
+/// configuration commit, its recovery and finalise run this.
 pub(crate) fn write_config_copy(
     tx: &Transaction,
     cfg: &RealmConfig,
     now: i64,
 ) -> Result<(), StoreError> {
+    let secs = |v: u64| {
+        i64::try_from(v).map_err(|_| StoreError::Tampered("a session lifetime exceeds i64".into()))
+    };
+    nbm_store::sessions::fit_to_lifetime(
+        tx,
+        secs(cfg.realm.idle_seconds)?,
+        secs(cfg.realm.absolute_seconds)?,
+    )?;
     let json = serde_json::to_value(cfg)
         .map(|v| String::from_utf8_lossy(&canonical_json(&v)).into_owned())
         .map_err(|e| StoreError::Tampered(format!("configuration not serialisable: {e}")))?;

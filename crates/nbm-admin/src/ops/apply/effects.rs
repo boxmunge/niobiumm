@@ -45,6 +45,19 @@ fn void_enrolments(tx: &Transaction, plan: &ApplyPlan, now: i64) -> Result<(), S
     Ok(())
 }
 
+/// A role this apply creates starts with no holders: any assignment left under its name
+/// (from a role of that name purged earlier) is deleted.
+fn clear_created_roles(tx: &Transaction, plan: &ApplyPlan) -> Result<(), StoreError> {
+    for name in &plan.diff.roles_created {
+        tx.execute("DELETE FROM user_roles WHERE role = ?1", [name.as_str()])
+            .map_err(|e| StoreError::Sqlite {
+                path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
+                source: e,
+            })?;
+    }
+    Ok(())
+}
+
 /// The op's own journal lines: `realm.applied` when the revision changed, then
 /// `client.secret_rotated` for a mint and for each secret removed. Never a secret or a
 /// secret hash.
@@ -123,7 +136,10 @@ pub fn run_commit(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmErr
     lines.extend(admin_lines(plan)?);
     let now = c.clock.now();
     let revoke_lines = |tx: &Transaction| revoke_families(tx, plan, now);
-    let effects = |tx: &Transaction, at: i64| void_enrolments(tx, plan, at);
+    let effects = |tx: &Transaction, at: i64| {
+        clear_created_roles(tx, plan)?;
+        void_enrolments(tx, plan, at)
+    };
     commit_op::run(
         commit_op::Commit {
             paths: c.paths,

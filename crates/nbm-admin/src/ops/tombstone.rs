@@ -11,6 +11,7 @@ use crate::paths::Paths;
 use crate::timefmt::rfc3339;
 use nbm_journal::{remove_intent, witness_gen_path, witness_head_path, Actor, ZERO_HASH};
 use nbm_proto::SignerRequest;
+use nbm_store::witness::head_to_value;
 use nbm_store::{assets, open_store, Head, OpenMode};
 use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
@@ -63,10 +64,12 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         })
         .await?;
     fault_point!("tombstone.intent");
-    if let Err(e) = ctx
+    let appended = ctx
         .realms
-        .append_tombstoned(now, &Actor::Socket(&who.actor), &id)
-    {
+        .append_tombstoned(now, &Actor::Socket(&who.actor), &id);
+    let instance_head = match appended {
+        Ok(h) => h,
+        Err(e) => {
         let p = paths.clone();
         let removed = ctx
             .pool
@@ -76,7 +79,8 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             eprintln!("admin: the intent of the refused tombstone of {id} was not removed: {re}");
         }
         return Err(e);
-    }
+        }
+    };
     fault_point!("tombstone.commit");
     // The keys go first: nothing in the shared data directory can hold them back.
     ctx.signer
@@ -115,7 +119,8 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     let mut realms = held.realms.clone();
     realms.remove(&id);
     crate::registry::rebuild_logged(&paths, &realms);
-    Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?}))
+    Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?,
+        "instance_journal_head": head_to_value(instance_head)}))
 }
 
 /// Ends every session, family and gate session, then deletes the store, configuration,

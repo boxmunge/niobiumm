@@ -74,7 +74,7 @@ pub(super) async fn resume_call(
 ) -> Result<Value, NbmError> {
     let recorded: Args =
         serde_json::from_value(rec.args_redacted.clone()).map_err(|_| bad_intent("args"))?;
-    if recorded != *args {
+    if !recorded.same_call(args) {
         let recorded = serde_json::to_string(&rec.args_redacted).map_err(|_| bad_intent("args"))?;
         return Err(refuse(
             ErrorCode::Conflict,

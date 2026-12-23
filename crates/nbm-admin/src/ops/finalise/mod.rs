@@ -1,6 +1,8 @@
 //! `restore.finalise` (contract v2 §6.20, §9.3): the gating, checks 1–3, the intent
 //! and a fresh call's start; `steps` runs steps 5–11 for a fresh call and a resume.
+mod arrivals;
 mod checks;
+mod instance_head;
 mod rebuild;
 mod replay;
 mod resume;
@@ -33,7 +35,7 @@ use replay::Counts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct HeadArg {
     seq: u64,
@@ -41,7 +43,7 @@ pub(crate) struct HeadArg {
     hash: String,
 }
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Args {
     realm: RealmSlug,
@@ -50,6 +52,20 @@ pub(crate) struct Args {
     accept_journal_gap: bool,
     #[serde(default)]
     replay_until_seq: Option<u64>,
+    /// Checked before anything else and never recorded in the intent, so an intent stays
+    /// in the shape the previous release reads; a resume doesn't compare it.
+    #[serde(default, skip_serializing)]
+    expected_instance_head: Option<HeadArg>,
+}
+
+impl Args {
+    /// The arguments an intent records, which a resuming call must repeat.
+    fn same_call(&self, other: &Args) -> bool {
+        self.realm == other.realm
+            && self.expected_journal_head == other.expected_journal_head
+            && self.accept_journal_gap == other.accept_journal_gap
+            && self.replay_until_seq == other.replay_until_seq
+    }
 }
 
 fn refuse(code: ErrorCode, field: &str, message: String, fix: &str) -> NbmError {
@@ -94,11 +110,24 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
             ));
         }
     }
+    if let Some(h) = a.expected_instance_head.as_ref() {
+        if Sha256Hex::parse(&h.hash).is_err() {
+            return Err(refuse(
+                ErrorCode::InvalidValue,
+                "/args/expected_instance_head/hash",
+                "expected_instance_head.hash must be 64 lowercase hex digits.".into(),
+                "Send the newest instance head the control plane holds (journal.export or realm.tombstone).",
+            ));
+        }
+    }
     let slug = a.realm.as_str().to_owned();
     let _config = ctx.config_lock.lock().await;
     let (id, _, too_new) = resolve(ctx, &a.realm)?;
     if too_new {
         return Err(not_ready(&slug, "journal_too_new"));
+    }
+    if let Some(h) = a.expected_instance_head.clone() {
+        pool(ctx, move |p| instance_head::check(p, &h)).await?;
     }
     let _realm = ctx.locks.lock(&id).await;
     let who = Requester {

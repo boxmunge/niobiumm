@@ -39,3 +39,15 @@ fn taken_superseded_name_refused() {
         (msg, "Run restore.finalise again in a second.")
     );
 }
+
+#[test]
+fn the_instance_head_is_checked_but_not_recorded() {
+    let hash = "ab".repeat(32);
+    let a: Args = serde_json::from_value(serde_json::json!({"realm": "shop",
+        "expected_instance_head": {"seq": 3, "hash": hash}}))
+    .unwrap();
+    let v = to_value(&a).unwrap();
+    assert!(v.get("expected_instance_head").is_none(), "{v}");
+    let recorded: Args = serde_json::from_value(v).unwrap();
+    assert!(recorded.same_call(&a));
+}

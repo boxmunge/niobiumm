@@ -360,12 +360,14 @@ async fn run(c: Ceremony, f: Fault, n: u8) -> (StatusCode, Value) {
 }
 
 /// A consumed finish counts one failure. An authentication whose ceremony row was found also
-/// writes one `signin.failed` record; a missing or expired row writes none.
+/// writes one `signin.failed` record; a missing or expired row writes none. Every faulty
+/// sign-in here names the member, so it also takes one record from that member's budget.
 fn assert_counted(rig: &Rig, f: Fault, (buckets, audited): (i64, i64)) {
     let c = rig.c;
     let audits = matches!(c, Ceremony::SignIn | Ceremony::Reauth)
         && !matches!(f, Fault::ReusedChallenge | Fault::ExpiredChallenge);
-    let want = (buckets + 1, audited + i64::from(audits));
+    let budget = i64::from(audits && c == Ceremony::SignIn);
+    let want = (buckets + 1 + budget, audited + i64::from(audits));
     assert_eq!(rig.failures(), want, "{c:?} {f:?}");
 }
 

@@ -364,7 +364,13 @@ async fn r13_handle_from_other_realm_not_found() {
     failed(&body);
     assert!(headers.get("set-cookie").is_none());
     assert_eq!(count(&front, "sessions"), 1);
-    assert_eq!(reason(&front), "unknown_credential");
+    // The answer named no member of this realm: logged, never recorded.
+    assert_eq!(
+        front.query_i64("SELECT COUNT(*) FROM audit WHERE event = 'signin.failed'"),
+        0
+    );
+    assert!(front.cap.lines().iter().any(|l| l["event"] == "ceremony_failed"
+        && l["msg"].as_str().unwrap().ends_with("unknown_credential (no audit record: no_member)")));
 }
 
 /// The raw answer to a finish: status, body text, content type and length.
@@ -551,10 +557,11 @@ async fn disabled_between_start_and_finish_sign_in_refused() {
     assert!(headers.get("set-cookie").is_none());
     assert_eq!(count(&front, "sessions"), 1);
     assert_eq!(reason(&front), "user_inactive");
-    // The refusal consumed the ceremony and counted one failure.
+    // The refusal consumed the ceremony and counted one failure, and took one record from
+    // the named member's budget.
     assert_eq!(count(&front, "ceremonies"), 0);
-    assert_eq!(count(&front, "rate_buckets"), 1);
-    assert_eq!(front.query_i64("SELECT SUM(count) FROM rate_buckets"), 1);
+    assert_eq!(count(&front, "rate_buckets"), 2);
+    assert_eq!(front.query_i64("SELECT SUM(count) FROM rate_buckets"), 2);
     // The attempt only claimed to be the member: they are its target, not its actor.
     assert_eq!(
         front.query_i64(

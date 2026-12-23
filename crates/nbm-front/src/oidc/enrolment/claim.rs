@@ -17,7 +17,7 @@ use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
 use crate::session::{cookie, SessionCtx};
-use crate::stage::{staged_write_with, ClaimedActor, FrontEvent, Staged};
+use crate::stage::{granting_write_with, ClaimedActor, FrontEvent, Staged};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -243,7 +243,7 @@ async fn onward(
     let (hash, user, epoch) = (s.hash, s.user_id, realm.restore_epoch);
     // The member and the session are checked again here: a member disabled, or a session
     // ended, since the lookup above claims nothing.
-    let done = staged_write_with(&realm, move |tx| {
+    let done = granting_write_with(&realm, move |tx| {
         if session_bound::still_signed_in(tx, &hash, epoch, origin.at, &user)?.is_some() {
             return Ok((false, Vec::new()));
         }

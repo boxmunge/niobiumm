@@ -14,6 +14,7 @@
 //! again.
 use super::restore::{self, Check, Inputs, NotReadyState, Opened};
 use crate::log::{Level, Line, Logger};
+use crate::rate::lock;
 use crate::stamp::{stamp, FileStamp};
 use nbm_store::witness::{
     read_gen, read_head, witness_gen_path, witness_head_path, witness_intent_path, WitnessError,
@@ -26,7 +27,7 @@ use std::io;
 use std::path::Path;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
@@ -126,10 +127,6 @@ impl Slot {
         c.current = None;
         c.open = false;
     }
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 struct Inner {

@@ -29,6 +29,7 @@
 //! No thread is added: every connection is a task on the two runtime workers.
 use crate::http::conn_io::{WritePace, WriteStall};
 use crate::log::{Level, Line, Logger};
+use crate::rate::lock;
 use axum::Router;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -36,7 +37,7 @@ use hyper_util::service::TowerToHyperService;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -148,10 +149,6 @@ impl Drop for Listed {
     fn drop(&mut self) {
         lock(&self.open).conns.remove(&self.id);
     }
-}
-
-fn lock(open: &Mutex<Open>) -> MutexGuard<'_, Open> {
-    open.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Caps the connection's kernel send buffer at [`SEND_BUFFER`], so an answer the peer does

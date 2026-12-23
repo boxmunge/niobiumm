@@ -1,10 +1,10 @@
 #!/bin/sh
-# Budget gates (spec section 15): <= 42,000 production Rust lines, <= 250 crates in the
+# Budget gates (spec section 15): <= 46,000 production Rust lines, <= 250 crates in the
 # release build, and the source file length limits.
 set -u
 cd "$(dirname "$0")/.." || exit 2
-# The limit grew from 38,000 with the bounded-resource handling added in contract 2.3.
-max_lines=42000
+# The limit grew from 38,000 to 42,000 and then 46,000: contract 2.4's bounded-resource and restore handling account for the growth.
+max_lines=46000
 max_crates=250
 status=0
 

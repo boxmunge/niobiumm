@@ -31,7 +31,7 @@ pub struct Server {
     recovery: RecoveryReport,
 }
 
-fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
+pub(crate) fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
     NbmError::io(
         what,
         path,

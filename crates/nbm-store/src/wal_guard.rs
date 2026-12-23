@@ -9,7 +9,7 @@ use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
 use crate::hot_journal::refuse_journal;
 use crate::meta::{self, Meta};
-use crate::open::{classify, sidecar, verify, Store};
+use crate::open::{classify, refuse_leftover_sidecars, sidecar, verify, Store};
 use crate::place::check_private_parent;
 use nbm_types::RealmId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -164,15 +164,7 @@ pub fn fold_private_copy(copy: &Path, realm_id: &RealmId) -> Result<Meta, StoreE
         .map_err(|e| explain_interrupt(copy, e))
         .map_err(|e| classify(copy, e))?;
     conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(copy, suffix);
-        if p.symlink_metadata().is_ok() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the copy closed",
-                p.display()
-            )));
-        }
-    }
+    refuse_leftover_sidecars(copy, "copy")?;
     File::open(copy)
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::io(copy, e))?;

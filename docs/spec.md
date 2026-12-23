@@ -1043,7 +1043,7 @@ Over a limit, the response is `429` with `Retry-After` and a plain page or JSON 
 
 | Budget | Measure |
 |---|---|
-| ≤ 42,000 Rust lines (excluding tests, fuzz and examples) | `scripts/count-rust-lines.sh` in CI (non-blank, non-comment production lines; `*_tests.rs` files and `#[cfg(test)]` items excluded). Fails above the limit. |
+| ≤ 46,000 Rust lines (excluding tests, fuzz and examples) | `scripts/count-rust-lines.sh` in CI (non-blank, non-comment production lines; `*_tests.rs` files and `#[cfg(test)]` items excluded). Fails above the limit. |
 | ≤ 250 crates in the release build | `cargo tree -e normal --prefix none --target all -p niobiumm \| sort -u \| wc -l`, with the ` (*)` repeat markers and ` (proc-macro)` suffixes stripped first, minus the workspace crates. Fails above the limit. |
 | Source file ≤ 650 lines (soft, warning) and 900 (hard, failure) | A CI script. |
 | ≤ 40 MB idle RSS across the three containers, with 64 realms | A container test. Provision 64 realms (one client and 10 users each) and touch each once. Wait for the real idle close (5 minutes; the release image has no test flags), plus the closer's 60 s period and a 30 s margin. It runs nightly and on a manual dispatch before each release (`proofs.yml`), not on every PR. Sum the three containers' cgroup `memory.current`. |

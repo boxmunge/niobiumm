@@ -8,37 +8,13 @@ use crate::error::StoreError;
 use crate::hot_journal::{refuse_journal, ReadGuard};
 use crate::meta::{self, Meta};
 use crate::open::{check_regular, classify, sidecar, verify};
+use nbm_types::fsutil::FileId;
 use nbm_types::RealmId;
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
-use std::fs::{File, Metadata};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-
-/// A store file's identity and last change, to tell whether it is still the file copied.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FileId {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    mtime: (i64, i64),
-    /// A write can set mtime back, never ctime.
-    ctime: (i64, i64),
-}
-
-impl FileId {
-    #[must_use]
-    pub fn of(m: &Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.size(),
-            mtime: (m.mtime(), m.mtime_nsec()),
-            ctime: (m.ctime(), m.ctime_nsec()),
-        }
-    }
-}
 
 fn ro_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_ONLY

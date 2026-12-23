@@ -10,8 +10,9 @@
 //! awaiting finalise as before; start-up removes whatever copy it left.
 use crate::paths::Paths;
 use crate::shared_dir::SharedDir;
-use nbm_store::to_wal::{copy_unless_wal, switch_copy, FileId};
+use nbm_store::to_wal::{copy_unless_wal, switch_copy};
 use nbm_store::StoreError;
+use nbm_types::fsutil::FileId;
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use std::ffi::{CStr, CString};
 use std::fs::File;
@@ -26,10 +27,10 @@ const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 const CLEAR_SCAN_MAX: usize = 4096;
 
 fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!("{what} {}: {e}", path.display()),
+    NbmError::io(
+        what,
+        path,
+        e,
         "Check the data directory's permissions and free space, then run restore.finalise again.",
     )
 }

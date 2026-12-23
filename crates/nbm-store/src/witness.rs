@@ -52,6 +52,36 @@ impl From<WitnessError> for NbmError {
     }
 }
 
+/// Whether anything (a symlink included) sits at `path`.
+///
+/// # Errors
+/// Any I/O error other than the path being absent.
+pub fn marker_exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates (`on`) or removes (`!on`) an empty marker file; says whether it changed.
+///
+/// # Errors
+/// Any I/O error inspecting, creating or removing the marker.
+pub fn set_marker(path: &Path, on: bool) -> io::Result<bool> {
+    match (marker_exists(path)?, on) {
+        (false, true) => atomic_write(path, b"", WITNESS_MODE).map(|()| true),
+        (true, false) => {
+            std::fs::remove_file(path)?;
+            if let Some(dir) = path.parent() {
+                nbm_types::fsutil::sync_dir(dir)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Lowercase hex of 32 bytes.
 #[must_use]
 pub fn hex32(bytes: &[u8; 32]) -> String {

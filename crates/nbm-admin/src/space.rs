@@ -9,8 +9,7 @@
 //! room for it, and deletes it once free space is under its size, on its poll and before
 //! every journal commit.
 use crate::paths::Paths;
-use nbm_store::witness::{witness_space_low_path, WITNESS_MODE};
-use nbm_types::fsutil::atomic_write;
+use nbm_store::witness::{self, marker_exists, witness_space_low_path};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -96,20 +95,20 @@ pub fn settle(
     let free = match free {
         Ok(f) => f,
         Err(e) => {
-            set_marker(&marker, true)?;
+            witness::set_marker(&marker, true)?;
             return Err(e);
         }
     };
     let low = free < limits.floor;
     let mut changed = Changed {
-        marker: set_marker(&marker, low)?.then_some(low),
+        marker: witness::set_marker(&marker, low)?.then_some(low),
         reserve: None,
     };
     let reserve = reserve_path(paths);
-    let mut held = exists(&reserve)?;
+    let mut held = marker_exists(&reserve)?;
     if held && free < limits.reserve {
         std::fs::remove_file(&reserve)?;
-        File::open(paths.journal_dir())?.sync_all()?;
+        nbm_types::fsutil::sync_dir(&paths.journal_dir())?;
         (held, changed.reserve) = (false, Some(false));
     } else if !held
         && refill
@@ -127,29 +126,6 @@ pub fn settle(
         },
         changed,
     ))
-}
-
-fn exists(path: &Path) -> io::Result<bool> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Creates or removes the marker; says whether it changed.
-fn set_marker(path: &Path, on: bool) -> io::Result<bool> {
-    match (exists(path)?, on) {
-        (false, true) => atomic_write(path, b"", WITNESS_MODE).map(|()| true),
-        (true, false) => {
-            std::fs::remove_file(path)?;
-            if let Some(dir) = path.parent() {
-                File::open(dir)?.sync_all()?;
-            }
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
 }
 
 /// Writes `size` zero bytes to a temporary file, syncs it and renames it into place.
@@ -174,7 +150,7 @@ fn write_reserve(path: &Path, size: u64) -> io::Result<()> {
         }
         f.sync_all()?;
         std::fs::rename(&tmp, path)?;
-        File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+        nbm_types::fsutil::sync_dir(path.parent().unwrap_or(Path::new(".")))
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);

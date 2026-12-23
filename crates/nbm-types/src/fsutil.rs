@@ -1,11 +1,49 @@
 //! Crash-safe file writes.
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// A file's identity and every attribute a write changes, to tell whether it is still the file seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    /// A write can set mtime back, never ctime.
+    ctime: (i64, i64),
+}
+
+impl FileId {
+    #[must_use]
+    pub fn of(m: &fs::Metadata) -> Self {
+        Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            len: m.size(),
+            mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
+        }
+    }
+
+    /// The file's length in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.len
+    }
+}
+
+/// Flushes a directory's entries to disk.
+///
+/// # Errors
+/// Any I/O error opening or syncing the directory.
+pub fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
 
 /// Writes `bytes` to `path` atomically with permissions exactly `mode`:
 /// temp file in the same directory, fsync, rename, then fsync the directory.

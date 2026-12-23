@@ -7,8 +7,7 @@
 use crate::paths::Paths;
 use nbm_store::limits::Effective;
 use nbm_store::read_config;
-use nbm_store::witness::{witness_journal_full_path, WITNESS_MODE};
-use nbm_types::fsutil::atomic_write;
+use nbm_store::witness::{self, witness_journal_full_path};
 use nbm_types::{NbmError, RealmId};
 use std::io;
 use std::path::Path;
@@ -52,19 +51,8 @@ pub fn journal_bytes(paths: &Paths, id: &RealmId) -> io::Result<u64> {
 /// # Errors
 /// Any I/O error creating or removing the marker.
 pub fn set_marker(witness_dir: &Path, id: &RealmId, bytes: u64, quota: u64) -> io::Result<bool> {
-    let path = witness_journal_full_path(witness_dir, id);
     let over = standing(bytes, quota) == Standing::Over;
-    if over {
-        if !path.exists() {
-            atomic_write(&path, b"", WITNESS_MODE)?;
-        }
-    } else {
-        match std::fs::remove_file(&path) {
-            Ok(()) => std::fs::File::open(witness_dir)?.sync_all()?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
+    witness::set_marker(&witness_journal_full_path(witness_dir, id), over)?;
     Ok(over)
 }
 

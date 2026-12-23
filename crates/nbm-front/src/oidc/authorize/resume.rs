@@ -6,8 +6,9 @@
 use super::issue::{self, Lost};
 use super::params::registered;
 use super::txn::{self, Pending};
-use super::{ceremony_page, error, see_other, unavailable, ACCESS_DENIED};
+use super::{ceremony_page, error, see_other, throttle, unavailable, ACCESS_DENIED};
 use crate::http::state::AppState;
+use crate::mw::request_id::ClientIp;
 use crate::pages::msg::Msg;
 use crate::pages::{respond, Page, PageCtx};
 use crate::realm_ctx::RealmCtx;
@@ -46,8 +47,12 @@ async fn resume(
     realm: RealmCtx,
     ctx: PageCtx,
     RawQuery(query): RawQuery,
+    ip: ClientIp,
     headers: HeaderMap,
 ) -> Response {
+    if let Err(r) = throttle(&state, &realm, &ctx, &ip) {
+        return r;
+    }
     let Some(open) = realm.open_authz(state.mac(), &headers) else {
         return clearing(&realm, respond(&EXPIRED, &ctx, &realm.logger));
     };

@@ -217,6 +217,16 @@ impl Browser {
         path: &str,
         json: Option<Value>,
     ) -> (StatusCode, String, HeaderMap) {
+        let payload = json.map(|v| ("application/json", v.to_string()));
+        self.send_body(method, path, payload).await
+    }
+
+    async fn send_body(
+        &mut self,
+        method: &str,
+        path: &str,
+        payload: Option<(&str, String)>,
+    ) -> (StatusCode, String, HeaderMap) {
         let mut b = proxied(method, path, AUTH);
         b.headers_mut()
             .unwrap()
@@ -225,13 +235,13 @@ impl Browser {
             let c: Vec<String> = self.jar.iter().map(|(k, v)| format!("{k}={v}")).collect();
             b = b.header("cookie", c.join("; "));
         }
-        let req = match json {
-            Some(v) => {
+        let req = match payload {
+            Some((content_type, text)) => {
                 if self.origin {
                     b = b.header("origin", format!("https://{AUTH}"));
                 }
-                b.header("content-type", "application/json")
-                    .body(Body::from(v.to_string()))
+                b.header("content-type", content_type)
+                    .body(Body::from(text))
             }
             None => b.body(Body::empty()),
         }
@@ -244,6 +254,12 @@ impl Browser {
 
     pub async fn get(&mut self, path: &str) -> (StatusCode, String, HeaderMap) {
         self.send("GET", path, None).await
+    }
+
+    /// A urlencoded form `POST`, as a page's own form sends it.
+    pub async fn post_form(&mut self, path: &str, form: &str) -> (StatusCode, String, HeaderMap) {
+        let payload = ("application/x-www-form-urlencoded", form.to_owned());
+        self.send_body("POST", path, Some(payload)).await
     }
 
     /// The raw response body, for tests that compare bytes.

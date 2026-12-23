@@ -101,6 +101,28 @@ async fn marker_for_unknown_realm_ignored_and_logged() {
 }
 
 #[tokio::test]
+async fn a_known_realms_marker_is_taken_only_under_the_realm_lock() {
+    let (env, _s, ctx, _c) = shop(NOW).await;
+    stage_user_created(&env, SHOP);
+    touch(&env, SHOP);
+    let held = ctx.locks.lock(&rid(SHOP)).await;
+    let mut log = MarkerLog::default();
+    let poll = poll_markers(&ctx, &mut log);
+    tokio::pin!(poll);
+    let waited = tokio::time::timeout(Duration::from_millis(300), &mut poll).await;
+    assert!(waited.is_err(), "the poll waits for the realm lock");
+    assert!(
+        marker(&env, SHOP).exists(),
+        "the marker stays while another holder has the realm"
+    );
+    drop(held);
+    let report = poll.await;
+    assert_eq!(report.flushed, vec![rid(SHOP)]);
+    assert!(!marker(&env, SHOP).exists());
+    assert_eq!(pending(&env, SHOP), 0);
+}
+
+#[tokio::test]
 async fn refused_staged_event_counted_realm_stays_ready() {
     let (env, _s, ctx, _c) = shop(NOW).await;
     stage_raw(&env, SHOP, b"{not json");

@@ -1,7 +1,10 @@
 //! The journal flush (spec §4.3): a journal commit with no op, under the realm's lock. It
 //! runs for a marker, on every tick, at start-up, for `journal.export` and on the way out,
 //! and takes the realm's marker first, so a flush that empties the outbox leaves no marker
-//! behind for rows it journaled.
+//! behind for rows it journaled. A known realm's marker is only ever taken here, under the
+//! realm lock, so taking it can't interleave with `unflushed::settle` reading the outbox
+//! and clearing the record: a marker `front` touches after that read stays for the next
+//! poll.
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::refuse_gen;
@@ -9,6 +12,25 @@ use crate::state::{inspect, RealmState};
 use nbm_journal::{commit, Actor, CommitCtx, JournalFile};
 use nbm_store::{open_store, Head, OpenMode};
 use nbm_types::{Clock, NbmError, RealmId};
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// A realm's "marker is kept" line is written at most this often (seconds).
+const KEPT_LOG_EVERY_SECS: i64 = 60;
+/// When each realm's "marker is kept" line was last written. Only realms admin flushes are
+/// entered, so its own realm set bounds it.
+static KEPT_LOGGED: Mutex<BTreeMap<RealmId, i64>> = Mutex::new(BTreeMap::new());
+
+/// Whether to write `id`'s "marker is kept" line now (once a minute per realm).
+fn should_log_kept(logged: &mut BTreeMap<RealmId, i64>, id: RealmId, now: i64) -> bool {
+    match logged.get(&id) {
+        Some(at) if now.saturating_sub(*at) < KEPT_LOG_EVERY_SECS => false,
+        _ => {
+            logged.insert(id, now);
+            true
+        }
+    }
+}
 
 /// What one flush did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,11 +86,26 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     Ok(None)
 }
 
-/// `flush_realm`'s body for a caller that already holds the realm lock.
+/// `flush_realm`'s body for a caller that already holds the realm lock. The marker is
+/// taken before the checks, so a realm that isn't ready keeps its evidence in the record
+/// rather than in a marker the next poll finds again.
 ///
 /// # Errors
 /// As [`flush_realm`].
 pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmError> {
+    let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
+    let taken = ctx
+        .pool
+        .run(move || crate::unflushed::take_marker(&paths, &id))
+        .await;
+    if let Err(e) = taken {
+        let mut logged = KEPT_LOGGED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if should_log_kept(&mut logged, id, now) {
+            eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
+        }
+    }
     if let Some(done) = precheck(ctx, id).await? {
         return Ok(done);
     }
@@ -76,12 +113,9 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmErr
     let clock = std::sync::Arc::clone(&ctx.clock);
     ctx.pool
         .run(move || {
-            if let Err(e) = crate::unflushed::take_marker(&paths, &id) {
-                eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
-            }
-            drain_blocking(&paths, id, &*clock)?;
-            crate::quota::after_flush(&paths, &id);
             let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            drain_into(&paths, id, &*clock, &mut store)?;
+            crate::quota::after_flush(&paths, &id);
             crate::unflushed::settle(&paths, &id, &mut store)?;
             Ok(Flush::Done)
         })
@@ -98,8 +132,18 @@ pub(crate) fn drain_blocking(
     id: RealmId,
     clock: &dyn Clock,
 ) -> Result<Head, NbmError> {
-    crate::space::before_commit(paths);
     let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+    drain_into(paths, id, clock, &mut store)
+}
+
+/// [`drain_blocking`] on a store the caller has open.
+fn drain_into(
+    paths: &Paths,
+    id: RealmId,
+    clock: &dyn Clock,
+    store: &mut nbm_store::Store,
+) -> Result<Head, NbmError> {
+    crate::space::before_commit(paths);
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {
         journal: &mut journal,
@@ -108,7 +152,7 @@ pub(crate) fn drain_blocking(
         clock,
         actor: Actor::System,
     };
-    commit(&mut c, &mut store, None)
+    commit(&mut c, store, None)
 }
 
 /// Flushes every known realm; a failure is logged and never stops the others. Returns how
@@ -141,5 +185,24 @@ pub(crate) fn log_flush(id: RealmId, out: Result<Flush, NbmError>) {
             eprintln!("admin: {id} has an unfinished operation; its flush waits for the retry");
         }
         Err(e) => eprintln!("admin: the flush of {id} failed: {} ({})", e.message, e.fix),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_kept_marker_is_logged_once_a_minute_per_realm() {
+        let mut log = BTreeMap::new();
+        let (a, b) = (
+            RealmId::parse("rlm_01jf0000000000000000000001").unwrap(),
+            RealmId::parse("rlm_01jf0000000000000000000002").unwrap(),
+        );
+        assert!(should_log_kept(&mut log, a, 1000));
+        assert!(!should_log_kept(&mut log, a, 1059));
+        assert!(should_log_kept(&mut log, b, 1001));
+        assert!(should_log_kept(&mut log, a, 1060));
     }
 }

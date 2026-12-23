@@ -178,7 +178,7 @@ fn contract_matches_its_frozen_manifest() {
 #[test]
 fn contract_version_notes() {
     let text = contract();
-    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.5."));
+    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.6."));
     let section = |title: &str| -> String {
         let (_, from) = text
             .split_once(&format!("## {title}\n"))
@@ -211,6 +211,10 @@ fn contract_version_notes() {
         s25.contains("store_unsettled"),
         "Changes in 2.5 names store_unsettled"
     );
+    let s26 = section("Changes in 2.6");
+    for part in ["families_revoked", "held_user_reinvited", "superseded"] {
+        assert!(s26.contains(part), "Changes in 2.6 names {part}");
+    }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));
     assert!(
         text.contains("`health.contract` stay `2`"),

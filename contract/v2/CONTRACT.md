@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.5. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.6. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -1333,3 +1333,13 @@ Contract 2.5 adds to 2.4 and removes no field or shape.
 
 - §6.16, §9.1: `admin` reads a store's main file to check that a `-wal` with frames beside it is the store's own (§9.2 step 3) at start-up, in `restore.finalise`, and whenever the store file or its witness generation has changed since its last successful check in this process; routine ops on a checked realm do not read it again. Until a check succeeds (the main file can't be read steadily, for example while `front` checkpoints), the realm reports `starting` and its ops are refused with the retryable `admin_starting`. Only a main file that doesn't carry the witness generation makes the realm `awaiting_finalise`.
 - §6.16: a realm that is `starting` because `admin` could not check its store carries the new realm warning `store_unsettled`, whose message gives the reason (the file and the error).
+
+## Changes in 2.6
+
+Contract 2.6 adds to 2.5 and removes no field or shape.
+
+- §6.5, §6.10, §9.5: `client.rotate` with `revoke_families`, and a `realm.apply` that removes a client or its secret, revoke the client's refresh families in one step and write no `family.revoked` line per family. `client.rotate` with `revoke_families`, and an apply for each secret it removes, write one `client.secret_rotated` line whose `details` carry `families_revoked` (the count); the apply's `realm.applied` line names the clients it removes in `details.clients_removed`. Results are unchanged. Event kinds and line shapes are unchanged.
+- §9.5: a disable or reinvite from the realm admin page stages one `user.disabled` or `user.reinvited` line that stands for every session, family and invite it ends, as the socket's ops do, and no `session.ended`, `family.revoked` or `invite.voided` per holding.
+- §9.5: while a realm's journal is held, a plain flush whose rows would all be counted waits until the newest journal line is 60 seconds old or a full batch is staged, so one `journal.refused` line covers the interval; a repeated `user.reinvited` of one member in a commit, with no `credential.added` for them between, is counted with reason `held_user_reinvited`.
+- §9.5: a plain flush of staged rows stops while free space for the journal is under 128 MiB (twice the space reserve) and leaves the rows staged; ops and recovery still commit, and recovery may release the space reserve to finish an interrupted commit.
+- §4.4: a code exchange ends the member's oldest working refresh families for that client beyond 128, with `revoke_reason` `superseded`.

@@ -148,24 +148,19 @@ pub(crate) fn user_id(table: &str, id: &str, s: &str) -> Result<UserId, StoreErr
     UserId::parse(s).map_err(|_| tampered(table, id, "a user id does not parse"))
 }
 
-/// The longest stored display name read back, in characters: far over the 64 the text rule
-/// allows, so a stored name in any normalisation form fits, and a longer one is refused
-/// without being held in memory.
-pub(crate) const DISPLAY_NAME_READ: usize = 256;
-
-/// The SQL that reads `users.display_name` bounded: its first [`DISPLAY_NAME_READ`] + 1
-/// characters. Pair it with [`checked_display_name`].
+/// The SQL that reads `users.display_name` bounded: its first 257 characters, far over the
+/// 64 the text rule allows, so a long stored name is never held whole in memory. Pair it
+/// with [`shown_display_name`].
 pub(crate) const DISPLAY_NAME_SQL: &str = "substr(display_name, 1, 257)";
 
-/// A stored display name, checked against the text rule every write path applies.
-pub(crate) fn checked_display_name(table: &str, id: &str, s: String) -> Result<String, StoreError> {
-    if s.chars().count() <= DISPLAY_NAME_READ
-        && nbm_types::text_rule(&s, 1, 64, "/display_name").is_ok()
-    {
-        Ok(s)
-    } else {
-        Err(tampered(table, id, "a display name breaks the text rule"))
-    }
+/// What a stored display name with nothing visible to show reads as.
+pub const NAME_NOT_SHOWN: &str = "(name not shown)";
+
+/// A stored display name as it is shown and put in tokens. The text rule applies when a name
+/// is written; a name stored before today's rule is shown without its control and layout
+/// characters, cut to 64 characters, and never refused.
+pub(crate) fn shown_display_name(s: &str) -> String {
+    nbm_types::shown_text(s, 64).unwrap_or_else(|| NAME_NOT_SHOWN.to_owned())
 }
 
 pub(crate) fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
@@ -205,7 +200,7 @@ pub fn user_facts(tx: &Transaction, user: &UserId) -> Result<Option<UserFacts>, 
         .map_err(|e| sql(tx, e))?;
     raw.map(|(display_name, st, admin, passkeys)| {
         Ok(UserFacts {
-            display_name: checked_display_name("users", &id, display_name)?,
+            display_name: shown_display_name(&display_name),
             state: state("users", &id, &st)?,
             realm_admin: flag("users", &id, admin)?,
             passkeys: count("users", &id, passkeys)?,
@@ -288,7 +283,7 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
             row.map_err(|e| sql(tx, e))?;
         out.push(MemberRow {
             user_id: user_id("users", &id, &id)?,
-            display_name: checked_display_name("users", &id, display_name)?,
+            display_name: shown_display_name(&display_name),
             state: state("users", &id, &st)?,
             realm_admin: flag("users", &id, admin)?,
             passkeys: count("users", &id, passkeys)?,

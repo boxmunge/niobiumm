@@ -589,3 +589,20 @@ async fn refresh_dropped_after_commit_is_undone_and_retry_is_served() {
     ok(&s.refresh(&token, None).await);
     assert_eq!(revoke_reason(&s, &gid), "");
 }
+
+/// A display name stored before today's text rule, with bidi and zero-width marks, does not
+/// stop its member signing in, exchanging a code or refreshing; tokens carry the name with
+/// those marks dropped.
+#[tokio::test]
+async fn older_stored_display_name_signs_in_and_refreshes() {
+    let mut s = shop().await;
+    s.front
+        .sql("UPDATE users SET display_name = 'Ann\u{202E}\u{200B}'");
+    let first = issued(&mut s, "openid profile").await;
+    let id0 = verify_jws(&s.front, first["id_token"].as_str().unwrap(), "JWT");
+    assert_eq!(id0["name"], "Ann");
+    let got = s.refresh(&rt(&first), None).await;
+    let v = ok(&got);
+    let id = verify_jws(&s.front, v["id_token"].as_str().unwrap(), "JWT");
+    assert_eq!(id["name"], "Ann");
+}

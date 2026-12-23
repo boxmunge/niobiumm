@@ -111,7 +111,7 @@ pub fn token_roles(
 /// The user's display name, `None` for an unknown user.
 ///
 /// # Errors
-/// `Sqlite` on failure; `Tampered` when the stored name breaks the text rule.
+/// `Sqlite` on failure.
 pub fn display_name(tx: &Transaction, user: &UserId) -> Result<Option<String>, StoreError> {
     let id = user.to_string();
     let name: Option<String> = tx
@@ -125,6 +125,5 @@ pub fn display_name(tx: &Transaction, user: &UserId) -> Result<Option<String>, S
         )
         .optional()
         .map_err(|e| sql(tx, e))?;
-    name.map(|n| members::checked_display_name("users", &id, n))
-        .transpose()
+    Ok(name.map(|n| members::shown_display_name(&n)))
 }

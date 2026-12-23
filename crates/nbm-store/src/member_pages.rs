@@ -6,13 +6,17 @@
 //! caller passes the id of the last row it showed, and asks for one row more than it shows to
 //! learn whether there is a next page. Each row is validated as the full lists validate it.
 use crate::error::StoreError;
-use crate::members::{count, flag, invite_roles, role, sql, state, tampered, user_id, MemberRow};
+use crate::members::{
+    count, flag, invite_roles, role, shown_display_name, sql, state, tampered, user_id, MemberRow,
+    DISPLAY_NAME_SQL,
+};
 use nbm_types::{InviteId, UserId};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 
-/// The member columns, in the order [`member_from_row`] reads them.
-const MEMBER_COLUMNS: &str = "u.user_id, u.display_name, u.state, u.realm_admin, u.created_at, \
-     (SELECT COUNT(*) FROM credentials c WHERE c.user_id = u.user_id), \
+/// The member columns, in the order [`member_from_row`] reads them; the display name is read
+/// bounded, as [`DISPLAY_NAME_SQL`] reads it.
+const MEMBER_COLUMNS: &str = "u.user_id, substr(u.display_name, 1, 257), u.state, u.realm_admin, \
+     u.created_at, (SELECT COUNT(*) FROM credentials c WHERE c.user_id = u.user_id), \
      (SELECT MAX(c.last_used_at) FROM credentials c WHERE c.user_id = u.user_id)";
 
 /// Which members a page lists.
@@ -57,7 +61,7 @@ fn member_from_row(tx: &Transaction, raw: RawMember) -> Result<MemberRow, StoreE
     let (id, display_name, st, admin, created_at, passkeys, last) = raw;
     Ok(MemberRow {
         user_id: user_id("users", &id, &id)?,
-        display_name,
+        display_name: shown_display_name(&display_name),
         state: state("users", &id, &st)?,
         realm_admin: flag("users", &id, admin)?,
         passkeys: count("users", &id, passkeys)?,
@@ -280,7 +284,7 @@ pub fn display_names<'a>(
     ids: impl IntoIterator<Item = &'a UserId>,
 ) -> Result<std::collections::BTreeMap<UserId, String>, StoreError> {
     let mut stmt = tx
-        .prepare("SELECT display_name FROM users WHERE user_id = ?1")
+        .prepare(&format!("SELECT {DISPLAY_NAME_SQL} FROM users WHERE user_id = ?1"))
         .map_err(|e| sql(tx, e))?;
     let mut out = std::collections::BTreeMap::new();
     for id in ids {
@@ -292,7 +296,7 @@ pub fn display_names<'a>(
             .optional()
             .map_err(|e| sql(tx, e))?;
         if let Some(name) = name {
-            out.insert(*id, name);
+            out.insert(*id, shown_display_name(&name));
         }
     }
     Ok(out)

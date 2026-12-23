@@ -334,20 +334,43 @@ fn leftover_children_of_already_ended_parents_are_removed() {
         .unwrap();
 }
 
+/// A stored name is shown, never refused: invisible and bidi characters are dropped, a long
+/// name is cut to 64 characters, and a name with nothing left to show reads as a placeholder.
 #[test]
-fn stored_display_names_are_checked_against_the_text_rule() {
-    for bad in ["\u{1}\u{1}", "", &"x".repeat(100_000), "\u{202E}abc"] {
+fn stored_display_names_are_read_and_shown_safely() {
+    let long = "x".repeat(100_000);
+    let cases: [(&str, String); 5] = [
+        ("Ann\u{202E}\u{200B}", "Ann".into()),
+        ("\u{1}A\u{1}", "A".into()),
+        ("", NAME_NOT_SHOWN.into()),
+        ("\u{200B}\u{202E}", NAME_NOT_SHOWN.into()),
+        (&long, "x".repeat(64)),
+    ];
+    for (stored, shown) in cases {
         let sql = member_sql(A, "Ann", false, 0, 1)
-            + &format!("UPDATE users SET display_name = '{bad}';");
+            + &format!("UPDATE users SET display_name = '{stored}';");
         let (_d, store) = seeded(&sql);
-        let listed = store.read_tx(list_members).unwrap_err();
-        assert!(matches!(listed, StoreError::Tampered(_)), "{listed}");
-        let facts = store.read_tx(|tx| user_facts(tx, &uid(A))).unwrap_err();
-        assert!(matches!(facts, StoreError::Tampered(_)), "{facts}");
+        let listed = store.read_tx(list_members).unwrap();
+        assert_eq!(listed[0].display_name, shown);
+        let facts = store.read_tx(|tx| user_facts(tx, &uid(A))).unwrap().unwrap();
+        assert_eq!(facts.display_name, shown);
         let fam = store
             .read_tx(|tx| nbm_store::families::display_name(tx, &uid(A)))
-            .unwrap_err();
-        assert!(matches!(fam, StoreError::Tampered(_)), "{fam}");
+            .unwrap();
+        assert_eq!(fam.as_deref(), Some(shown.as_str()));
+        let q = nbm_store::member_pages::MemberQuery {
+            after: None,
+            name: None,
+            limit: 10,
+        };
+        let page = store
+            .read_tx(|tx| nbm_store::member_pages::members_page(tx, &q))
+            .unwrap();
+        assert_eq!(page[0].display_name, shown);
+        let names = store
+            .read_tx(|tx| nbm_store::member_pages::display_names(tx, [&uid(A)]))
+            .unwrap();
+        assert_eq!(names[&uid(A)], shown);
     }
 }
 

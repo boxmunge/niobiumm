@@ -4,15 +4,15 @@
 //! The budget bounds the memory of all of them together, whatever the number of realms:
 //! [`MAX_COUNTED_KEYS`] keys take under [`MAX_COUNTS_BYTES`]. Ended windows are dropped when
 //! a realm's table is next touched, when a full budget is met, and by [`spawn_sweeper`] once
-//! a minute. When the budget
-//! is full a new key is not counted and the request proceeds, as for the store's bucket table:
-//! nothing is ever refused for lack of room.
+//! a minute. One realm holds at most a quarter of the budget, so keys sent to one realm never
+//! take the room of the others. When the budget, or the realm's share of it, is full a new key
+//! is not counted and the request proceeds, as for the store's bucket table: nothing is ever
+//! refused for lack of room.
 use crate::log::{Level, Line, Logger};
 use crate::rate::{lock, window_start};
 use nbm_types::RealmId;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,11 +27,19 @@ pub const MAX_COUNTS_BYTES: u64 = 4 * 1024 * 1024;
 /// How often [`spawn_sweeper`] drops ended windows.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-/// The keys every table holds, against [`MAX_COUNTED_KEYS`].
+/// The keys every table holds, against [`MAX_COUNTED_KEYS`], and each realm's share.
 pub struct KeyBudget {
-    used: AtomicUsize,
+    used: Mutex<Used>,
     max: usize,
+    per_realm: usize,
     logger: Logger,
+}
+
+/// Keys held, in all and per realm. A realm holding none has no entry.
+#[derive(Default)]
+struct Used {
+    all: usize,
+    realms: HashMap<RealmId, usize>,
 }
 
 impl KeyBudget {
@@ -42,27 +50,39 @@ impl KeyBudget {
 
     pub(crate) fn with_max(max: usize, logger: Logger) -> Arc<Self> {
         Arc::new(Self {
-            used: AtomicUsize::new(0),
+            used: Mutex::new(Used::default()),
             max,
+            per_realm: max.div_ceil(4),
             logger,
         })
     }
 
-    fn take(&self) -> bool {
-        self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.max).then(|| n.saturating_add(1))
-            })
-            .is_ok()
+    /// One key for `realm`, unless the budget or the realm's share is full.
+    fn take(&self, realm: &RealmId) -> bool {
+        let mut used = lock(&self.used);
+        let mine = used.realms.get(realm).copied().unwrap_or(0);
+        if used.all >= self.max || mine >= self.per_realm {
+            return false;
+        }
+        used.all = used.all.saturating_add(1);
+        used.realms.insert(*realm, mine.saturating_add(1));
+        true
     }
 
-    fn give(&self, n: usize) {
-        // Never more than was taken: every key given back was counted in when inserted.
-        let _ = self
-            .used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| {
-                Some(u.saturating_sub(n))
-            });
+    /// Gives back `n` of `realm`'s keys: never more than were taken, as every key given
+    /// back was counted in when inserted.
+    fn give(&self, realm: &RealmId, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let mut used = lock(&self.used);
+        used.all = used.all.saturating_sub(n);
+        if let Some(mine) = used.realms.get_mut(realm) {
+            *mine = mine.saturating_sub(n);
+            if *mine == 0 {
+                used.realms.remove(realm);
+            }
+        }
     }
 
     fn full(&self) {
@@ -72,9 +92,9 @@ impl KeyBudget {
                 Level::Error,
                 "rate_memory_full",
                 format!(
-                    "the in-memory rate counts hold {} keys; new keys are not counted until \
-                     their windows end",
-                    self.max
+                    "the in-memory rate counts hold {} keys, or {} for one realm; new keys are \
+                     not counted until their windows end",
+                    self.max, self.per_realm
                 ),
             ),
         );
@@ -83,7 +103,7 @@ impl KeyBudget {
     /// Keys held now.
     #[must_use]
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Acquire)
+        lock(&self.used).all
     }
 }
 
@@ -138,13 +158,12 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
             keys: HashMap::new(),
         });
         if counts.swept != start {
-            self.budget.give(drop_ended(counts, start));
+            self.budget.give(realm, drop_ended(counts, start));
         }
-        if !counts.keys.contains_key(key) && !self.budget.take() {
+        if !counts.keys.contains_key(key) && !self.budget.take(realm) {
             // Full: ended windows elsewhere in this table may free room.
-            let freed: usize = realms.values_mut().map(|c| drop_ended(c, start)).sum();
-            self.budget.give(freed);
-            if !self.budget.take() {
+            self.drop_all_ended(&mut realms, start);
+            if !self.budget.take(realm) {
                 self.budget.full();
                 return Added::Untracked;
             }
@@ -182,9 +201,14 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     pub(crate) fn sweep(&self, now: i64) {
         let start = window_start(now, self.window);
         let mut realms = lock(&self.realms);
-        let freed: usize = realms.values_mut().map(|c| drop_ended(c, start)).sum();
+        self.drop_all_ended(&mut realms, start);
         realms.retain(|_, c| !c.keys.is_empty());
-        self.budget.give(freed);
+    }
+
+    fn drop_all_ended(&self, realms: &mut HashMap<RealmId, Counts<K>>, start: i64) {
+        for (id, c) in realms.iter_mut() {
+            self.budget.give(id, drop_ended(c, start));
+        }
     }
 
     #[cfg(test)]

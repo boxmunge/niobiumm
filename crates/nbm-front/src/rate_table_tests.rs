@@ -67,15 +67,42 @@ fn a_full_budget_drops_ended_windows_before_refusing_to_count() {
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));
     let other = CountTable::<u32>::new(60, Arc::clone(&budget));
     let (a, b) = (realm_n(1), realm_n(2));
-    for k in 0..4 {
-        assert_eq!(t.add(&a, &k, T0, None), Added::Counted(1));
-        assert_eq!(other.add(&b, &k, T0, None), Added::Counted(1));
+    // Four realms of two keys each: every realm's share, and the whole budget.
+    for k in 0..2 {
+        for (table, r) in [
+            (&t, &a),
+            (&t, &b),
+            (&other, &realm_n(3)),
+            (&other, &realm_n(4)),
+        ] {
+            assert_eq!(table.add(r, &k, T0, None), Added::Counted(1));
+        }
     }
-    assert_eq!(t.add(&a, &99, T0, None), Added::Untracked);
+    assert_eq!(t.add(&realm_n(5), &99, T0, None), Added::Untracked);
     // In the next window this table's own ended keys make room at once.
-    assert_eq!(t.add(&b, &5, T0 + 60, None), Added::Counted(1));
+    assert_eq!(t.add(&realm_n(5), &5, T0 + 60, None), Added::Counted(1));
     assert_eq!(t.len(&a), 0);
     assert_eq!(budget.used(), 5);
+}
+
+#[test]
+fn one_realm_never_takes_the_room_of_the_others() {
+    let budget = KeyBudget::with_max(8, Logger::capture().0);
+    let t = CountTable::<u32>::new(60, Arc::clone(&budget));
+    let other = CountTable::<u32>::new(60, Arc::clone(&budget));
+    let (a, b) = (realm_n(1), realm_n(2));
+    assert_eq!(t.add(&a, &0, T0, None), Added::Counted(1));
+    assert_eq!(other.add(&a, &10, T0, None), Added::Counted(1));
+    // A quarter of 8 is 2 keys a realm, across every table.
+    assert_eq!(t.add(&a, &99, T0, None), Added::Untracked);
+    assert_eq!(other.add(&a, &99, T0, None), Added::Untracked);
+    assert_eq!(t.add(&a, &0, T0, None), Added::Counted(2));
+    assert_eq!(t.add(&b, &99, T0, None), Added::Counted(1));
+    assert_eq!(budget.used(), 3);
+    t.sweep(T0 + 60);
+    other.sweep(T0 + 60);
+    assert_eq!(budget.used(), 0);
+    assert_eq!(t.add(&a, &99, T0 + 60, None), Added::Counted(1));
 }
 
 #[test]

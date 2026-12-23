@@ -55,6 +55,15 @@ pub fn available(dir: &Path) -> io::Result<u64> {
 /// # Errors
 /// As [`available`], for either directory.
 pub fn free(paths: &Paths) -> io::Result<u64> {
+    // Test hook: `NBM_TEST_JOURNAL_FREE_FILE` names a file holding the free bytes to report,
+    // so a test can cross the floor and come back without filling a disk.
+    #[cfg(feature = "test-hooks")]
+    if let Some(file) = std::env::var_os("NBM_TEST_JOURNAL_FREE_FILE") {
+        return std::fs::read_to_string(file)?
+            .trim()
+            .parse()
+            .map_err(io::Error::other);
+    }
     Ok(available(&paths.journal_dir())?.min(available(&paths.witness_dir())?))
 }
 

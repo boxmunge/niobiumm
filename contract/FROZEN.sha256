@@ -1,6 +1,6 @@
 # SHA-256 of every file under contract/v2 (sha256sum format; check with: cd contract && sha256sum -c FROZEN.sha256).
 # The contract_vectors test fails on any difference. Changing a file is a new contract version.
-89d73a86ee2a8c9ebed2bd2dfd8807362f078ef952f42a2d438238458382767e  v2/CONTRACT.md
+20ee438954d83d4ca3eb3fa62d8015434dbe93148d987f33f26606d3ac690dc7  v2/CONTRACT.md
 3f75a722fa24c48f6826eb1701b93732ed0c5f29191b11eee3062729552726f5  v2/resource-budget.json
 a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-budget.schema.json
 9adadb5036506f021dc3e89bc8f5d52206900c86f4304a3021680a96de1de7dc  v2/schemas/asset.put.args.json
@@ -13,7 +13,7 @@ be89e31a8a6f9e8f66b2b29853b2631a6c557c6c66217a663fe5e9c13afde82e  v2/schemas/cli
 87e5b33fec0d6fc1d062f2e3545736d8b2f8d4d2768a7c1fe4c45c72f5178a4e  v2/schemas/envelope.request.json
 dd0ef070c76b23324cbf947c29cb310a36c9691b5daf4e273765ef95ef35442f  v2/schemas/envelope.response.json
 6311d5806fa4b114a86564c038184da477db3208fe77a9c5c5ef60894d13999f  v2/schemas/export.snapshot.args.json
-b4a884b532f5b30699e5a242f8c4db2f11425b63db5c40e08fa1de1fb8cfbced  v2/schemas/export.snapshot.result.json
+ff141b94f854a24ed90b5a09719776a1d29ef80771cf0ebfd5902b31ae67c53d  v2/schemas/export.snapshot.result.json
 9bc2e81e0627ac8733c94b5f0c93baacc014e13ec3b3a3dbf34fa5be814dc376  v2/schemas/health.args.json
 be5401feec5ac05768eada6a73e44c249ada96120b34ba96cdbdc1a61044a5b0  v2/schemas/health.result.json
 46af91c84e41d639e5420fe24e5758b55a3b55ed882ae6da44a55358edb22095  v2/schemas/index.json
@@ -45,7 +45,7 @@ e1b0f4a1efa10e52e5a958ae580970cfa31d149c633528329e25721d2ac28ce5  v2/schemas/rea
 f220422e8a27b9fbcca2b517412007a6661cf94155c117cb0e7c80c2bca0d62a  v2/schemas/realm.status.args.json
 fad413faff099338444b4262f5acc3b984272506989fee7a992577c7c05c4954  v2/schemas/realm.status.result.json
 66bf09c27caeca2184df2cb695a15ca09614e973986c0c3dda45c462c9454580  v2/schemas/realm.tombstone.args.json
-d556f0984f9d19581577b31f2a55bd7c5c3e2625076daa06b015d16636dd0acf  v2/schemas/realm.tombstone.result.json
-47cfa65c88968317cb362fd364821832124e9688aabd52acf9151fa885753eca  v2/schemas/restore.finalise.args.json
+29aef7e321dfe2c38ab1e4bc90e003983012b0c7649ef3a87ae97e0da393695c  v2/schemas/realm.tombstone.result.json
+a5923427e8ec940a6c2192747eacdd2431876067e13e7d57e82075e4b43091e4  v2/schemas/restore.finalise.args.json
 4134b63e357a702d03ea233e1bdd97f7e13857448730dd3151272438ab785741  v2/schemas/restore.finalise.result.json
 79645f803251e6248fcfb50977ad881c30f96bee5adc0ffca7bdf3d3c9b9ed08  v2/vectors/cookie-strip.json

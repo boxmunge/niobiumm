@@ -1,5 +1,7 @@
 //! The journal flush (spec §4.3): a journal commit with no op, under the realm's lock. It
-//! runs for a marker, on every tick and at start-up.
+//! runs for a marker, on every tick, at start-up, for `journal.export` and on the way out,
+//! and takes the realm's marker first, so a flush that empties the outbox leaves no marker
+//! behind for rows it journaled.
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::refuse_gen;
@@ -74,6 +76,9 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmErr
     let clock = std::sync::Arc::clone(&ctx.clock);
     ctx.pool
         .run(move || {
+            if let Err(e) = crate::unflushed::take_marker(&paths, &id) {
+                eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
+            }
             drain_blocking(&paths, id, &*clock)?;
             crate::quota::after_flush(&paths, &id);
             let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;

@@ -86,3 +86,24 @@ pub(crate) fn pending(paths: &Paths, id: &RealmId) -> bool {
     let marker = paths.outbox_pending_dir().join(id.to_string());
     record(paths, id).symlink_metadata().is_ok() || marker.symlink_metadata().is_ok()
 }
+
+/// Takes `front`'s marker for `id` the way the flusher does: the record is made durable
+/// before the marker goes, so the flush that follows settles it either way. A flush that
+/// drains the outbox without taking the marker would leave it behind as evidence of rows
+/// that are already journaled. No marker, nothing to do.
+///
+/// # Errors
+/// The marker directory is refused, or the record or the marker can't be written or removed.
+pub(crate) fn take_marker(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
+    let dir = paths.outbox_pending_dir();
+    let name = id.to_string();
+    if dir.join(&name).symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let Some(d) = crate::shared_dir::SharedDir::open(&dir).map_err(|e| io(&dir, &e))? else {
+        return Ok(());
+    };
+    mark(paths, id)?;
+    let name = std::ffi::CString::new(name).map_err(|e| io(&dir, &e.into()))?;
+    d.remove(&name).map_err(|e| io(&dir.join(id.to_string()), &e))
+}

@@ -91,8 +91,14 @@ fn low(env: &Env) {
     std::fs::write(env.witness.join("journal-space-low"), b"").unwrap();
 }
 
-/// While held, a flush whose rows would all be counted leaves them staged until the newest
-/// line is a minute old; one count line then covers the whole interval.
+fn coalescing(env: &Env, jf: &mut JournalFile, store: &mut nbm_store::Store, now: i64) {
+    let clock = FixedClock(now);
+    nbm_journal::flush_coalescing(&mut ctx(env, jf, &clock), store).unwrap();
+}
+
+/// While held, the flusher's flush whose rows would all be counted leaves them staged until
+/// the newest line is a minute old; one count line then covers the whole interval. Any other
+/// flush journals them at once.
 #[test]
 fn counted_only_flushes_wait_for_the_interval_while_held() {
     let env = Env::new();
@@ -100,16 +106,16 @@ fn counted_only_flushes_wait_for_the_interval_while_held() {
     low(&env);
     let before = read_lines(&env.journal).len();
     stage(&mut store, &session_ended(0));
-    flush(&env, &mut jf, &mut store, NOW);
+    coalescing(&env, &mut jf, &mut store, NOW);
     stage(&mut store, &session_ended(1));
-    flush(&env, &mut jf, &mut store, NOW + 30);
+    coalescing(&env, &mut jf, &mut store, NOW + 30);
     assert_eq!(
         read_lines(&env.journal).len(),
         before,
         "nothing journaled yet"
     );
     assert_eq!(outbox_len(&mut store), 2);
-    flush(&env, &mut jf, &mut store, NOW + 60);
+    coalescing(&env, &mut jf, &mut store, NOW + 60);
     let lines = read_lines(&env.journal);
     assert_eq!(events(&lines[before..]), ["journal.refused"]);
     assert_eq!(lines[before]["subject"]["count"], 2);
@@ -117,12 +123,16 @@ fn counted_only_flushes_wait_for_the_interval_while_held() {
     // An event with a replay effect is journaled at once, with the counts beside it.
     stage(&mut store, &session_ended(2));
     stage(&mut store, &role_assigned());
-    flush(&env, &mut jf, &mut store, NOW + 61);
+    coalescing(&env, &mut jf, &mut store, NOW + 61);
     let lines = read_lines(&env.journal);
     assert_eq!(
         events(&lines[before + 1..]),
         ["role.assigned", "journal.refused"]
     );
+    // A flush other than the flusher's does not wait.
+    stage(&mut store, &session_ended(3));
+    flush(&env, &mut jf, &mut store, NOW + 62);
+    assert_eq!(outbox_len(&mut store), 0);
 }
 
 fn reinvited(user: &str) -> Value {

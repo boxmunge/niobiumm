@@ -32,9 +32,9 @@ pub const OUTBOX_BATCH_BYTES: usize = 256 * 1024;
 /// journaled; the call fails loudly instead of holding the realm lock indefinitely.
 const MAX_COMMITS: usize = 4096;
 
-/// While the journal is held, a plain flush whose rows would all be counted leaves them
-/// staged until the newest journal line is this old (seconds) or a full batch is waiting, so
-/// one `journal.refused` line stands for the whole interval.
+/// While the journal is held, a coalescing flush ([`flush_coalescing`]) whose rows would all
+/// be counted leaves them staged until the newest journal line is this old (seconds) or a
+/// full batch is waiting, so one `journal.refused` line stands for the whole interval.
 pub const HELD_COUNT_EVERY: i64 = 60;
 
 /// The intent's `op` for a plain flush; `front` reads it to tell a flush from other ops.
@@ -252,6 +252,7 @@ fn build_lines(
     tx: &Transaction,
     op: Option<&OpCommit<'_>>,
     order: Order,
+    coalesce: bool,
 ) -> Result<Built, Failure> {
     let batch = if is_finalise(op) {
         Batch {
@@ -283,7 +284,8 @@ fn build_lines(
             Err(r) => count(r.reason()),
         }
     }
-    if held && op.is_none() && accepted.is_empty() && !batch.more && ids.len() < OUTBOX_BATCH {
+    let counts_only = held && op.is_none() && accepted.is_empty();
+    if coalesce && counts_only && !batch.more && ids.len() < OUTBOX_BATCH {
         let recent = ctx
             .journal
             .last_at()
@@ -458,7 +460,18 @@ pub fn commit(
     store: &mut Store,
     op: Option<OpCommit<'_>>,
 ) -> Result<Head, NbmError> {
-    commit_ordered(ctx, store, op, Order::AfterEveryStaged)
+    commit_ordered(ctx, store, op, Order::AfterEveryStaged, false)
+}
+
+/// A plain flush ([`commit`] with no op) for the flusher's routine work, which rows `front`
+/// stages drive: while the journal is held, rows that would all be counted are left staged
+/// until [`HELD_COUNT_EVERY`] has passed since the newest line or a full batch is waiting.
+/// Every other caller flushes at once.
+///
+/// # Errors
+/// As [`commit`].
+pub fn flush_coalescing(ctx: &mut CommitCtx<'_>, store: &mut Store) -> Result<Head, NbmError> {
+    commit_ordered(ctx, store, None, Order::AfterEveryStaged, true)
 }
 
 /// [`commit`] for an op whose lines and store effects commute with every event `front` can
@@ -474,7 +487,7 @@ pub fn commit_commuting(
     store: &mut Store,
     op: OpCommit<'_>,
 ) -> Result<Head, NbmError> {
-    commit_ordered(ctx, store, Some(op), Order::MayPrecedeStaged)
+    commit_ordered(ctx, store, Some(op), Order::MayPrecedeStaged, false)
 }
 
 /// Where an op's lines go relative to the staged rows.
@@ -491,6 +504,7 @@ fn commit_ordered(
     store: &mut Store,
     op: Option<OpCommit<'_>>,
     order: Order,
+    coalesce: bool,
 ) -> Result<Head, NbmError> {
     if let Some(r) = ctx.journal.realm_id() {
         if r != ctx.realm_id {
@@ -512,12 +526,12 @@ fn commit_ordered(
         .into());
     }
     for _ in 0..MAX_COMMITS {
-        match commit_once(ctx, store, op.as_ref(), order)? {
+        match commit_once(ctx, store, op.as_ref(), order, coalesce)? {
             Once::Done { head, more } if !more || op.is_some() => return Ok(head),
             Once::Done { .. } => {}
             Once::Backlog => {
                 refuse_drain_over_own_intent(ctx)?;
-                commit_once(ctx, store, None, order)?;
+                commit_once(ctx, store, None, order, false)?;
             }
         }
     }
@@ -561,6 +575,7 @@ fn commit_once(
     store: &mut Store,
     op: Option<&OpCommit<'_>>,
     order: Order,
+    coalesce: bool,
 ) -> Result<Once, NbmError> {
     let prior = check_open_intent(ctx, op)?;
     check_journal_extends_witness(ctx)?;
@@ -570,7 +585,7 @@ fn commit_once(
     let mut more = false;
     let committed = store.write_tx(|tx| {
         let run = check_store_not_behind(ctx, tx, op)
-            .and_then(|()| build_lines(ctx, tx, op, order))
+            .and_then(|()| build_lines(ctx, tx, op, order, coalesce))
             .and_then(|b| {
                 more = b.more;
                 write_through(ctx, tx, op, b.lines, b.ids, prior.as_ref())

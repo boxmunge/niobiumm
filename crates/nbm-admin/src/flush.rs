@@ -9,7 +9,7 @@ use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
-use nbm_journal::{commit, Actor, CommitCtx, JournalFile};
+use nbm_journal::{commit, flush_coalescing, Actor, CommitCtx, JournalFile};
 use nbm_store::{open_store, Head, OpenMode};
 use nbm_types::{Clock, NbmError, RealmId};
 use std::collections::BTreeMap;
@@ -57,7 +57,25 @@ pub enum Flush {
 /// journal I/O error).
 pub async fn flush_realm(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmError> {
     let _realm = ctx.locks.lock(&id).await;
-    flush_locked(ctx, id).await
+    flush_locked(ctx, id, Pace::AtOnce).await
+}
+
+/// [`flush_realm`] for the flusher's marker poll, which rows `front` stages drive: while the
+/// journal is held, rows that would only be counted may wait for one count line a minute
+/// (`nbm_journal::flush_coalescing`).
+///
+/// # Errors
+/// As [`flush_realm`].
+pub async fn flush_realm_for_marker(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmError> {
+    let _realm = ctx.locks.lock(&id).await;
+    flush_locked(ctx, id, Pace::Coalesce).await
+}
+
+/// Whether a flush may leave counted-only rows staged while the journal is held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pace {
+    AtOnce,
+    Coalesce,
 }
 
 /// The checks `flush_realm` runs before committing: a tampered store is refused (the realm
@@ -98,7 +116,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
 ///
 /// # Errors
 /// As [`flush_realm`].
-pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmError> {
+pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId, pace: Pace) -> Result<Flush, NbmError> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
     let taken = ctx
         .pool
@@ -124,7 +142,7 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmErr
                 return Ok(Flush::SpaceLow);
             }
             let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
-            drain_into(&paths, id, &*clock, &mut store)?;
+            drain_into(&paths, id, &*clock, &mut store, pace)?;
             crate::quota::after_flush(&paths, &id);
             crate::unflushed::settle(&paths, &id, &mut store)?;
             Ok(Flush::Done)
@@ -144,7 +162,7 @@ pub(crate) fn drain_blocking(
     clock: &dyn Clock,
 ) -> Result<Head, NbmError> {
     let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
-    drain_into(paths, id, clock, &mut store)
+    drain_into(paths, id, clock, &mut store, Pace::AtOnce)
 }
 
 /// [`drain_blocking`] on a store the caller has open.
@@ -153,6 +171,7 @@ fn drain_into(
     id: RealmId,
     clock: &dyn Clock,
     store: &mut nbm_store::Store,
+    pace: Pace,
 ) -> Result<Head, NbmError> {
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {
@@ -162,7 +181,10 @@ fn drain_into(
         clock,
         actor: Actor::System,
     };
-    commit(&mut c, store, None)
+    match pace {
+        Pace::AtOnce => commit(&mut c, store, None),
+        Pace::Coalesce => flush_coalescing(&mut c, store),
+    }
 }
 
 /// Flushes every known realm; a failure is logged and never stops the others. Returns how

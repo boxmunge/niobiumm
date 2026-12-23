@@ -150,14 +150,15 @@ fn works(r: &(u16, Value), what: &str) {
     assert_eq!(r.0, 200, "{what}: {}", r.1);
 }
 
-/// What still works while grants are paused: disable and enable over the socket, sign-out,
-/// and `/revoke`. The revocations are counted while the journal is held.
+/// What still works while grants are paused: `/revoke`, sign-out, and disable and enable over
+/// the socket. The revocations are counted while the journal is held (the disable's commit
+/// journals the rows staged before it).
 fn revocations_still_work(h: &Harness, s: &mut Shop) {
     let who = json!({"realm": SLUG, "user_id": USER});
-    assert_eq!(h.admin("member.disable", who.clone())["state"], "disabled");
-    assert_eq!(h.admin("member.enable", who)["state"], "active");
     assert_eq!(revoke(h, SLUG, &s.app, &s.refresh, None).status, 200);
     works(&s.b.account_action(SLUG, "sign-out", json!({})), "sign-out");
+    assert_eq!(h.admin("member.disable", who.clone())["state"], "disabled");
+    assert_eq!(h.admin("member.enable", who)["state"], "active");
     let held = support::oidc::journal(h)
         .into_iter()
         .filter(|l| l["event"] == "journal.refused")

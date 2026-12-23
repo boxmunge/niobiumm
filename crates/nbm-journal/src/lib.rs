@@ -30,7 +30,8 @@ pub mod witness;
 
 pub use anchor::{reanchor, Anchor};
 pub use commit::{
-    commit, commit_commuting, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES,
+    commit, commit_commuting, flush_coalescing, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH,
+    OUTBOX_BATCH_BYTES,
 };
 pub use error::JournalError;
 pub use export::{export_journal, Exported};

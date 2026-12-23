@@ -6,7 +6,7 @@
 //! The directory is shared with `front`, so it is read through a checked handle, at most
 //! [`MAX_PER_POLL`] entries a poll, and names are logged as one escaped, bounded line.
 use crate::ctx::Ctx;
-use crate::flush::{flush_realm, log_flush};
+use crate::flush::{flush_realm_for_marker, log_flush};
 use crate::shared_dir::SharedDir;
 use nbm_types::logtext::bytes_one_line;
 use nbm_types::RealmId;
@@ -209,7 +209,7 @@ pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
             eprintln!("admin: the instance journal is too new; the flush of {id} is skipped");
             continue;
         }
-        log_flush(id, flush_realm(ctx, id).await);
+        log_flush(id, flush_realm_for_marker(ctx, id).await);
         report.flushed.push(id);
     }
     report

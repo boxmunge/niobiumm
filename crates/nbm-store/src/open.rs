@@ -1,11 +1,13 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
+use crate::admin_conn::{explain_interrupt, harden};
 use crate::error::StoreError;
-use crate::hot_journal::{first_read, refuse_journal, ReadGuard};
+use crate::hot_journal::{first_read, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::migrate::compiled_migrations;
+use crate::place::{check_private_parent, check_store_place};
 use crate::schema::{expected_hash, schema_hash, SCHEMA_V1, STORE_SCHEMA};
 use nbm_types::RealmId;
 use rusqlite::config::DbConfig;
-use rusqlite::limits::Limit;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -86,7 +88,7 @@ pub(crate) fn check_regular(path: &Path) -> Result<(), StoreError> {
                 return Err(StoreError::Tampered(format!(
                     "{} is not a regular file",
                     p.display()
-                )))
+                )));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {}
             Err(e) => return Err(StoreError::io(&p, e)),
@@ -111,12 +113,18 @@ pub(crate) fn classify(path: &Path, e: StoreError) -> StoreError {
 
 /// Spec §2.2 step 3: version, schema hash, then `meta`. Nothing is read from a table
 /// before the hash matches.
+///
+/// Called at the start of a transaction: the schema SQLite compiles statements against is
+/// parsed again from that transaction's own snapshot first, so the rows hashed are the schema
+/// every later statement in the transaction uses.
 pub(crate) fn verify(
     conn: &Connection,
     realm_id: &str,
     extra: &[(u32, [u8; 32])],
 ) -> Result<(), StoreError> {
     let err = |e| StoreError::sqlite(conn, e);
+    conn.execute_batch("PRAGMA writable_schema = RESET")
+        .map_err(err)?;
     let uv: i64 = conn
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .map_err(err)?;
@@ -135,35 +143,57 @@ pub(crate) fn verify(
             "the store's schema differs from the expected schema".into(),
         ));
     }
-    let rows: Vec<(String, i64)> = conn
-        .prepare("SELECT realm_id, store_schema FROM meta")
-        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+    verify_meta(conn, realm_id, uv)
+}
+
+/// `meta` holds exactly one row, for `realm_id` at schema `uv`. At most two rows are read,
+/// and the realm id is compared where SQLite holds it.
+fn verify_meta(conn: &Connection, realm_id: &str, uv: u32) -> Result<(), StoreError> {
+    let err = |e| StoreError::sqlite(conn, e);
+    let one_row = || StoreError::Tampered("meta must hold exactly one row".into());
+    let mut stmt = conn
+        .prepare("SELECT realm_id, store_schema FROM meta LIMIT 2")
         .map_err(err)?;
-    match rows.as_slice() {
-        [(id, schema)] if id == realm_id && *schema == i64::from(uv) => Ok(()),
-        [(id, _)] if id != realm_id => Err(StoreError::Tampered(format!(
-            "meta.realm_id is {}, expected {realm_id}",
-            nbm_types::logtext::one_line(id, 40)
-        ))),
-        [_] => Err(StoreError::Tampered(
-            "meta.store_schema disagrees with user_version".into(),
-        )),
-        _ => Err(StoreError::Tampered(
-            "meta must hold exactly one row".into(),
-        )),
+    let mut rows = stmt.query([]).map_err(err)?;
+    let row = rows.next().map_err(err)?.ok_or_else(one_row)?;
+    let id = match row.get_ref(0).map_err(err)? {
+        ValueRef::Text(t) => (t != realm_id.as_bytes()).then(|| {
+            let shown = String::from_utf8_lossy(t.get(..160).unwrap_or(t)).into_owned();
+            nbm_types::logtext::one_line(&shown, 40)
+        }),
+        _ => Some("not text".to_owned()),
+    };
+    let schema = row.get_ref(1).map_err(err)?.as_i64().ok();
+    if rows.next().map_err(err)?.is_some() {
+        return Err(one_row());
     }
+    if let Some(id) = id {
+        return Err(StoreError::Tampered(format!(
+            "meta.realm_id is {id}, expected {realm_id}"
+        )));
+    }
+    if schema != Some(i64::from(uv)) {
+        return Err(StoreError::Tampered(
+            "meta.store_schema disagrees with user_version".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Creates a new store file (mode 0660) holding `meta`, `config_copy` and an empty outbox.
+/// The file is built in WAL mode and closed, which leaves it one file. Its directory must be
+/// one nobody else can add files to (see `place`); `admin` builds a store in a private
+/// directory and moves it into the store directory once it is complete.
 ///
 /// # Errors
-/// `Io` when the file exists or can't be created, `Sqlite` on schema failures. A partly
-/// built file is removed.
+/// `Io` when the directory is shared, or the file exists or can't be created, `Sqlite` on
+/// schema failures. A partly built file is removed.
 pub fn create_store(
     path: &Path,
     realm_id: &RealmId,
     data_generation: [u8; 32],
 ) -> Result<(), StoreError> {
+    check_private_parent(path)?;
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -257,9 +287,6 @@ fn build(
 
 /// SQLITE_CANTOPEN_SYMLINK: a path component is a symbolic link (NOFOLLOW).
 const CANTOPEN_SYMLINK: i32 = 1550;
-/// Admin refuses to read any value over this size, so `front` can't make it allocate
-/// unbounded blobs.
-const ADMIN_LENGTH_LIMIT: i32 = 1 << 20;
 
 /// How long `admin` waits for a realm store's write lock before it reports the store busy.
 pub const ADMIN_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -321,7 +348,11 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
 pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
+    if mode == OpenMode::Admin {
+        check_store_place(path)?;
+    }
     refuse_journal(path)?;
+    refuse_wal_beside_rollback(path)?;
     let guard = if mode == OpenMode::Admin {
         check_regular(path)?;
         let g = ReadGuard::take(path)
@@ -346,14 +377,17 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {
         if mode == OpenMode::Admin {
+            harden(&mut conn)?;
             admin_busy_wait(&mut conn)?;
-            conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, ADMIN_LENGTH_LIMIT)
+            let tx = conn
+                .unchecked_transaction()
                 .map_err(|e| StoreError::sqlite(&conn, e))?;
-            verify(&conn, &realm_id, &[])?;
+            verify(&tx, &realm_id, &[])?;
         }
         Ok(())
     });
     checked
+        .map_err(|e| explain_interrupt(path, e))
         .map_err(|e| classify(path, e))
         .map_err(|e| explain_open_failure(path, mode, e))?;
     Ok(Store {
@@ -437,10 +471,21 @@ impl Store {
             .conn
             .unchecked_transaction()
             .map_err(|e| StoreError::sqlite(&self.conn, e))?;
-        if self.mode == OpenMode::Admin {
-            verify(&tx, &self.realm_id, &self.extra_hashes)?;
+        let run = || {
+            if self.mode == OpenMode::Admin {
+                verify(&tx, &self.realm_id, &self.extra_hashes)?;
+            }
+            f(&tx)
+        };
+        run().map_err(|e| self.explain(e))
+    }
+
+    fn explain(&self, e: StoreError) -> StoreError {
+        if self.mode != OpenMode::Admin {
+            return e;
         }
-        f(&tx)
+        let path = self.conn.path().map(PathBuf::from).unwrap_or_default();
+        explain_interrupt(&path, e)
     }
 
     /// Runs `f` in a `BEGIN IMMEDIATE` transaction and commits if it returns `Ok`. In
@@ -464,15 +509,24 @@ impl Store {
             path: path.clone(),
             source: e,
         };
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sq)?;
-        if *mode == OpenMode::Admin {
-            verify(&tx, realm_id, extra_hashes)?;
+        let admin = *mode == OpenMode::Admin;
+        let run = || {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sq)?;
+            if admin {
+                verify(&tx, realm_id, extra_hashes)?;
+            }
+            let out = f(&tx)?;
+            tx.commit().map_err(sq)?;
+            Ok(out)
+        };
+        let out = run();
+        if admin {
+            out.map_err(|e| explain_interrupt(&path, e))
+        } else {
+            out
         }
-        let out = f(&tx)?;
-        tx.commit().map_err(sq)?;
-        Ok(out)
     }
 }
 

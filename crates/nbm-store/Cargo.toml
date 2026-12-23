@@ -20,7 +20,7 @@ test-hooks = []
 [dependencies]
 base64.workspace = true
 getrandom.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["hooks", "trace"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

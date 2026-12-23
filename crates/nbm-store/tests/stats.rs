@@ -83,3 +83,36 @@ fn counts_users_admins_roles_invites_and_outbox() {
     assert_eq!(s.role_assignments.get("staff"), Some(&2));
     assert_eq!(s.outbox_pending, 2);
 }
+
+#[test]
+fn role_counts_refuse_a_malformed_role_name() {
+    let (_d, path) = fresh();
+    let mut store = admin(&path);
+    let long = "r".repeat(100_000);
+    store
+        .write_tx(|tx| {
+            user(tx, 1, "active", 0, 0, &[long.as_str()]);
+            Ok(())
+        })
+        .unwrap();
+    let e = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap_err();
+    assert!(matches!(e, nbm_store::StoreError::Tampered(_)), "{e}");
+}
+
+#[test]
+fn role_counts_refuse_more_distinct_roles_than_any_configuration_holds() {
+    let (_d, path) = fresh();
+    let mut store = admin(&path);
+    let names: Vec<String> = (0..=stats::MAX_DISTINCT_ROLES)
+        .map(|i| format!("r{i}"))
+        .collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    store
+        .write_tx(|tx| {
+            user(tx, 1, "active", 0, 0, &refs);
+            Ok(())
+        })
+        .unwrap();
+    let e = store.read_tx(|tx| stats::realm_stats(tx, 100)).unwrap_err();
+    assert!(matches!(e, nbm_store::StoreError::Tampered(_)), "{e}");
+}

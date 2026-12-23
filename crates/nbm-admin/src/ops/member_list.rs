@@ -5,11 +5,24 @@ use super::realm_op::ready;
 use crate::ctx::Ctx;
 use crate::envelope::parse_args;
 use crate::timefmt::rfc3339;
-use nbm_store::members::{list_members, pending_invites};
+use nbm_store::members::{list_members, listing_size, pending_invites};
 use nbm_store::{open_store, OpenMode};
-use nbm_types::{NbmError, RealmSlug};
+use nbm_types::{ErrorCode, NbmError, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+/// The most members and pending invites one reply carries: the reply is built in memory,
+/// and admin's memory is small.
+pub const LISTING_MAX: u64 = 10_000;
+
+fn too_many(realm: &RealmSlug, n: u64) -> NbmError {
+    NbmError::new(
+        ErrorCode::CapExceeded,
+        None,
+        format!("Realm {realm} has {n} members and pending invites; member.list answers for at most {LISTING_MAX}."),
+        "Void pending invites or remove members, then list again.",
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +38,14 @@ pub async fn member_list(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
         .run(move || {
             ready(&paths, &id, now)?;
             let store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
-            let (members, invites) =
-                store.read_tx(|tx| Ok((list_members(tx)?, pending_invites(tx, now)?)))?;
+            let listed = store.read_tx(|tx| {
+                let n = listing_size(tx, now)?;
+                if n > LISTING_MAX {
+                    return Ok(Err(n));
+                }
+                Ok(Ok((list_members(tx)?, pending_invites(tx, now)?)))
+            })?;
+            let (members, invites) = listed.map_err(|n| too_many(&realm, n))?;
             let members = members
                 .into_iter()
                 .map(|m| {

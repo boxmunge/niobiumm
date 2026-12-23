@@ -170,9 +170,10 @@ pub(super) async fn roll_forward(
     id: RealmId,
     rec: IntentRecord,
 ) -> Result<Outcome, Fail> {
-    // Before anything is written: a store behind its witness is a rollback, not a crash.
-    let paths = ctx.paths.clone();
-    ctx.pool.run(move || rollback_guard(&paths, &id)).await?;
+    // Before anything is written: a store head other than the witness head or the intent's
+    // own last line is a rollback or a forgery, not a crash.
+    let (paths, last) = (ctx.paths.clone(), rec.lines.last().map(JournalLine::head));
+    ctx.pool.run(move || rollback_guard(&paths, &id, last)).await?;
     let target = target_config(&id, &rec)?;
     if let Some(cfg) = target.clone() {
         let (paths, realms) = (ctx.paths.clone(), ctx.realms.all().0);
@@ -209,21 +210,25 @@ pub(crate) fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
     }
 }
 
-/// Refuses (as tampering) a store whose `journal_head` is behind the witness head.
-fn rollback_guard(paths: &Paths, id: &RealmId) -> Result<(), Fail> {
+/// Refuses (as tampering) a store whose `journal_head` is neither the witness head (the
+/// op's store transaction never committed) nor the intent's last line (it did): admin
+/// writes no other head, so any other is an older copy or a forgery.
+fn rollback_guard(paths: &Paths, id: &RealmId, last: Option<Head>) -> Result<(), Fail> {
     let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
     let witness = read_head(&paths.witness_dir(), id)?;
     let store_head = store.read_tx(|tx| Ok(meta::get(tx)?.journal_head))?;
-    match witness.filter(|w| store_head.seq < w.seq) {
-        None => Ok(()),
-        Some(w) => Err(Fail::Tamper(internal(
-            format!(
-                "the store of {id} is behind its witness (store seq {}, witness seq {}); recovery won't paper over a rollback",
-                store_head.seq, w.seq
-            ),
-            "Restore the realm from a snapshot and run restore.finalise.",
-        ))),
+    let at_witness = witness.map_or(store_head.seq == 0, |w| store_head == w);
+    if at_witness || Some(store_head) == last {
+        return Ok(());
     }
+    let w = witness.map_or_else(|| "none".to_owned(), |w| w.seq.to_string());
+    Err(Fail::Tamper(internal(
+        format!(
+            "the store of {id} has journal head seq {}, which is neither its witness head (seq {w}) nor the interrupted operation's last line; recovery won't paper over a rollback",
+            store_head.seq
+        ),
+        "Restore the realm from a snapshot and run restore.finalise.",
+    )))
 }
 
 /// Step 3: the journal ends with exactly the intent's lines; returns the last one's head. A

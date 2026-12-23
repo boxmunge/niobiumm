@@ -4,7 +4,7 @@ use crate::ctx::Ctx;
 use crate::keys::key_info;
 use crate::paths::Paths;
 use nbm_journal::witness::{read_gen, read_head, witness_intent_path};
-use nbm_journal::{JournalError, JournalFile, Summary};
+use nbm_journal::{read_intent, JournalError, JournalFile, Summary};
 use nbm_store::stats::{realm_stats, RealmStats};
 use nbm_store::{
     meta, open_store, read_config, Head, Meta, OpenMode, RealmConfig, RegistryState, StoreError,
@@ -76,21 +76,31 @@ fn witnessed(witness: Option<Head>, read: &JournalRead) -> Option<bool> {
 type JournalRead = Result<(Summary, Option<Result<Head, JournalError>>), JournalError>;
 
 /// §9.1: the store is not what the witness last saw: the generation differs (or is unreadable),
-/// or the store is behind the witness head, or no head file exists yet the store has commits.
+/// or the store's journal head is not the witness head. Only a journal commit still open
+/// (its intent recording the store's head as one of its lines) moves the store past the
+/// witness; any other head was not written by admin, and can't tell a live store from an
+/// older copy. No head file is only legitimate before the first journal commit.
 fn store_is_restored<E>(
     gen: Option<[u8; 32]>,
     witness: &Result<Option<Head>, E>,
     m: &Meta,
+    in_open_commit: impl FnOnce(Head) -> bool,
 ) -> bool {
     if gen != Some(m.data_generation) {
         return true;
     }
-    match witness {
-        Ok(Some(w)) => m.journal_head.seq < w.seq,
-        // No head file is only legitimate before the first journal commit.
-        Ok(None) => m.journal_head.seq != 0,
-        Err(_) => true,
-    }
+    let same = match witness {
+        Ok(Some(w)) => m.journal_head == *w,
+        Ok(None) => m.journal_head.seq == 0,
+        Err(_) => return true,
+    };
+    let past = witness.as_ref().ok().map_or(0, |w| w.map_or(0, |w| w.seq));
+    !same && !(m.journal_head.seq > past && in_open_commit(m.journal_head))
+}
+
+/// The open intent records `head` as one of its lines.
+pub(crate) fn in_open_commit(paths: &Paths, id: &RealmId, head: Head) -> bool {
+    matches!(read_intent(&paths.witness_dir(), id), Ok(Some(rec)) if rec.lines.iter().any(|l| l.head() == head))
 }
 
 /// This store is a restore awaiting `restore.finalise` (so start-up must not migrate it).
@@ -98,7 +108,8 @@ fn store_is_restored<E>(
 pub(crate) fn restored(paths: &Paths, id: &RealmId, meta: &Meta) -> bool {
     let witness_dir = paths.witness_dir();
     let gen = read_gen(&witness_dir, id).ok().flatten();
-    store_is_restored(gen, &read_head(&witness_dir, id), meta)
+    let open = |h| in_open_commit(paths, id, h);
+    store_is_restored(gen, &read_head(&witness_dir, id), meta, open)
 }
 
 enum StoreRead {
@@ -226,7 +237,8 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
         }
         StoreRead::Read(read) => {
             let (meta, stats) = *read;
-            awaiting |= store_is_restored(gen, &witness, &meta);
+            let open = |h| in_open_commit(paths, id, h);
+            awaiting |= store_is_restored(gen, &witness, &meta, open);
             out.meta = Some(meta);
             out.stats = Some(stats);
         }

@@ -35,7 +35,8 @@ fn put_gen(paths: &Paths, id: &RealmId, gen: [u8; 32]) {
 }
 
 fn put_head(paths: &Paths, id: &RealmId, seq: u64) {
-    write_head(&paths.witness_dir(), id, Head { seq, hash: [1; 32] }).unwrap();
+    // A fresh store's head has a zero hash; the witness matches it at seq 0.
+    write_head(&paths.witness_dir(), id, Head { seq, hash: [0; 32] }).unwrap();
 }
 
 fn env_idle(idle: Duration, with_gen: bool) -> Env {

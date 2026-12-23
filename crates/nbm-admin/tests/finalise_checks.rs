@@ -148,6 +148,27 @@ async fn finalise_tombstoned_realm_refused() {
     refused_with(&r, &id, json!({"realm": "shop"}), want).await;
 }
 
+/// An instance journal put back from before the tombstone forgets it; the head the
+/// tombstone returned catches that.
+#[tokio::test]
+async fn instance_journal_older_than_the_expected_head_refused() {
+    let l = live().await;
+    let id = shop(&l).await;
+    let snap = snapshot(&l, "shop").await;
+    let older = std::fs::read(l.env.lib("journal/instance.jsonl")).unwrap();
+    let t = json!({"realm": "shop", "confirm": "shop"});
+    let done = ok("realm.tombstone", &l.admin.call("realm.tombstone", t).await);
+    let head = done["instance_journal_head"].clone();
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
+        std::fs::write(e.lib("journal/instance.jsonl"), &older).unwrap();
+    })
+    .await;
+    let msg = format!("The instance journal doesn't hold entry {} that the control plane last saw, so a realm tombstoned or created since may be missing from it.", head["seq"]);
+    let want = ("conflict", "/args/expected_instance_head", msg.as_str());
+    let a = json!({"realm": "shop", "expected_instance_head": head});
+    refused_with(&r, &id, a, want).await;
+}
+
 #[tokio::test]
 async fn damaged_chain_refused_nothing_changes() {
     let l = live().await;

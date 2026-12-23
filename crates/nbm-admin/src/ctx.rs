@@ -271,6 +271,7 @@ impl RealmTable {
     }
 
     /// Appends `realm.tombstoned` to the instance journal: the commit point of tombstoning.
+    /// Returns the instance journal's new head, the tombstone's own line.
     ///
     /// # Errors
     /// `realm_not_ready` when the instance journal is too new to write; the journal's own
@@ -280,12 +281,9 @@ impl RealmTable {
         at: i64,
         actor: &nbm_journal::Actor<'_>,
         id: &RealmId,
-    ) -> Result<(), NbmError> {
+    ) -> Result<nbm_store::Head, NbmError> {
         match &mut *self.locked() {
-            Table::Open(j) => j
-                .append_tombstoned(at, actor, id)
-                .map(drop)
-                .map_err(Into::into),
+            Table::Open(j) => j.append_tombstoned(at, actor, id).map_err(Into::into),
             Table::TooNew(_) => Err(NbmError::new(
                 ErrorCode::RealmNotReady,
                 None,

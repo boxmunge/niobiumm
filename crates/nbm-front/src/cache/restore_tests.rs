@@ -19,12 +19,22 @@ fn run(
     gen: Option<[u8; 32]>,
     head: Option<u64>,
 ) -> Result<Opened, Check> {
+    run_with(store, gen, head.map(|seq| Head { seq, hash: [0; 32] }), false)
+}
+
+fn run_with(
+    store: Option<Result<Meta, StoreError>>,
+    gen: Option<[u8; 32]>,
+    head: Option<Head>,
+    intent_open: bool,
+) -> Result<Opened, Check> {
     let id = realm(REALM_A);
     check(Inputs {
         realm_id: &id,
         store,
         gen: Ok(gen),
-        head: Ok(head.map(|seq| Head { seq, hash: [1; 32] })),
+        head: Ok(head),
+        intent_open,
     })
     .map_err(|f| f.check)
 }
@@ -83,7 +93,19 @@ fn each_check_in_order() {
         Err(Check::HeadBehind)
     );
     assert!(run(Some(Ok(meta(0))), Some([7; 32]), None).is_ok());
-    assert!(run(Some(Ok(meta(3))), Some([7; 32]), Some(2)).is_ok());
+}
+
+#[test]
+fn head_past_the_witness_needs_an_open_commit() {
+    let ahead = || Some(Ok(meta(3)));
+    let at = |seq, hash| Some(Head { seq, hash });
+    let not = Err(Check::HeadNotWitnessed);
+    assert_eq!(run_with(ahead(), Some([7; 32]), at(2, [0; 32]), false), not);
+    assert!(run_with(ahead(), Some([7; 32]), at(2, [0; 32]), true).is_ok());
+    assert_eq!(run_with(ahead(), Some([7; 32]), None, false), not);
+    // The witness seq with another hash is never an open commit.
+    assert_eq!(run_with(ahead(), Some([7; 32]), at(3, [1; 32]), true), not);
+    assert_eq!(Check::HeadNotWitnessed.state(), NotReadyState::AwaitingFinalise);
 }
 
 #[test]
@@ -98,6 +120,7 @@ fn unreadable_witnesses_fail() {
         store: Some(Ok(meta(0))),
         gen: Err(bad()),
         head: Ok(None),
+        intent_open: false,
     });
     assert_eq!(r.unwrap_err().check, Check::WitnessUnreadable);
     let r = check(Inputs {
@@ -105,6 +128,7 @@ fn unreadable_witnesses_fail() {
         store: Some(Ok(meta(0))),
         gen: Ok(Some([7; 32])),
         head: Err(bad()),
+        intent_open: false,
     });
     assert_eq!(r.unwrap_err().check, Check::HeadUnreadable);
     assert_eq!(Check::StoreTooNew.state(), NotReadyState::StoreTooNew);

@@ -125,6 +125,7 @@ async fn snapshot_shape_and_file() {
     let n = lines.len();
     assert_eq!(lines[n - 1]["event"], "snapshot.taken");
     assert_eq!(r["journal_head"], head_of(&lines[n - 2]));
+    assert_eq!(r["taken_seq"], lines[n - 1]["seq"]);
 }
 
 #[tokio::test]
@@ -192,13 +193,10 @@ async fn snapshot_journals_snapshot_taken() {
 async fn snapshot_attests_journal_head_not_store_claims() {
     let l = live().await;
     let id = l.shop_id().await;
-    let (ff, ee) = ("ff".repeat(32), "ee".repeat(32));
+    let ff = "ff".repeat(32);
     l.sql(
         &id,
-        &format!(
-            "UPDATE meta SET attested_head_seq = 999, attested_head_hash = x'{ff}', \
-             journal_head_seq = 500, journal_head_hash = x'{ee}';"
-        ),
+        &format!("UPDATE meta SET attested_head_seq = 999, attested_head_hash = x'{ff}';"),
     );
     let before = l.journal_lines(&id);
     let r = ok("export.snapshot", &l.snapshot("shop").await);
@@ -209,6 +207,23 @@ async fn snapshot_attests_journal_head_not_store_claims() {
     let (_, attested) = identity(&l.export(r["file"].as_str().unwrap()));
     assert_eq!(attested, journal_head);
     assert_eq!(lines.last().unwrap()["subject"]["head"], journal_head);
+}
+
+/// A store that keeps the witness generation but whose journal head the witness never
+/// recorded reads as awaiting finalise; a backup of it is refused, not left unattested.
+#[tokio::test]
+async fn snapshot_of_an_unwitnessed_head_is_refused() {
+    let l = live().await;
+    let id = l.shop_id().await;
+    let ee = "ee".repeat(32);
+    let forged = format!("UPDATE meta SET journal_head_seq = 500, journal_head_hash = x'{ee}';");
+    l.sql(&id, &forged);
+    let before = l.export_names();
+    let journal_before = std::fs::read(l.env.journal_path(&id)).unwrap();
+    let (code, field, _) = refusal(&l.snapshot("shop").await);
+    assert_eq!((code.as_str(), field.as_deref()), ("realm_not_ready", Some("/args/realm")));
+    assert_eq!(l.export_names(), before);
+    assert_eq!(std::fs::read(l.env.journal_path(&id)).unwrap(), journal_before);
 }
 
 #[tokio::test]
@@ -238,6 +253,7 @@ async fn snapshot_while_awaiting_finalise_attests_nothing() {
     let live_gen = identity(&l.env.store_path(&id)).0;
     let r = ok("export.snapshot", &l.snapshot("shop").await);
     assert_eq!(r["journal_head"], json!({"seq": 0, "hash": ZEROS}));
+    assert!(r.get("taken_seq").is_none(), "{r}");
     assert_eq!(
         std::fs::read(l.env.journal_path(&id)).unwrap(),
         journal_before

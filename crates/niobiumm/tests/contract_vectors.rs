@@ -178,7 +178,7 @@ fn contract_matches_its_frozen_manifest() {
 #[test]
 fn contract_version_notes() {
     let text = contract();
-    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.3."));
+    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.4."));
     let section = |title: &str| -> String {
         let (_, from) = text
             .split_once(&format!("## {title}\n"))
@@ -193,6 +193,10 @@ fn contract_version_notes() {
     assert!(s22.contains("no semantic change"), "2.2 is rename-only");
     for part in ["§2.5", "nbm_enrolment_endpoint", "__Host-nbm-", "/niobiumm"] {
         assert!(s22.contains(part), "Changes in 2.2 names {part}");
+    }
+    let s24 = section("Changes in 2.4");
+    for part in ["§9.1", "taken_seq", "expected_instance_head"] {
+        assert!(s24.contains(part), "Changes in 2.4 names {part}");
     }
     let s23 = section("Changes in 2.3");
     for part in ["§7.1", "vector 9", "text rule"] {

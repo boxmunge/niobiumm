@@ -5,7 +5,9 @@ use super::{not_ready, refuse, Args};
 use crate::paths::Paths;
 use crate::timefmt::rfc3339;
 use nbm_journal::file::MAX_LINE_BYTES;
-use nbm_journal::{read_head, Anchor, Event, History, JournalError, JournalFile, JournalLine};
+use nbm_journal::{
+    read_gen, read_head, witness_gen_path, Anchor, Event, History, JournalError, JournalFile, JournalLine,
+};
 use nbm_store::witness::{head_to_value, hex32};
 use nbm_store::{audit, meta, open_store, restore, Head, Meta, OpenMode, StoreError};
 use nbm_types::{ErrorCode, NbmError, RealmId};
@@ -164,20 +166,29 @@ pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta
         .map_err(&to_nbm)
 }
 
-fn gap(
-    slug: &str,
-    mode: Mode,
-    superseded_at: Option<i64>,
-    attested: bool,
-) -> Result<NbmError, NbmError> {
-    let (message, time) = match superseded_at {
-        Some(at) => {
+/// Why the journal doesn't cover the restored store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Why {
+    Missing,
+    /// The attested head is in a superseded file; the re-anchor's time.
+    Superseded(i64),
+    Unattested,
+    NotInJournal,
+    /// No witness head, beside the realm's other files on this box.
+    NoWitnessHead,
+}
+
+fn gap(slug: &str, why: Why) -> Result<NbmError, NbmError> {
+    let backup = || "this backup was taken".to_owned();
+    let (message, time) = match why {
+        Why::Superseded(at) => {
             let t = rfc3339(at)?;
             (format!("This backup of {slug} was taken before its revocation journal was re-anchored, so revocations between {t} and the re-anchor are unknown."), t)
         }
-        None if mode == Mode::Missing => (format!("Realm {slug} has no revocation journal, so revocations made after this backup can't be re-applied."), "this backup was taken".into()),
-        None if !attested => (format!("The restored store of {slug} has no attested journal head (a raw copy, not an export.snapshot)."), "this backup was taken".into()),
-        None => (format!("The revocation journal of {slug} doesn't contain the restored store's attested head (a journal older than the backup, or a head no snapshot recorded)."), "this backup was taken".into()),
+        Why::Missing => (format!("Realm {slug} has no revocation journal, so revocations made after this backup can't be re-applied."), backup()),
+        Why::Unattested => (format!("The restored store of {slug} has no attested journal head (a raw copy, not an export.snapshot)."), backup()),
+        Why::NotInJournal => (format!("The revocation journal of {slug} doesn't contain the restored store's attested head (a journal older than the backup, or a head no snapshot recorded)."), backup()),
+        Why::NoWitnessHead => (format!("The witness head of {slug} is missing while this box still holds the realm's generation witness or configuration, so the journal can't be shown to be the last one committed."), "the end of this journal".into()),
     };
     let fix = format!("Put back the newest off-box copy of the journal, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.");
     Ok(refuse(
@@ -190,30 +201,70 @@ fn gap(
 
 /// A snapshot taken after a cut holds what `front` wrote after it, which replay never
 /// visits: refused against this call's `replay_until_seq` and against every earlier
-/// finalise's cut (a snapshot taken between that cut and that finalise's seal).
+/// finalise's cut (a snapshot taken between that cut and that finalise's seal). A snapshot
+/// is placed by its `snapshot.taken` entry, journaled after the copy: the head it attests
+/// says nothing about what was written into the store directly after that head.
 fn snapshot_vs_cuts(
     slug: &str,
-    start: u64,
+    taken: u64,
     until: Option<u64>,
     windows: &[(u64, u64)],
 ) -> Result<(), NbmError> {
-    if let Some(u) = until.filter(|u| start > *u) {
+    if let Some(u) = until.filter(|u| taken > *u) {
         return Err(refuse(
             ErrorCode::Conflict,
             "/args/replay_until_seq",
-            format!("This backup of {slug} was taken at journal entry {start}, after the cut at entry {u}, so it already holds what the identity service wrote after the cut."),
-            "Restore a snapshot taken at or before the cut, then run finalise again.",
+            format!("This backup of {slug} was journaled as taken at entry {taken}, after the cut at entry {u}, so it may already hold what the identity service wrote after the cut."),
+            "Restore a snapshot whose taken_seq is at or before the cut, then run finalise again.",
         ));
     }
-    match windows.iter().find(|(cut, sealed)| *cut < start && start < *sealed) {
+    match windows.iter().find(|(cut, sealed)| *cut < taken && taken < *sealed) {
         None => Ok(()),
         Some((cut, sealed)) => Err(refuse(
             ErrorCode::Conflict,
             "/args/realm",
-            format!("This backup of {slug} was taken at journal entry {start}, between the cut an earlier restore.finalise made at entry {cut} and that finalise's seal at entry {sealed}, so it holds changes that finalise rejected."),
-            &format!("Restore a snapshot taken at or before entry {cut}, or one taken after entry {sealed}, then run finalise again."),
+            format!("This backup of {slug} was journaled as taken at entry {taken}, between the cut an earlier restore.finalise made at entry {cut} and that finalise's seal at entry {sealed}, so it may hold changes that finalise rejected."),
+            &format!("Restore a snapshot whose taken_seq is at or before entry {cut}, or after entry {sealed}, then run finalise again."),
         )),
     }
+}
+
+/// A store whose place in the journal is unknown can't be cut: replay doesn't know where
+/// to start, so nothing after the cut could be taken out of it. Nor may it hold what an
+/// earlier cut rejected, unless it carries the generation the witness recorded at the
+/// latest seal (a copy made after every earlier finalise).
+fn unknown_vs_cuts(
+    slug: &str,
+    until: Option<u64>,
+    windows: &[(u64, u64)],
+    after_last_seal: bool,
+) -> Result<(), NbmError> {
+    if let Some(u) = until {
+        return Err(refuse(
+            ErrorCode::Conflict,
+            "/args/replay_until_seq",
+            format!("The restored store of {slug} can't be placed in its revocation journal, so the cut at entry {u} can't be applied to it."),
+            "Restore an export.snapshot whose taken_seq is at or before the cut, with its journal, then run finalise again.",
+        ));
+    }
+    // The history may be visited in any file order: the latest cut is the latest seal's.
+    let latest = windows.iter().max_by_key(|(_, sealed)| *sealed);
+    match latest.filter(|_| !after_last_seal) {
+        None => Ok(()),
+        Some((cut, sealed)) => Err(refuse(
+            ErrorCode::Conflict,
+            "/args/realm",
+            format!("The restored store of {slug} can't be placed in its revocation journal, and an earlier restore.finalise cut the entries after {cut} (sealed at entry {sealed}), so this store may hold changes that finalise rejected."),
+            "Restore an export.snapshot of the realm, with its journal, then run finalise again.",
+        )),
+    }
+}
+
+/// The realm's own files on this box beside its journal: a box that lost only the witness
+/// head is not a rebuilt one.
+fn lives_here(paths: &Paths, id: &RealmId) -> bool {
+    let present = |p: std::path::PathBuf| p.symlink_metadata().is_ok();
+    present(witness_gen_path(&paths.witness_dir(), id)) || present(paths.config(id))
 }
 
 /// Checks 1–3, in their fixed order, all before the gap is classified. One history pass does
@@ -239,7 +290,9 @@ pub(crate) fn check(
         let head = head_to_value(m.attested_head?);
         Some(json!({"generation_sha256": gen, "head": head}))
     });
-    let (mut expected_found, mut taken) = (false, false);
+    let mut expected_found = false;
+    // The seq of the `snapshot.taken` entry naming this store.
+    let mut taken: Option<u64> = None;
     // Each earlier cut: (the cut, the seq of the `journal.rejected` that recorded it).
     let mut windows: Vec<(u64, u64)> = Vec::new();
     // The age of the file holding the attested head's line, and the `at` of its last line.
@@ -250,8 +303,9 @@ pub(crate) fn check(
         if attested == Some(head) || start.is_some_and(|(f, _)| f == age) {
             start = Some((age, line.at));
         }
-        taken |=
-            line.event == Event::SnapshotTaken && taken_subject.as_ref() == Some(&line.subject);
+        if line.event == Event::SnapshotTaken && taken_subject.as_ref() == Some(&line.subject) {
+            taken = Some(line.seq);
+        }
         if line.event == Event::JournalRejected {
             if let Some(cut) = line.subject.get("after_seq").and_then(Value::as_u64) {
                 windows.push((cut, line.seq));
@@ -288,14 +342,34 @@ pub(crate) fn check(
             DAMAGE_FIX,
         ));
     }
-    let start = start.filter(|_| taken);
-    let (mode, superseded_at) = match (&history, start) {
-        (None, _) => (Mode::Missing, None),
-        (Some(_), Some((0, _))) => (Mode::Complete, None),
-        (Some(_), s) => (Mode::Gap, s.map(|(_, at)| at)),
+    let start = start.filter(|_| taken.is_some());
+    let no_head = w.is_none()
+        && history.as_ref().is_some_and(|h| h.head().seq > 0)
+        && lives_here(paths, id);
+    let why = match (&history, start) {
+        (None, _) => Some(Why::Missing),
+        (Some(_), Some((age, at))) if age > 0 => Some(Why::Superseded(at)),
+        (Some(_), Some(_)) if no_head => Some(Why::NoWitnessHead),
+        (Some(_), Some(_)) => None,
+        (Some(_), None) if m.attested_head.is_none() => Some(Why::Unattested),
+        (Some(_), None) => Some(Why::NotInJournal),
     };
-    if mode != Mode::Complete && !a.accept_journal_gap {
-        return Err(gap(slug, mode, superseded_at, m.attested_head.is_some())?);
+    let mode = match why {
+        None => Mode::Complete,
+        Some(Why::Missing) => Mode::Missing,
+        Some(_) => Mode::Gap,
+    };
+    // The cut tests come first: no confirmation can waive them.
+    match (start.and(taken), m.attested_head) {
+        (Some(t), Some(_)) => snapshot_vs_cuts(slug, t, a.replay_until_seq, &windows)?,
+        _ => {
+            let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
+            let after = gen == Some(m.data_generation);
+            unknown_vs_cuts(slug, a.replay_until_seq, &windows, after)?;
+        }
+    }
+    if let Some(why) = why.filter(|_| !a.accept_journal_gap) {
+        return Err(gap(slug, why)?);
     }
     let unflushed = crate::unflushed::pending(paths, id);
     if mode == Mode::Complete && unflushed && !a.accept_journal_gap {
@@ -307,9 +381,6 @@ pub(crate) fn check(
         ));
     }
     let start = start.and(m.attested_head);
-    if let Some(s) = start {
-        snapshot_vs_cuts(slug, s.seq, a.replay_until_seq, &windows)?;
-    }
     Ok(Coverage {
         mode,
         start,

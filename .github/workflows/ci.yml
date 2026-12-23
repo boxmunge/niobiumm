@@ -247,7 +247,15 @@ jobs:
       - name: Prepare mounts and assert ownership, modes and proxy token
         run: |
           set -eu
-          root="$RUNNER_TEMP/mounts-check"
+          # The mount root's parent must be root-owned (not the runner's temp directory).
+          root="/tmp/mounts-check-$$"
+          planted="/tmp/mounts-planted-$$"
+          mkdir -m 0755 "$planted"
+          if sudo -n sh deploy/prepare-mounts.sh "$planted"; then
+            echo "FAIL: prepare-mounts accepted a mount root it does not own" >&2
+            exit 1
+          fi
+          rmdir "$planted"
           sudo -n sh deploy/prepare-mounts.sh "$root"
           expect() {
             got=$(sudo stat -c '%a %u:%g' "$root/$2")

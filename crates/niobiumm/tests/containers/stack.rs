@@ -92,7 +92,7 @@ impl Stack {
             "stack root {} is not absolute",
             root.display()
         );
-        std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("create {}: {e}", root.display()));
+        // prepare-mounts creates the root itself: it refuses one the caller owns.
         let mut sudo = Command::new("sudo");
         sudo.args(["-n", "sh"])
             .arg(repo_file("deploy/prepare-mounts.sh"))

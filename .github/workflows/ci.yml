@@ -260,7 +260,7 @@ jobs:
           for p in var var/lib var/lib/niobiumm run run/niobiumm etc etc/niobiumm; do
             expect '755 0:0' "$p"
           done
-          expect '2770 64103:64100' var/lib/niobiumm/data
+          expect '3770 64103:64100' var/lib/niobiumm/data
           expect '2750 64103:64100' var/lib/niobiumm/config
           expect '2750 64103:64100' var/lib/niobiumm/witness
           expect '700 64103:64103' var/lib/niobiumm/journal

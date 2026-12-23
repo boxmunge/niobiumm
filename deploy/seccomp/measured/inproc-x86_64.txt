@@ -47,6 +47,7 @@ sys admin mmap
 sys admin mprotect
 sys admin mremap
 sys admin munmap
+sys admin nanosleep
 sys admin newfstatat
 sys admin open
 sys admin openat

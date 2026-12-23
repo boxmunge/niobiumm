@@ -270,13 +270,14 @@ async fn enrolment_token_survives_a_request_too_large_to_seal() {
 }
 
 #[tokio::test]
-async fn sign_in_elsewhere_never_replaces_a_live_sign_up() {
+async fn sign_in_elsewhere_never_replaces_a_sign_up_under_way() {
     let front = Front::new();
     with_roles(&front);
     let (client, _) = enrolling(&front, "shop", CB, &["member"]);
     let (token, _) = enrolment(&front, client, &["member"], None).await;
     let mut b = front.browser();
     authorize(&mut b, &client, CB, &token, "s").await;
+    start(&mut b).await;
     let sealed = b.jar[AUTHZ].clone();
     // A plain authorize for any client sends the browser back to its sign-up instead.
     let q = query(&client, CB, "other", &[("prompt", "login")]);
@@ -288,6 +289,25 @@ async fn sign_in_elsewhere_never_replaces_a_live_sign_up() {
     assert!(h.get("set-cookie").is_none());
     assert_eq!(b.jar[AUTHZ], sealed);
     page(&mut b).await;
+}
+
+/// A sign-up transaction set by a navigation alone, which the browser never acted on, is
+/// replaced by the next authorize like any other transaction.
+#[tokio::test]
+async fn a_sign_up_the_browser_never_acted_on_is_replaced_by_the_next_authorize() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &token, "s").await;
+    let first = b.jar[AUTHZ].clone();
+    let q = query(&client, CB, "other", &[("prompt", "login")]);
+    let (s, _, h) = b.get(&format!("/r/shop/authorize?{q}")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_ne!(h["location"], PAGE);
+    assert!(h.get("set-cookie").is_some());
+    assert_ne!(b.jar[AUTHZ], first);
 }
 
 #[tokio::test]

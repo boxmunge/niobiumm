@@ -460,7 +460,8 @@ async fn max_age_zero_completes_when_continue_lands_seconds_later() {
     assert!(value(&redirect(&h, SHOP_CB), "code").is_some());
 }
 
-/// `continue` counts against the per-address authorize limit, as `/authorize` does.
+/// `continue` counts against the per-address authorize limit, as `/authorize` does, and the
+/// code it issues against the member's.
 #[tokio::test]
 async fn continue_counts_against_the_authorize_limit() {
     let mut r = realm().await;
@@ -475,5 +476,33 @@ async fn continue_counts_against_the_authorize_limit() {
     let mut elsewhere = b.fork().on_ip(77);
     let (status, _, _) = elsewhere.get(CONTINUE).await;
     assert_eq!(status, StatusCode::FOUND);
-    assert_eq!(keys(), 2, "the continue was counted under its own address");
+    assert_eq!(
+        keys(),
+        3,
+        "the continue was counted under its own address and its member"
+    );
+}
+
+/// A member's codes count against the authorize limit per member as well as per address, so
+/// one member moving between addresses is still bounded.
+#[tokio::test]
+async fn one_members_codes_are_bounded_across_addresses() {
+    let r = realm().await;
+    let mut cfg = (*r.front.config()).clone();
+    cfg.realm.limits = Some(nbm_store::limits::Limits {
+        authorize_per_ip_per_min: Some(10),
+        ..Default::default()
+    });
+    write_config(&r.front.env.paths.config_dir(), &cfg).unwrap();
+    let b = signed_in_as(&r.front, &Ulid::from_bytes([4; 16]), false, 10).await;
+    for n in 0..11u8 {
+        let mut from = b.fork().on_ip(100 + n);
+        let (s, h) = authorize(&mut from, &r.shop_q()).await;
+        if n < 10 {
+            assert_eq!(s, StatusCode::FOUND, "sign-on {n}: {h:?}");
+        } else {
+            assert_eq!(s, StatusCode::TOO_MANY_REQUESTS, "sign-on {n}: {h:?}");
+        }
+    }
+    assert_eq!(r.count("codes"), 10);
 }

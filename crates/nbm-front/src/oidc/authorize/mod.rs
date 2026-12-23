@@ -21,7 +21,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use nbm_types::{NbmError, RedirectUri};
+use nbm_types::{NbmError, RedirectUri, UserId};
 use params::{Prompt, Refusal, Request};
 use txn::{Pending, TooLarge};
 
@@ -151,6 +151,9 @@ async fn authorize(
     // An enrolment always shows its page, even to a signed-in browser.
     match live {
         Some(s) if !fresh && p.enrolment.is_none() => {
+            if let Err(r) = throttle_member(&state, &realm, &ctx, s.user_id) {
+                return r;
+            }
             match issue::code(&realm, &s, &p, &s.amr, None).await {
                 Ok(Ok(code)) => issue::success(&realm, &ctx, &p, &code),
                 Ok(Err(lost)) => {
@@ -176,8 +179,9 @@ async fn authorize(
 /// The enrolment's token is detached last, once the transaction is sealed, so every answer
 /// that sets no cookie leaves the token usable; the page that follows can be reloaded but the
 /// request URL can't be replayed. A request without an enrolment never replaces a
-/// transaction whose sign-up is still live: the browser is sent back to that sign-up, which
-/// it can finish or cancel.
+/// transaction whose sign-up is still live and under way in this browser (see
+/// `enrolment::pending`): the browser is sent back to that sign-up, which it can finish or
+/// cancel.
 async fn seal_and_send(
     state: &AppState,
     realm: &RealmCtx,
@@ -233,7 +237,29 @@ pub(crate) fn throttle(
     ctx: &PageCtx,
     ip: &ClientIp,
 ) -> Result<(), Response> {
-    let key = RateKey::Ip(ip.rate_key());
+    limited(state, realm, ctx, &RateKey::Ip(ip.rate_key()))
+}
+
+/// The same limit per member, counted just before a code is written, so one member's codes
+/// are bounded whatever addresses they come from.
+///
+/// # Errors
+/// The throttled page.
+pub(crate) fn throttle_member(
+    state: &AppState,
+    realm: &RealmCtx,
+    ctx: &PageCtx,
+    user: UserId,
+) -> Result<(), Response> {
+    limited(state, realm, ctx, &RateKey::User(user))
+}
+
+fn limited(
+    state: &AppState,
+    realm: &RealmCtx,
+    ctx: &PageCtx,
+    key: &RateKey,
+) -> Result<(), Response> {
     let limit = realm
         .config
         .realm
@@ -243,7 +269,7 @@ pub(crate) fn throttle(
     match state
         .volume()
         .authorize
-        .allow(&realm.realm_id, &key, now, limit)
+        .allow(&realm.realm_id, key, now, limit)
     {
         Decision::Allowed => Ok(()),
         Decision::Throttled { retry_after } => {

@@ -17,6 +17,7 @@ use crate::session::cookie;
 use axum::http::HeaderMap;
 use axum::response::Response;
 use axum::Router;
+use nbm_store::ceremonies;
 use nbm_store::enrolments::{self, LiveEnrolment};
 use nbm_store::{ClientKind, RealmConfig, RoleState};
 use nbm_types::{ClientId, ErrorCode, InviteId, NbmError, RedirectUri, RoleName};
@@ -108,7 +109,9 @@ pub async fn detach(realm: &RealmCtx, found: &Found) -> Result<bool, NbmError> {
     Ok(taken.is_some_and(|e| e.invite_id == id))
 }
 
-/// Whether the browser's authorization transaction carries an enrolment that is still live.
+/// Whether the browser's authorization transaction carries an enrolment that is still live
+/// and that this browser has acted on: it holds a live ceremony started from its pre-session
+/// cookie. A transaction that a navigation alone set, from any site, is not held on to.
 ///
 /// # Errors
 /// A store failure, or a sealed transaction that does not parse.
@@ -117,10 +120,21 @@ pub async fn pending(
     realm: &RealmCtx,
     headers: &HeaderMap,
 ) -> Result<bool, NbmError> {
-    match bound(state, realm, headers)? {
-        None => Ok(false),
-        Some(b) => Ok(live(realm, b.pending.client, b.enrolment).await?.is_some()),
+    let Some(b) = bound(state, realm, headers)? else {
+        return Ok(false);
+    };
+    let Some(pre) = cookie::pre_value(headers) else {
+        return Ok(false);
+    };
+    let (browser, now) = (cookie::hash(pre), realm.clock.now());
+    let engaged = realm
+        .store
+        .read(move |tx| ceremonies::any_live_for(tx, &browser, now))
+        .await?;
+    if !engaged {
+        return Ok(false);
     }
+    Ok(live(realm, b.pending.client, b.enrolment).await?.is_some())
 }
 
 /// Enrolment `id`, while it is live, `client` created it and still has `enrolment`.

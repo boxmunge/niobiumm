@@ -158,9 +158,19 @@ fn rename_and_delete_scoped_to_user() {
         .write_tx(|tx| insert(tx, &newc(A, b"cid", "k", 10)))
         .unwrap()
         .unwrap();
-    assert!(!s.write_tx(|tx| rename(tx, &uid(B), row, "x")).unwrap());
+    assert_eq!(
+        s.write_tx(|tx| rename(tx, &uid(B), row, "x")).unwrap(),
+        Renamed::NotYours
+    );
     assert_eq!(s.write_tx(|tx| delete(tx, &uid(B), row)).unwrap(), None);
-    assert!(s.write_tx(|tx| rename(tx, &uid(A), row, "new")).unwrap());
+    assert_eq!(
+        s.write_tx(|tx| rename(tx, &uid(A), row, "new")).unwrap(),
+        Renamed::Changed
+    );
+    assert_eq!(
+        s.write_tx(|tx| rename(tx, &uid(A), row, "new")).unwrap(),
+        Renamed::Unchanged
+    );
     assert_eq!(s.read_tx(|tx| list(tx, &uid(A))).unwrap()[0].name, "new");
     assert_eq!(
         s.write_tx(|tx| delete(tx, &uid(A), row)).unwrap(),

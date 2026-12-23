@@ -65,7 +65,8 @@ Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.cont
 - §9.2: before stopping the containers, the control plane calls `journal.export` (which flushes) and checks that `health.realms[].journal_pending` is 0 for the realm, so nothing staged is left behind with the replaced store.
 - §9.3 step 4: an interrupted operation other than a finalise, a tombstone or a realm creation, left open on a realm awaiting finalise, no longer blocks `restore.finalise`. Finalise appends the operation's recorded journal lines when they still chain onto the journal, so step 7 replays them, and keeps its record beside the intent as `<realm_id>.intent.superseded-<UTC stamp>`.
 - §9.3 steps 7 and 11: with `replay_until_seq`, finalise always appends `journal.rejected`, with an empty `rejected` list when nothing was rejected, and splits a long list over several `journal.rejected` entries with the same `after_seq`. A replay already reads every `journal.rejected`, so readers see no difference.
-- §9.2 step 2 also removes a `<realm_id>.sqlite-journal`. A store is always in WAL mode, so `admin` and `front` refuse to open a store with a rollback journal beside it (the realm is not ready) rather than play the journal back.
+- §9.2 step 3 also removes a `<realm_id>.sqlite-journal`. A store is always in WAL mode, so `admin` and `front` refuse to open a store with a rollback journal beside it (the realm is not ready) rather than play the journal back.
+- §9.2 and §6.18: the restore steps now start with `journal.export` and the `journal_pending` check, and say when to go on only with the owner's consent. The `journal.export` result gains `flush` and `flush_message` on each realm entry and a `not_copied` list.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
@@ -1195,11 +1196,18 @@ Wherever this contract lists realm states (`realm.status`, `realm.list`, `health
 
 ### 9.2 How the control plane restores a realm
 
-1. Stop all three containers.
-2. Remove `data/realms/<realm_id>.sqlite` and its `-wal`, `-shm` and `-journal` files if present, then place the snapshot file at that path with the data directory's ownership.
-3. **On a box whose journal directory is empty or missing that realm's journal** (a rebuilt box): place the newest off-box copies of `instance.jsonl` and `<realm_id>.jsonl`. On a box that still has its journals, leave them alone. They are always at least as new as any off-box copy, and finalise checks them against the witness head and against `expected_journal_head`.
-4. Start the containers. The realm is now `awaiting_finalise`, because the snapshot's `data_generation` never matches a witness.
-5. Call `restore.finalise`, passing the latest off-box `expected_journal_head`.
+1. Call `journal.export`, which flushes every ready realm, and ship its files off-box as usual. Then call `health` and check that `health.realms[].journal_pending` is 0 for the realm being restored. Nothing the old store staged is then left out of the journal.
+   Proceed only with the owner's explicit consent if any of these happens:
+   - `journal_pending` is `null` for that realm, because it is not ready, its store is damaged or it is `store_too_new`, or it is above 0;
+   - `journal.export` reports that realm with a `flush` other than `"done"`, or lists it in `not_copied`;
+   - `journal.export` is refused.
+
+   Staged changes may then never reach the journal. `restore.finalise` reports the gap and needs `accept_journal_gap` (§6.20).
+2. Stop all three containers.
+3. Remove `data/realms/<realm_id>.sqlite` and its `<realm_id>.sqlite-wal`, `<realm_id>.sqlite-shm` and `<realm_id>.sqlite-journal` files if present, then place the snapshot file at that path with the data directory's ownership.
+4. **On a box whose journal directory is empty or missing that realm's journal** (a rebuilt box): place the newest off-box copies of `instance.jsonl` and `<realm_id>.jsonl`. On a box that still has its journals, leave them alone. They are always at least as new as any off-box copy, and finalise checks them against the witness head and against `expected_journal_head`.
+5. Start the containers. The realm is now `awaiting_finalise`, because the snapshot's `data_generation` never matches a witness.
+6. Call `restore.finalise`, passing the latest off-box `expected_journal_head`.
 
 ### 9.3 What `restore.finalise` does
 

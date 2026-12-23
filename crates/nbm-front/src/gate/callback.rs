@@ -114,6 +114,9 @@ pub async fn callback(
     if !state.signer_health().is_up() {
         return gate::signer_down(&nonce);
     }
+    if cookies::gate_hidden(&headers) {
+        return gate::cookie_unreadable(&state, realm, &nonce);
+    }
     let cb = Callback {
         state: &state,
         realm,
@@ -235,7 +238,10 @@ impl Callback<'_> {
                 if max_age < 1 || !refresh::credential_alive(tx, &user, row)? {
                     return Ok(None);
                 }
-                store_gate::create(tx, &new)?;
+                // Signing in to the host again replaces the session's older gate rows there.
+                if !store_gate::create(tx, &new)? {
+                    return Ok(None);
+                }
                 Ok(Some(max_age))
             })
             .await?

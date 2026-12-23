@@ -119,3 +119,28 @@ fn code_carries_enrolment_outcome() {
         assert_eq!(row.enrolment, o);
     }
 }
+
+#[test]
+fn a_session_holds_a_bounded_number_of_codes() {
+    let (_d, mut s) = stored();
+    for h in 2..=40u8 {
+        let mut c = new(h);
+        c.now = NOW + i64::from(h);
+        s.write_tx(|tx| insert(tx, &c)).unwrap();
+    }
+    assert_eq!(count(&s), PER_SESSION);
+    // The oldest went first; the newest is still redeemable.
+    assert!(s
+        .write_tx(|tx| take(tx, &[1; 32], NOW + 1, None))
+        .unwrap()
+        .is_none());
+    assert!(s
+        .write_tx(|tx| take(tx, &[40; 32], NOW + 41, None))
+        .unwrap()
+        .is_some());
+    // Another session's codes are untouched.
+    let mut other = new(41);
+    other.session_hash = [8; 32];
+    s.write_tx(|tx| insert(tx, &other)).unwrap();
+    assert_eq!(count(&s), PER_SESSION);
+}

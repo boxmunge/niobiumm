@@ -204,18 +204,46 @@ pub fn list(tx: &Transaction, user: &UserId) -> Result<Vec<View>, StoreError> {
     .collect()
 }
 
-/// Renames the user's passkey; `false` if it is not theirs.
+/// What [`rename`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renamed {
+    /// The passkey is not the user's.
+    NotYours,
+    /// It already had that name: nothing was written.
+    Unchanged,
+    Changed,
+}
+
+/// Renames the user's passkey. A name equal to the current one writes nothing.
 ///
 /// # Errors
 /// `Sqlite` on failure.
-pub fn rename(tx: &Transaction, user: &UserId, row: i64, name: &str) -> Result<bool, StoreError> {
-    let n = tx
-        .execute(
-            "UPDATE credentials SET name = ?3 WHERE id = ?1 AND user_id = ?2",
-            params![row, user.to_string(), name],
+pub fn rename(
+    tx: &Transaction,
+    user: &UserId,
+    row: i64,
+    name: &str,
+) -> Result<Renamed, StoreError> {
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT name FROM credentials WHERE id = ?1 AND user_id = ?2",
+            params![row, user.to_string()],
+            |r| r.get(0),
         )
+        .optional()
         .map_err(|e| sql(tx, e))?;
-    Ok(n == 1)
+    match current {
+        None => Ok(Renamed::NotYours),
+        Some(c) if c == name => Ok(Renamed::Unchanged),
+        Some(_) => {
+            tx.execute(
+                "UPDATE credentials SET name = ?3 WHERE id = ?1 AND user_id = ?2",
+                params![row, user.to_string(), name],
+            )
+            .map_err(|e| sql(tx, e))?;
+            Ok(Renamed::Changed)
+        }
+    }
 }
 
 /// Deletes the user's passkey and returns its `credential_id`; `None` if it is not theirs.

@@ -8,14 +8,17 @@ pub mod signout;
 
 use crate::http::page;
 use crate::http::state::AppState;
+use crate::log::{Level, Line};
 use crate::mw::headers::CspNonce;
 use crate::pages::msg::Msg;
-use crate::pages::Page;
+use crate::pages::{respond, Page, PageCtx};
+use crate::realm_ctx::RealmCtx;
 use axum::http::header::RETRY_AFTER;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
+use std::sync::Arc;
 
 /// Row 2: a forwarded header the proxy should have set is missing or wrong.
 pub const MISCONFIGURED: Page = notice(
@@ -46,6 +49,33 @@ pub const FAILED: Page = Page::GateLink {
     text: Msg::GateFailedText,
     link: Msg::GateFailedRetry,
 };
+
+/// The request's `Cookie` headers hold quoting that could hide a gate cookie inside another
+/// cookie's value (`cookies::gate_hidden`): no gate cookie is read, and nothing is started,
+/// until the member clears the site's cookies.
+pub const COOKIE_UNREADABLE: Page = Page::Notice {
+    status: StatusCode::BAD_REQUEST,
+    marker: "gate-cookie-unreadable",
+    title: Msg::GateCookieUnreadableTitle,
+    text: Msg::GateCookieUnreadableText,
+};
+
+/// [`COOKIE_UNREADABLE`] in the realm's look, logged once a minute per realm.
+#[must_use]
+pub fn cookie_unreadable(state: &AppState, realm: &RealmCtx, nonce: &CspNonce) -> Response {
+    state.logger().emit_coalesced(
+        &format!("gate_cookie_unreadable {}", realm.realm_id),
+        Line::new(
+            Level::Warn,
+            "gate_cookie_unreadable",
+            "a browser's cookies for a gate host hold quoting that could hide the gate cookie; \
+             it was asked to clear them",
+        )
+        .realm(&realm.slug),
+    );
+    let ctx = PageCtx::gate(nonce.clone(), Arc::clone(&realm.config));
+    respond(&COOKIE_UNREADABLE, &ctx, state.logger())
+}
 
 const fn notice(marker: &'static str, title: Msg, text: Msg) -> Page {
     Page::Notice {

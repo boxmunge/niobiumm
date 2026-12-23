@@ -9,7 +9,7 @@ use crate::ceremony::entry::Entry;
 use crate::ceremony::fresh::Fresh;
 use crate::ceremony::rp::{self, tampered};
 use crate::ceremony::{AUTHZ_CONTINUE, CLIENT_JS, CORE_MSGS};
-use crate::cookies::FormPurpose;
+use crate::cookies::{FormPurpose, TxnPayload};
 use crate::http::api_error::{ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::log::{Level, Line, Logger};
@@ -60,7 +60,7 @@ async fn page(
         .as_ref()
         .and_then(|o| Pending::from_data(&o.data).map(|p| (o, p)));
     if let Some((txn, p)) = pending {
-        match confirm(&state, &realm, &headers, &txn.id, &p).await {
+        match confirm(&state, &realm, &headers, txn, &p).await {
             Ok(Some(view)) => return respond(&Page::SignIn(view), &ctx, &realm.logger),
             Ok(None) => {}
             Err(e) => {
@@ -94,15 +94,16 @@ async fn confirm(
     state: &AppState,
     realm: &RealmCtx,
     headers: &HeaderMap,
-    txn: &str,
+    txn: &TxnPayload,
     p: &Pending,
 ) -> Result<Option<CeremonyView>, NbmError> {
     let Some(s) = session::current(realm, headers).await? else {
         return Ok(None);
     };
-    // The signed-in member confirms when the request asked for a fresh ceremony, or when
-    // their session aged past the request's `max_age` while it waited.
-    if !p.fresh && !p.past_max_age(s.auth_time, realm.clock.now()) {
+    // The signed-in member confirms when the request still needs a ceremony, by the rule
+    // `continue` applies: it asked for a fresh one, or their session aged past its
+    // `max_age` while it waited.
+    if !p.needs_ceremony(txn.created_at, s.auth_time, realm.clock.now()) {
         return Ok(None);
     }
     let user = s.user_id;
@@ -116,7 +117,7 @@ async fn confirm(
     Ok(Some(CeremonyView {
         start_token,
         finish_token,
-        txn: Some(txn.to_owned()),
+        txn: Some(txn.id.clone()),
         script: Some(CLIENT_JS),
         script_msgs: CORE_MSGS,
         confirm: Some(facts.display_name),

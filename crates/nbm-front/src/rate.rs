@@ -7,7 +7,7 @@
 //! cause.
 use crate::log::{Level, Line};
 use crate::mw::client_ip::IpRateKey;
-use crate::rate_browser::BrowserKey;
+use crate::rate_browser::{BrowserKey, BUCKET_WINDOWS};
 use crate::rate_table::{Added, CountTable, KeyBudget};
 use crate::realm_ctx::RealmCtx;
 use nbm_store::limits::Effective;
@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// Most rows `rate_buckets` may hold per realm.
 pub const MAX_BUCKET_ROWS: u32 = 50_000;
+/// Most rows address keys may hold together in a realm's `rate_buckets`.
+pub const ADDRESS_ROWS: u32 = 40_000;
 
 /// The failure paths counted in the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,12 +189,53 @@ fn row_count(tx: &Transaction) -> Result<i64, StoreError> {
         .map_err(|e| sqlite(tx, e))
 }
 
-fn full(rows: i64) -> bool {
-    rows >= i64::from(MAX_BUCKET_ROWS)
+/// Whether `rate_buckets` has room for one more row under `cap`. A table at `cap` first drops
+/// every row whose window has ended (the tick's purge, run now), so ended windows never hold
+/// the room of current ones.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub(crate) fn room(tx: &Transaction, now: i64, cap: u32) -> Result<bool, StoreError> {
+    if row_count(tx)? < i64::from(cap) {
+        return Ok(true);
+    }
+    let [a, b] = BUCKET_WINDOWS.map(|w| window_start(now, w));
+    tx.execute(
+        "DELETE FROM rate_buckets WHERE window_start NOT IN (?1, ?2)",
+        params![a, b],
+    )
+    .map_err(|e| sqlite(tx, e))?;
+    Ok(row_count(tx)? < i64::from(cap))
 }
 
-/// Whether `key` may attempt a failure-prone action now. Read-only. A full table never refuses
-/// a key whose own counter is fine.
+/// The rows `key`'s kind may fill: address keys stop short of [`MAX_BUCKET_ROWS`], so the
+/// rest stays for keys the realm's configuration bounds (registered clients, members).
+fn row_cap(key: &RateKey) -> u32 {
+    match key.kind() {
+        KeyKind::Ip => ADDRESS_ROWS,
+        KeyKind::Client | KeyKind::User => MAX_BUCKET_ROWS,
+    }
+}
+
+fn decide(
+    count: i64,
+    limit: u32,
+    realm: &RealmCtx,
+    bucket: FailureBucket,
+    window: i64,
+) -> Decision {
+    if count >= i64::from(limit) {
+        throttled_by(realm, bucket.setting());
+        Decision::Throttled {
+            retry_after: until_window_end(realm.clock.now(), window),
+        }
+    } else {
+        Decision::Allowed
+    }
+}
+
+/// Whether `key` may attempt a failure-prone action now. Read-only. An address key counts
+/// what the store holds and what was counted in memory while the store had no room.
 ///
 /// # Errors
 /// `internal` for a key of the wrong kind for `bucket`; `realm_not_ready`; a store error.
@@ -203,7 +246,7 @@ pub async fn check_failure(
 ) -> Result<Decision, NbmError> {
     let (hash, start, window) = locate(realm, bucket, key)?;
     let (limit, _) = bucket.limits(&realm.config.realm.effective_limits());
-    let count = realm
+    let stored = realm
         .store
         .read(move |tx| {
             let count: Option<i64> = tx
@@ -217,20 +260,22 @@ pub async fn check_failure(
             Ok(count.unwrap_or(0))
         })
         .await?;
-    Ok(if count >= i64::from(limit) {
-        throttled_by(realm, bucket.setting());
-        Decision::Throttled {
-            retry_after: until_window_end(realm.clock.now(), window),
-        }
-    } else {
-        Decision::Allowed
-    })
+    let now = realm.clock.now();
+    let held = (realm.browser_failures.overflow).count(&realm.realm_id, &hash, window, now);
+    Ok(decide(
+        stored.max(i64::from(held)),
+        limit,
+        realm,
+        bucket,
+        window,
+    ))
 }
 
 /// Counts one failure. Returns `Throttled` once the key has reached its limit in this window
-/// (the failure that reaches it included). When the table is full a new key is not counted:
-/// the request proceeds and a `rate_table_full` line is logged, so the limiter never refuses
-/// everyone.
+/// (the failure that reaches it included). A new address key the table has no room for is
+/// counted in memory instead, and logged as `rate_table_full`; a key the configuration bounds
+/// has room kept for it. Only when even that is full is a failure left uncounted and allowed,
+/// so the limiter never refuses everyone.
 ///
 /// # Errors
 /// As [`check_failure`].
@@ -241,6 +286,10 @@ pub async fn record_failure(
 ) -> Result<Decision, NbmError> {
     let (hash, start, window) = locate(realm, bucket, key)?;
     let (limit, _) = bucket.limits(&realm.config.realm.effective_limits());
+    let (now, cap, address) = (realm.clock.now(), row_cap(key), key.kind() == KeyKind::Ip);
+    let overflow = &realm.browser_failures.overflow;
+    // Within the minute a full table was met, new address keys go straight to memory.
+    let skip_new = address && overflow.full(&realm.realm_id, now);
     let count = realm
         .store
         .write(move |tx| {
@@ -251,7 +300,7 @@ pub async fn record_failure(
                 )
                 .map_err(|e| sqlite(tx, e))?;
             if updated == 0 {
-                if full(row_count(tx)?) {
+                if skip_new || !room(tx, now, cap)? {
                     return Ok(None);
                 }
                 tx.execute(
@@ -269,26 +318,25 @@ pub async fn record_failure(
             .map_err(|e| sqlite(tx, e))
         })
         .await?;
-    Ok(match count {
-        None => {
-            realm.logger.emit_coalesced(
-                "rate_table_full",
-                Line::new(
-                    Level::Error,
-                    "rate_table_full",
-                    "the failure counter table is full; new keys are not being counted",
-                )
-                .realm(&realm.slug),
-            );
-            Decision::Allowed
-        }
-        Some(c) if c >= i64::from(limit) => {
-            throttled_by(realm, bucket.setting());
-            Decision::Throttled {
-                retry_after: until_window_end(realm.clock.now(), window),
-            }
-        }
-        Some(_) => Decision::Allowed,
+    if let Some(c) = count {
+        return Ok(decide(c, limit, realm, bucket, window));
+    }
+    realm.logger.emit_coalesced(
+        &format!("rate_table_full {}", realm.realm_id),
+        Line::new(
+            Level::Error,
+            "rate_table_full",
+            "the failure counter table is full; new address keys are counted in memory",
+        )
+        .realm(&realm.slug),
+    );
+    if !address {
+        return Ok(Decision::Allowed);
+    }
+    overflow.mark_full(&realm.realm_id, now);
+    Ok(match overflow.record(&realm.realm_id, &hash, window, now) {
+        Some(n) => decide(i64::from(n), limit, realm, bucket, window),
+        None => Decision::Allowed,
     })
 }
 
@@ -322,6 +370,34 @@ pub async fn check_levels(realm: &RealmCtx, l: &Levels<'_>) -> Result<Decision, 
         .browser_failures
         .check(&realm.realm_id, l.browser, realm.clock.now());
     Ok(worse(ip, browser))
+}
+
+/// As [`check_levels`], but the address level refuses only when `exempt` (a keyed read, run
+/// only then) finds nothing: a request naming something live of the caller's own, already
+/// bounded when it was made, is never refused because of failures others caused behind the
+/// same address. The browser level always applies.
+///
+/// # Errors
+/// As [`check_failure`], or the read's store error.
+pub async fn check_levels_unless<F>(
+    realm: &RealmCtx,
+    l: &Levels<'_>,
+    exempt: F,
+) -> Result<Decision, NbmError>
+where
+    F: FnOnce(&Transaction) -> Result<bool, StoreError> + Send + 'static,
+{
+    let browser = realm
+        .browser_failures
+        .check(&realm.realm_id, l.browser, realm.clock.now());
+    if browser != Decision::Allowed {
+        return Ok(browser);
+    }
+    let ip = check_failure(realm, l.ip.0, l.ip.1).await?;
+    if ip == Decision::Allowed || realm.store.read(exempt).await? {
+        return Ok(Decision::Allowed);
+    }
+    Ok(ip)
 }
 
 /// As [`record_failure`] at both levels: one failure counts against each.
@@ -424,9 +500,11 @@ pub const GATE_CALLBACK: u32 = 30;
 /// Passkey changes per member, per 10 minutes: adding starts and removals count, and past it
 /// adding is refused (removing never is). Fixed.
 pub const PASSKEY_CHANGES: u32 = 10;
+/// Passkey renames per member, per 10 minutes. Fixed.
+pub const PASSKEY_RENAMES: u32 = 20;
 
-/// The success-path limiters of spec §13, per minute but for `passkey_changes` (per 10
-/// minutes). The limit is the caller's: the realm's `ceremony_starts_per_ip_per_min` and
+/// The success-path limiters of spec §13, per minute but for `passkey_changes` and
+/// `passkey_renames` (per 10 minutes). The limit is the caller's: the realm's `ceremony_starts_per_ip_per_min` and
 /// `authorize_per_ip_per_min`, or a constant above.
 pub struct VolumeLimiters {
     pub ceremony_start: VolumeLimiter,
@@ -435,10 +513,11 @@ pub struct VolumeLimiters {
     pub userinfo: VolumeLimiter,
     pub gate_callback: VolumeLimiter,
     pub passkey_changes: VolumeLimiter,
+    pub passkey_renames: VolumeLimiter,
 }
 
 impl VolumeLimiters {
-    /// All six count against `budget`.
+    /// All seven count against `budget`.
     #[must_use]
     pub fn new(budget: &Arc<KeyBudget>) -> Self {
         let limiter = || VolumeLimiter::new(MINUTE, Arc::clone(budget));
@@ -449,10 +528,11 @@ impl VolumeLimiters {
             userinfo: limiter(),
             gate_callback: limiter(),
             passkey_changes: VolumeLimiter::new(TEN_MINUTES, Arc::clone(budget)),
+            passkey_renames: VolumeLimiter::new(TEN_MINUTES, Arc::clone(budget)),
         }
     }
 
-    /// Drops ended windows from all six.
+    /// Drops ended windows from all seven.
     pub fn sweep(&self, now: i64) {
         for l in [
             &self.ceremony_start,
@@ -461,6 +541,7 @@ impl VolumeLimiters {
             &self.userinfo,
             &self.gate_callback,
             &self.passkey_changes,
+            &self.passkey_renames,
         ] {
             l.table.sweep(now);
         }

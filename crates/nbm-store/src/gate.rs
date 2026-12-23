@@ -125,11 +125,41 @@ pub fn lookup_plan(tx: &Transaction) -> Result<Vec<String>, StoreError> {
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| sql(tx, e))
 }
 
-/// Inserts a gate session created at `now`.
+/// Gate sessions one realm session keeps per host: the new one and the one before it, whose
+/// cookie a second tab's sign-in may still have left in the browser.
+pub const PER_HOST: i64 = 2;
+/// Most gate sessions one realm session may hold across all hosts.
+pub const PER_SESSION: i64 = 256;
+
+/// Inserts a gate session created at `now`, first dropping the realm session's older rows
+/// for the same host beyond [`PER_HOST`], so signing in to a host again replaces rather than
+/// adds. `false`, inserting nothing, when the realm session already holds [`PER_SESSION`]
+/// rows across hosts.
 ///
 /// # Errors
 /// `Sqlite` on failure (a duplicate cookie hash included).
-pub fn create(tx: &Transaction, s: &NewGateSession) -> Result<(), StoreError> {
+pub fn create(tx: &Transaction, s: &NewGateSession) -> Result<bool, StoreError> {
+    tx.execute(
+        "DELETE FROM gate_sessions WHERE session_hash = ?1 AND host = ?2 AND rowid NOT IN \
+         (SELECT rowid FROM gate_sessions WHERE session_hash = ?1 AND host = ?2 \
+          ORDER BY created_at DESC, rowid DESC LIMIT ?3)",
+        params![
+            s.session_hash.as_slice(),
+            s.host.as_str(),
+            PER_HOST.saturating_sub(1)
+        ],
+    )
+    .map_err(|e| sql(tx, e))?;
+    let held: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM gate_sessions WHERE session_hash = ?1",
+            [s.session_hash.as_slice()],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql(tx, e))?;
+    if held >= PER_SESSION {
+        return Ok(false);
+    }
     tx.execute(
         "INSERT INTO gate_sessions (cookie_hash, host, session_hash, created_at) \
          VALUES (?1, ?2, ?3, ?4)",
@@ -141,7 +171,7 @@ pub fn create(tx: &Transaction, s: &NewGateSession) -> Result<(), StoreError> {
         ],
     )
     .map_err(|e| sql(tx, e))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Deletes the gate session behind `cookie_hash` on `host`; `true` when a row was deleted. A row

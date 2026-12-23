@@ -1,5 +1,6 @@
 //! App enrolment through authorize (contract §4.3, §4.10). An authorize
-//! request carrying `enrolment` resolves it without consuming it and sends the browser to the
+//! request carrying `enrolment` finds it, seals the transaction, and only then detaches the
+//! token, without consuming the enrolment; it sends the browser to the
 //! enrolment page, which runs the invite ceremony for a new member keyed by the authorization
 //! transaction, never by a token. Every refusal is one `access_denied` with one description.
 pub mod claim;
@@ -57,17 +58,23 @@ pub fn grantable(cfg: &RealmConfig, client: ClientId) -> Option<Vec<RoleName>> {
     Some(roles.iter().filter(|r| active(r)).cloned().collect())
 }
 
+/// An enrolment `token` names, found but not yet detached from it.
+pub struct Found {
+    pub id: InviteId,
+    hash: [u8; 32],
+    client: ClientId,
+}
+
 /// The live enrolment `token` names, when `client` created it and still has `enrolment`.
-/// The token is accepted once: resolving it detaches it from the enrolment, which the
-/// browser's authorization transaction then carries by id.
+/// Read-only: the caller detaches it with [`detach`] once nothing else can fail.
 ///
 /// # Errors
 /// A store failure.
-pub async fn resolve(
+pub async fn find(
     realm: &RealmCtx,
     client: ClientId,
     token: &str,
-) -> Result<Option<InviteId>, NbmError> {
+) -> Result<Option<Found>, NbmError> {
     let Some(hash) = token_hash(token) else {
         return Ok(None);
     };
@@ -77,9 +84,43 @@ pub async fn resolve(
     let now = realm.clock.now();
     let found = realm
         .store
+        .read(move |tx| enrolments::live_by_token(tx, &hash, now))
+        .await?;
+    Ok(found.filter(|e| e.client_id == client).map(|e| Found {
+        id: e.invite_id,
+        hash,
+        client,
+    }))
+}
+
+/// Detaches `found`'s token from its enrolment, which the browser's authorization
+/// transaction then carries by id: the token is accepted once. `false` when the enrolment
+/// stopped being live, or another request detached it first.
+///
+/// # Errors
+/// A store failure.
+pub async fn detach(realm: &RealmCtx, found: &Found) -> Result<bool, NbmError> {
+    let (hash, client, id, now) = (found.hash, found.client, found.id, realm.clock.now());
+    let taken = realm
+        .store
         .write(move |tx| enrolments::take_by_token(tx, &hash, &client, now))
         .await?;
-    Ok(found.map(|e| e.invite_id))
+    Ok(taken.is_some_and(|e| e.invite_id == id))
+}
+
+/// Whether the browser's authorization transaction carries an enrolment that is still live.
+///
+/// # Errors
+/// A store failure, or a sealed transaction that does not parse.
+pub async fn pending(
+    state: &AppState,
+    realm: &RealmCtx,
+    headers: &HeaderMap,
+) -> Result<bool, NbmError> {
+    match bound(state, realm, headers)? {
+        None => Ok(false),
+        Some(b) => Ok(live(realm, b.pending.client, b.enrolment).await?.is_some()),
+    }
 }
 
 /// Enrolment `id`, while it is live, `client` created it and still has `enrolment`.

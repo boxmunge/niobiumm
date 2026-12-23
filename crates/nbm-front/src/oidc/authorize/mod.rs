@@ -79,20 +79,8 @@ async fn authorize(
     headers: HeaderMap,
 ) -> Response {
     let now = realm.clock.now();
-    let key = RateKey::Ip(ip.rate_key());
-    let limit = realm
-        .config
-        .realm
-        .effective_limits()
-        .authorize_per_ip_per_min;
-    if let Decision::Throttled { retry_after } =
-        state
-            .volume()
-            .authorize
-            .allow(&realm.realm_id, &key, now, limit)
-    {
-        rate::throttled_by(&realm, Some("authorize_per_ip_per_min"));
-        return respond(&Page::Throttled { retry_after }, &ctx, &realm.logger);
+    if let Err(r) = throttle(&state, &realm, &ctx, &ip) {
+        return r;
     }
     let query = query.unwrap_or_default();
     #[cfg(feature = "test-hooks")]
@@ -142,14 +130,11 @@ async fn authorize(
     {
         return resp;
     }
-    // Resolved once and not consumed: the token is detached from the enrolment, which the
-    // transaction carries by id, so the page that follows can be reloaded but the request
-    // URL can't be replayed. Detached last, after every read that could still fail, so a
-    // request answered with an error leaves the token usable.
+    // Found here, detached only once the transaction is sealed (see `seal_and_send`).
     let enrolment = match req.enrolment.as_deref() {
         None => None,
-        Some(token) => match enrolment::resolve(&realm, req.client, token).await {
-            Ok(Some(id)) => Some(id),
+        Some(token) => match enrolment::find(&realm, req.client, token).await {
+            Ok(Some(found)) => Some(found),
             Ok(None) => {
                 let state = req.state.as_deref();
                 return enrolment::refused(&realm, &ctx, &req.redirect_uri, state);
@@ -162,7 +147,7 @@ async fn authorize(
         .filter(|_| fresh)
         .map(|s| s.auth_time.saturating_add(1));
     let mut p = Pending::new(req, fresh, min_auth);
-    p.enrolment = enrolment;
+    p.enrolment = enrolment.as_ref().map(|f| f.id);
     // An enrolment always shows its page, even to a signed-in browser.
     match live {
         Some(s) if !fresh && p.enrolment.is_none() => {
@@ -182,18 +167,93 @@ async fn authorize(
                 Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
             }
         }
-        _ => match txn::seal(&state, &realm, &p, now) {
-            Ok(Ok(cookie)) => see_other(&realm, &ctx, ROUTE, ceremony_page(&p), Some(&cookie)),
-            Ok(Err(TooLarge)) => error(
-                &realm,
-                &ctx,
-                &p.redirect_uri,
+        _ => seal_and_send(&state, &realm, &ctx, &headers, &p, enrolment.as_ref(), now).await,
+    }
+}
+
+/// Seals `p` into the transaction cookie and sends the browser to its ceremony page.
+///
+/// The enrolment's token is detached last, once the transaction is sealed, so every answer
+/// that sets no cookie leaves the token usable; the page that follows can be reloaded but the
+/// request URL can't be replayed. A request without an enrolment never replaces a
+/// transaction whose sign-up is still live: the browser is sent back to that sign-up, which
+/// it can finish or cancel.
+async fn seal_and_send(
+    state: &AppState,
+    realm: &RealmCtx,
+    ctx: &PageCtx,
+    headers: &HeaderMap,
+    p: &Pending,
+    enrolment: Option<&enrolment::Found>,
+    now: i64,
+) -> Response {
+    if enrolment.is_none() {
+        match enrolment::pending(state, realm, headers).await {
+            Ok(true) => return see_other(realm, ctx, ROUTE, enrolment::PATH, None),
+            Ok(false) => {}
+            Err(e) => return unavailable(realm, ctx, ROUTE, &e),
+        }
+    }
+    let cookie = match txn::seal(state, realm, p, now) {
+        Ok(Ok(cookie)) => cookie,
+        Ok(Err(TooLarge)) => {
+            let to = &p.redirect_uri;
+            return error(
+                realm,
+                ctx,
+                to,
                 "invalid_request",
                 TOO_LARGE,
                 p.state.as_deref(),
-            ),
-            Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
-        },
+            );
+        }
+        Err(e) => return unavailable(realm, ctx, ROUTE, &e),
+    };
+    if let Some(found) = enrolment {
+        match enrolment::detach(realm, found).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let to = &p.redirect_uri;
+                return enrolment::refused(realm, ctx, to, p.state.as_deref());
+            }
+            Err(e) => return unavailable(realm, ctx, ROUTE, &e),
+        }
+    }
+    see_other(realm, ctx, ROUTE, ceremony_page(p), Some(&cookie))
+}
+
+/// The per-address authorize limit, which `/authorize` and its `continue` share: both can
+/// issue a code, so both count, before any store access.
+///
+/// # Errors
+/// The throttled page.
+pub(crate) fn throttle(
+    state: &AppState,
+    realm: &RealmCtx,
+    ctx: &PageCtx,
+    ip: &ClientIp,
+) -> Result<(), Response> {
+    let key = RateKey::Ip(ip.rate_key());
+    let limit = realm
+        .config
+        .realm
+        .effective_limits()
+        .authorize_per_ip_per_min;
+    let now = realm.clock.now();
+    match state
+        .volume()
+        .authorize
+        .allow(&realm.realm_id, &key, now, limit)
+    {
+        Decision::Allowed => Ok(()),
+        Decision::Throttled { retry_after } => {
+            rate::throttled_by(realm, Some("authorize_per_ip_per_min"));
+            Err(respond(
+                &Page::Throttled { retry_after },
+                ctx,
+                &realm.logger,
+            ))
+        }
     }
 }
 

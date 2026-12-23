@@ -441,3 +441,39 @@ async fn continue_rechecks_max_age_against_a_session_that_aged_past_it() {
     assert_eq!(status, StatusCode::FOUND);
     assert!(value(&redirect(&h, SHOP_CB), "code").is_some());
 }
+
+/// A ceremony done for a `max_age=0` request satisfies it, however many seconds pass between
+/// the ceremony and `continue`.
+#[tokio::test]
+async fn max_age_zero_completes_when_continue_lands_seconds_later() {
+    let mut r = realm().await;
+    let mut b = r.front.browser();
+    let (status, h) = authorize(&mut b, &with(r.shop_q(), "max_age", Some("0"))).await;
+    assert_bounced(status, &h);
+    r.front.clock.advance(3);
+    let html = page(&mut b).await;
+    let (status, v, _) = ceremony(&mut b, &mut r.auth, &html).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    r.front.clock.advance(2);
+    let (status, _, h) = b.get(CONTINUE).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(value(&redirect(&h, SHOP_CB), "code").is_some());
+}
+
+/// `continue` counts against the per-address authorize limit, as `/authorize` does.
+#[tokio::test]
+async fn continue_counts_against_the_authorize_limit() {
+    let mut r = realm().await;
+    let mut b = r.front.browser();
+    authorize(&mut b, &r.shop_q()).await;
+    let html = page(&mut b).await;
+    let (status, v, _) = ceremony(&mut b, &mut r.auth, &html).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let realm_id = r.front.env.id;
+    let keys = || r.front.state.volume().authorize.keys(&realm_id);
+    assert_eq!(keys(), 1);
+    let mut elsewhere = b.fork().on_ip(77);
+    let (status, _, _) = elsewhere.get(CONTINUE).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert_eq!(keys(), 2, "the continue was counted under its own address");
+}

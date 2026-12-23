@@ -543,3 +543,49 @@ async fn unknown_grant_type_still_unsupported() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"], "unsupported_grant_type");
 }
+
+/// Stands in for the signer at its socket: each connection is held for `delay`, then passed
+/// through to the real signer, moved to `real`.
+fn slow_signer(sock: &std::path::Path, real: std::path::PathBuf, delay: std::time::Duration) {
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut inbound, _)) = listener.accept().await {
+            let real = real.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let mut outbound = tokio::net::UnixStream::connect(&real).await.unwrap();
+                let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+            });
+        }
+    });
+}
+
+/// A refresh whose request stops waiting after the rotation committed (the handler deadline,
+/// a client gone) is undone once its tokens are signed: the client's retry with the same token
+/// is served, not taken for reuse.
+#[tokio::test]
+async fn refresh_dropped_after_commit_is_undone_and_retry_is_served() {
+    use std::time::Duration;
+    let mut s = shop().await;
+    let v = issued(&mut s, "openid").await;
+    let (token, gid) = (rt(&v), gid_of(&s, &v));
+    let sock = s.front.env.paths.signer_sock();
+    let real = sock.with_extension("real");
+    std::fs::rename(&sock, &real).unwrap();
+    slow_signer(&sock, real.clone(), Duration::from_millis(400));
+    let form = s.refresh_form(&token, None, &[]);
+    let stopped = tokio::time::timeout(Duration::from_millis(150), s.post(form, None)).await;
+    assert!(stopped.is_err(), "the request was still signing");
+    for _ in 0..200 {
+        if log_text(&s.front).contains("grant_not_delivered") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(log_text(&s.front).contains("grant_not_delivered"));
+    assert!(!used(&s, &token));
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::rename(&real, &sock).unwrap();
+    ok(&s.refresh(&token, None).await);
+    assert_eq!(revoke_reason(&s, &gid), "");
+}

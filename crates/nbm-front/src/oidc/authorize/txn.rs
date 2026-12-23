@@ -78,14 +78,20 @@ impl Pending {
     }
 
     /// Whether a session authenticated at `auth_time` is too old for this request, begun at
-    /// `created_at`, when it completes at `now`: with `fresh`, a ceremony newer than both the
-    /// transaction and the authentication it refused is needed; and `max_age` is judged
-    /// again at completion, so a session that aged past it while the request waited needs
-    /// one too.
+    /// `created_at`, when it completes at `now`.
+    ///
+    /// With `fresh`, a ceremony newer than both the transaction and the authentication it
+    /// refused is needed. A session authenticated in a later second than the request began
+    /// was authenticated for it, and satisfies it whenever it completes. One authenticated in
+    /// the request's own second may predate it, so `max_age` is judged again at completion
+    /// (a session that aged past it while the request waited needs a ceremony too), except
+    /// `max_age=0`, which `fresh` already stands for.
     #[must_use]
     pub fn needs_ceremony(&self, created_at: i64, auth_time: i64, now: i64) -> bool {
-        (self.fresh && auth_time < created_at.max(self.min_auth.unwrap_or(i64::MIN)))
-            || self.past_max_age(auth_time, now)
+        if auth_time < created_at.max(self.min_auth.unwrap_or(i64::MIN)) {
+            return self.fresh || self.past_max_age(auth_time, now);
+        }
+        auth_time == created_at && self.max_age != Some(0) && self.past_max_age(auth_time, now)
     }
 
     /// Whether a session authenticated at `auth_time` is more than `max_age` seconds old at

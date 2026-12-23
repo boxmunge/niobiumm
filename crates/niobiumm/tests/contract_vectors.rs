@@ -202,6 +202,10 @@ fn contract_version_notes() {
     for part in ["§7.1", "vector 9", "text rule"] {
         assert!(s23.contains(part), "Changes in 2.3 names {part}");
     }
+    let s24 = section("Changes in 2.4");
+    for part in ["§4.3", "§5.1", "§7.1"] {
+        assert!(s24.contains(part), "Changes in 2.4 names {part}");
+    }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));
     assert!(
         text.contains("`health.contract` stay `2`"),

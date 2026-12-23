@@ -148,4 +148,5 @@ fn the_main_file_is_read_with_views_off_and_its_schema_checked() {
     drop(c);
     let e = main_file_generation(&path, &id()).unwrap_err();
     assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
+    assert!(e.to_string().contains("schema check failed"), "{e}");
 }

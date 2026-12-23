@@ -33,19 +33,6 @@ pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32],
     }
 }
 
-/// How a failed unlocked read is reported: not as a finding about the store.
-fn unreadable(path: &Path, e: StoreError) -> StoreError {
-    match explain_interrupt(path, e) {
-        StoreError::Tampered(why) => StoreError::io(
-            path,
-            std::io::Error::other(format!(
-                "its main file could not be read consistently ({why}); it is read again on the next inspection"
-            )),
-        ),
-        e => e,
-    }
-}
-
 fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     let mut uri = String::from("file:");
     for c in path.to_string_lossy().chars() {
@@ -69,7 +56,15 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;
-        verify(&tx, &realm_id.to_string(), &[])?;
+        verify(&tx, &realm_id.to_string(), &[]).map_err(|e| match e {
+            StoreError::Tampered(why) => StoreError::io(
+                path,
+                std::io::Error::other(format!(
+                    "the store's schema check failed ({why}); it is checked again on the next inspection"
+                )),
+            ),
+            e => e,
+        })?;
         // `verify` saw exactly one row; a generation that isn't a 32-byte blob reads as none.
         tx.query_row(
             "SELECT data_generation FROM meta \
@@ -80,12 +75,14 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
         .optional()
         .map_err(err)
     })();
-    let gen = read.map_err(|e| unreadable(path, e))?.ok_or_else(|| {
-        StoreError::Tampered(format!(
-            "{}: its main file holds a malformed generation",
-            path.display()
-        ))
-    })?;
+    let gen = read
+        .map_err(|e| explain_interrupt(path, e))?
+        .ok_or_else(|| {
+            StoreError::Tampered(format!(
+                "{}: its main file holds a malformed generation",
+                path.display()
+            ))
+        })?;
     gen.try_into().map_err(|_| {
         StoreError::Tampered(format!(
             "{}: its main file holds a malformed generation",

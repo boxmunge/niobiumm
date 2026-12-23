@@ -8,9 +8,6 @@ use std::collections::BTreeMap;
 
 /// The longest role name (`RoleName`).
 const ROLE_NAME_MAX: usize = 32;
-/// More distinct assigned roles than any configuration can hold (it caps roles at 64,
-/// active and disabled together); past this the store is not one admin wrote to.
-pub const MAX_DISTINCT_ROLES: usize = 256;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RealmStats {
@@ -21,7 +18,8 @@ pub struct RealmStats {
     pub realm_admins: u64,
     /// Active realm admins holding at least one passkey.
     pub realm_admins_signable: u64,
-    /// Users assigned each role (any user state), keyed by role name.
+    /// Users assigned each configured role (any user state), keyed by role name. Rows under
+    /// a name the configuration doesn't hold (left by a role purged long ago) are not counted.
     pub role_assignments: BTreeMap<String, u64>,
     /// Staged journal lines not yet appended.
     pub outbox_pending: u64,
@@ -34,12 +32,12 @@ fn count(tx: &Transaction, sql: &str, params: impl rusqlite::Params) -> Result<u
     u64::try_from(n).map_err(|_| StoreError::Tampered("a count is negative".into()))
 }
 
-/// Counts users, realm admins, role assignments, pending invites and the outbox.
+/// Counts users, realm admins, assignments of the `roles` the configuration holds, pending
+/// invites and the outbox. The role map holds at most `roles.len()` entries.
 ///
 /// # Errors
-/// `Sqlite` on failure; `Tampered` if a count is out of range, a role name is malformed or
-/// more than [`MAX_DISTINCT_ROLES`] roles are assigned.
-pub fn realm_stats(tx: &Transaction, now: i64) -> Result<RealmStats, StoreError> {
+/// `Sqlite` on failure; `Tampered` if a count is out of range or a role name is malformed.
+pub fn realm_stats(tx: &Transaction, now: i64, roles: &[&str]) -> Result<RealmStats, StoreError> {
     let users = |state: &str| count(tx, "SELECT COUNT(*) FROM users WHERE state = ?1", [state]);
     let err = |e| StoreError::sqlite(tx, e);
     // At most a role name's length plus one is read from each row, so a longer value is
@@ -59,11 +57,8 @@ pub fn realm_stats(tx: &Transaction, now: i64) -> Result<RealmStats, StoreError>
         RoleName::parse(&role)
             .map_err(|_| StoreError::Tampered("user_roles holds a malformed role name".into()))?;
         let n = u64::try_from(n).map_err(|_| StoreError::Tampered("a count is negative".into()))?;
-        role_assignments.insert(role, n);
-        if role_assignments.len() > MAX_DISTINCT_ROLES {
-            return Err(StoreError::Tampered(format!(
-                "user_roles names more than {MAX_DISTINCT_ROLES} distinct roles"
-            )));
+        if roles.contains(&role.as_str()) {
+            role_assignments.insert(role, n);
         }
     }
     Ok(RealmStats {

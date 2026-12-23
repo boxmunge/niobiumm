@@ -5,7 +5,7 @@ name: container-proofs
 # a manual dispatch before every release. The PR image job skips both tests; to run them on a PR
 # before merge (a dispatch needs the workflow on the default branch), add the PR label
 # `container-proofs` (a labelled run doesn't repeat on new pushes: remove and re-add the label).
-# A scheduled run is skipped cheaply when main hasn't moved since the last successful run.
+# A scheduled run is skipped cheaply when a schedule or dispatch run already passed the proofs on main's commit.
 on:
   schedule:
     - cron: "41 3 * * *"
@@ -27,9 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -38,14 +40,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != schedule ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow proofs.yml --branch main \
-            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
-          if [ "$last" = "$GITHUB_SHA" ]; then
-            echo "main is still $GITHUB_SHA, already proven by a successful run: skipping"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          rc=0
+          sh scripts/ci-already-proven.sh proofs.yml container-proofs || rc=$?
+          case $rc in
+            0) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
   container-proofs:
     needs: changed
     if: needs.changed.outputs.run == 'true'

@@ -1,0 +1,4 @@
+# Committed measured lines that a fresh measurement does not always reach, so the drift
+# check accepts their absence. Each needs a reason naming the path and why a run can miss it.
+# Format: <sys|af> <role> <value> # <reason>
+sys admin nanosleep # SQLite's busy-wait sleep, reached only when a run happens to contend on a store lock

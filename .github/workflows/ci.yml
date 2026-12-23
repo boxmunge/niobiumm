@@ -122,6 +122,7 @@ jobs:
       - run: sh scripts/check-old-names.sh
       - run: sh scripts/tests/test-check-old-names.sh
       - run: sh scripts/tests/test-seccomp-profiles.sh
+      - run: sh scripts/tests/test-ci-already-proven.sh
       - run: sh scripts/seccomp-profiles.sh check
   boundary:
     runs-on: ubuntu-latest

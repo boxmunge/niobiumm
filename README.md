@@ -33,7 +33,7 @@ The container image is built from the `Dockerfile` (see `deploy/compose.yaml` fo
 
 ## Releasing
 
-Besides green CI, a release commit needs a green `seccomp` workflow run on that commit (the nightly run, or a manual dispatch on that commit). Its drift step re-measures every role's syscalls and fails on any the committed lists lack: a dependency or toolchain change can add one on a path the per-PR container suite never reaches, and it would surface as `Operation not permitted` in production. On drift, commit the new lines from the run's `seccomp-x86_64` artifact into `deploy/seccomp/measured/` (never by hand), run `sh scripts/seccomp-profiles.sh generate`, and re-run until it is green.
+Besides green CI, a release commit needs a `seccomp` workflow run on that commit whose `measure` job passed (the nightly run, or a manual dispatch on that commit; a run that skipped `measure` does not count). Its drift step re-measures every role's syscalls and fails on any the committed lists lack: a dependency or toolchain change can add one on a path the per-PR container suite never reaches, and it would surface as `Operation not permitted` in production. It also fails on a committed line the fresh run did not reach, unless `deploy/seccomp/carry-over.txt` names it with a reason. On drift, take the lists from the run's `seccomp-x86_64` artifact into `deploy/seccomp/measured/` (never by hand), review any line only the in-process suites reached into `deploy/seccomp/inproc-only.txt`, run `sh scripts/seccomp-profiles.sh generate`, and re-run until it is green.
 
 ## Verifying an image
 

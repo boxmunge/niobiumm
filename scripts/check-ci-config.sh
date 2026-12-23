@@ -37,6 +37,16 @@ grep -Eq '^  workflow_dispatch:' "$conf" || fail "conformance.yml has no workflo
 grep -Eq '^  (push|pull_request|pull_request_target|schedule|workflow_run):' "$conf" && fail "conformance.yml has a trigger other than workflow_dispatch"
 nightly=.github/workflows/nightly.yml
 grep -Eq '^  image-multiarch:' "$nightly" || fail "nightly.yml has no job 'image-multiarch'"
+grep -Fq "sh scripts/ci-already-proven.sh nightly.yml 'ci / ci-ok' image-multiarch" "$nightly" \
+  || fail "nightly.yml's scheduled skip does not require the ci and image-multiarch jobs to have passed on main's commit"
+# A scheduled skip trusts only scripts/ci-already-proven.sh (schedule or dispatch runs on main's
+# exact commit whose heavy jobs succeeded), never a bare run query.
+for f in .github/workflows/*.yml; do
+  grep -Fq 'gh run list' "$f" && fail "$f queries runs itself; use scripts/ci-already-proven.sh"
+done
+# shellcheck disable=SC2016 # literal script text.
+grep -Fq -- '--event "$ev"' scripts/ci-already-proven.sh && grep -Fq -- '--commit "$GITHUB_SHA"' scripts/ci-already-proven.sh \
+  || fail "scripts/ci-already-proven.sh does not filter runs by event and commit"
 grep -Fq 'linux/amd64,linux/arm64' "$nightly" || fail "nightly.yml does not build linux/amd64,linux/arm64"
 # The nightly fuzz job rotates one target per night, so CI minutes stay flat.
 grep -Eq '^  fuzz:' "$nightly" || fail "nightly.yml has no job 'fuzz'"
@@ -45,7 +55,12 @@ grep -Fq 'cargo +nightly fuzz list' "$nightly" || fail "nightly.yml's fuzz job d
 grep -Fq -- '-max_total_time=600' "$nightly" || fail "nightly.yml's fuzz job does not keep -max_total_time=600"
 grep -Fq 'sh fuzz/run.sh flags' "$nightly" || fail "nightly.yml's fuzz job does not take its flags from 'sh fuzz/run.sh flags'"
 grep -Fq 'fuzz run -a' "$nightly" || fail "nightly.yml's fuzz job does not run with debug assertions (-a)"
-grep -Fq 'name: fuzz-artifacts' "$nightly" || fail "nightly.yml's fuzz job does not upload its artifacts"
+# Fuzz findings stay off the public log and artifacts: the output goes to a file, and only a
+# sealed (age-encrypted) archive is uploaded.
+grep -Fq '> "$RUNNER_TEMP/fuzz.log" 2>&1' "$nightly" || fail "nightly.yml's fuzz run does not keep its output off the log"
+grep -Fq 'sh fuzz/run.sh seal ' "$nightly" && grep -Fq 'name: fuzz-findings-sealed' "$nightly" \
+  || fail "nightly.yml's fuzz job does not upload its findings sealed"
+grep -Eq '^ +path: .*fuzz/artifacts' "$nightly" && fail "nightly.yml uploads fuzz/artifacts unsealed"
 # The PR fuzz job runs the harness self-checks, not just the build.
 for cmd in 'sh scripts/tests/test-fuzz-runner.sh' 'cargo +nightly fuzz build -a' 'sh fuzz/run.sh seeds' \
   'NBM_FUZZ_EXPECT_SOME=1 sh fuzz/run.sh seeds txn_cookie'; do
@@ -61,7 +76,7 @@ if grep -Eq '^  pull_request:' "$proofs"; then
   grep -Fq 'types: [labeled]' "$proofs" && grep -Fq "github.event.label.name == 'container-proofs'" "$proofs" \
     || fail "proofs.yml may run on a pull request only when the container-proofs label is added"
 fi
-for s in 'CARGO_FEATURES=containment-demo' 'gh run list' "needs.changed.outputs.run == 'true'" 'set -o pipefail' 'NBM_DEMO_IMAGE: niobiumm:ci-demo' "grep -Fq 'test result: ok. 2 passed'" \
+for s in 'CARGO_FEATURES=containment-demo' 'sh scripts/ci-already-proven.sh proofs.yml container-proofs' "needs.changed.outputs.run == 'true'" 'set -o pipefail' 'NBM_DEMO_IMAGE: niobiumm:ci-demo' "grep -Fq 'test result: ok. 2 passed'" \
   'rss::idle_rss_within_budget_64_realms containment::containment_proof_in_containers'; do
   grep -Fq "$s" "$proofs" || fail "proofs.yml does not contain '$s'"
 done
@@ -124,12 +139,18 @@ if [ -f "$sec" ]; then
   [ -z "$triggers" ] || fail "seccomp.yml may run only on schedule and workflow_dispatch, not:
 $triggers"
   # shellcheck disable=SC2016
-  for s in 'gh run list --repo "$GITHUB_REPOSITORY" --workflow seccomp.yml --branch main' "needs.changed.outputs.run == 'true'"; do
+  for s in 'sh scripts/ci-already-proven.sh seccomp.yml measure' "needs.changed.outputs.run == 'true'"; do
     grep -Fq "$s" "$sec" || fail "seccomp.yml's scheduled run is not skipped on an unchanged main (no '$s')"
   done
   grep -Fq 'runner: ubuntu-24.04,' "$sec" || fail "seccomp.yml does not measure on ubuntu-24.04"
   grep -Fq 'sh scripts/seccomp/measure.sh' "$sec" || fail "seccomp.yml does not run scripts/seccomp/measure.sh"
   grep -Fq 'sh scripts/seccomp-profiles.sh drift' "$sec" || fail "seccomp.yml does not run the drift check"
+  # The measurement covers the library crates' own suites too, where each role's code runs in
+  # the test process (paths the binary suites may not reach).
+  for c in nbm-admin nbm-signer nbm-front; do
+    grep -Eq "^for pair in .*:$c( |;)" scripts/seccomp/measure.sh || fail "scripts/seccomp/measure.sh does not measure $c's suites"
+  done
+  grep -Fq 'scripts/seccomp/trace-inproc.bt' scripts/seccomp/measure.sh || fail "scripts/seccomp/measure.sh does not run trace-inproc.bt"
   # shellcheck disable=SC2016
   grep -Fq 'NBM_SECCOMP_DIR="$GITHUB_WORKSPACE/deploy/seccomp" cargo test' "$sec" || fail "seccomp.yml has no enforcing container run"
 else

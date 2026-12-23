@@ -6,7 +6,8 @@
 #   3. a runner killed mid-campaign leaves the scratch directory to its live fuzz processes;
 #   4. NBM_FUZZ_SLOTS overrides the slot count;
 #   5. a non-numeric limit or an unreadable load stops the runner before any launch;
-#   6. the final wait covers the runner's own launches, not other fuzzers on the machine.
+#   6. the final wait covers the runner's own launches, not other fuzzers on the machine;
+#   7. seal encrypts to NBM_FUZZ_RECIPIENT and refuses without a valid key.
 set -u
 cd "$(dirname "$0")/../.." || exit 2
 status=0
@@ -124,6 +125,30 @@ if kill -0 "$runner" 2>/dev/null; then
   fail "the runner kept waiting for a fuzz process it didn't launch"
 fi
 grep -q 'campaign finished' "$work/out6" || fail "the runner didn't finish: $(cat "$work/out6")"
+
+# 7. seal: findings leave the runner only encrypted to NBM_FUZZ_RECIPIENT; without a valid
+#    key it fails and writes nothing. The stub age records its arguments.
+cat > "$work/bin/age" <<EOF
+#!/bin/sh
+echo "\$*" > "$work/age-args"
+while [ "\$#" -gt 1 ]; do [ "\$1" = -o ] && out=\$2; shift; done
+printf 'sealed' > "\$out"
+EOF
+chmod +x "$work/bin/age"
+mkdir -p "$work/finds/artifacts"
+echo crash-input > "$work/finds/artifacts/crash-1"
+echo log > "$work/finds/fuzz.log"
+key=age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq
+seal() { env -u NBM_FUZZ_RECIPIENT PATH="$work/bin:$PATH" "$@" sh "$run" seal "$work/sealed.age" "$work/finds/fuzz.log" "$work/finds/artifacts"; }
+rm -f "$work/sealed.age"
+seal > "$work/out7" 2>&1 && fail "seal without NBM_FUZZ_RECIPIENT succeeded"
+grep -q 'NBM_FUZZ_RECIPIENT is not set' "$work/out7" || fail "seal without a key does not say why: $(cat "$work/out7")"
+seal NBM_FUZZ_RECIPIENT=not-a-key > "$work/out7" 2>&1 && fail "seal with a malformed key succeeded"
+[ -e "$work/sealed.age" ] && fail "a refused seal wrote output"
+seal NBM_FUZZ_RECIPIENT="$key" > "$work/out7" 2>&1 || fail "seal with a key failed: $(cat "$work/out7")"
+grep -q -- "-r $key -o $work/sealed.age" "$work/age-args" 2>/dev/null || fail "seal did not encrypt to the key: $(cat "$work/age-args" 2>&1)"
+[ "$(cat "$work/sealed.age" 2>/dev/null)" = sealed ] || fail "seal did not write the sealed file"
+[ -e "$work/sealed.age.tar" ] && fail "seal left the plain tar behind"
 
 [ "$status" -eq 0 ] && echo "fuzz runner ok"
 exit $status

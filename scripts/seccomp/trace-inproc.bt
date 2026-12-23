@@ -1,0 +1,39 @@
+#!/usr/bin/env bpftrace
+// Counts the syscalls of the in-process suites: the nbm-admin, nbm-signer and nbm-front
+// test executables, which run each role's code inside the test process instead of exec'ing
+// the niobiumm binary. scripts/seccomp/measure.sh runs each one as a copy named
+// nbm-in-<role>, and a process gets that role when an execve of such a name succeeds.
+// Nothing is read from argv or the environment. Its threads share the process's pid (the
+// thread-group id), so they count too; a child process (fork) gets no role.
+// Run: sudo bpftrace -B line scripts/seccomp/trace-inproc.bt > inproc.bt ; stop with SIGINT.
+// Collected by scripts/seccomp/collect.sh inproc. Prints `ready` once attached.
+BEGIN {
+  printf("ready\n");
+}
+
+tracepoint:syscalls:sys_exit_execve /args->ret == 0/ {
+  delete(@role[pid]);
+  if (comm == "nbm-in-front" || comm == "nbm-in-signer" || comm == "nbm-in-admin") {
+    @role[pid] = comm;
+  }
+}
+
+tracepoint:raw_syscalls:sys_enter /@role[pid] != ""/ {
+  @calls[@role[pid], args->id] = count();
+}
+
+tracepoint:syscalls:sys_enter_socket /@role[pid] != ""/ {
+  @af[@role[pid], args->family] = count();
+}
+
+tracepoint:syscalls:sys_enter_clone /@role[pid] != "" && (args->clone_flags & 0x7E020000) != 0/ {
+  @clone_ns[@role[pid]] = count();
+}
+
+tracepoint:sched:sched_process_exit /pid == tid/ {
+  delete(@role[pid]);
+}
+
+END {
+  clear(@role);
+}

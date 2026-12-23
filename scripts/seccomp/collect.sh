@@ -2,6 +2,7 @@
 # Turns one lane's raw trace into a measured list: `sys <role> <name>` and
 # `af <role> <family>` lines, sorted and unique.
 #   collect.sh native    <bpftrace-out> <x86_64|aarch64> <out.txt>   (scripts/seccomp/trace.bt)
+#   collect.sh inproc    <bpftrace-out> <x86_64|aarch64> <out.txt>   (scripts/seccomp/trace-inproc.bt)
 #   collect.sh container <ausearch-raw> <x86_64|aarch64> <out.txt>   (SCMP_ACT_LOG + auditd)
 # Syscall numbers become names through `scmp_sys_resolver -a <arch> <nr>`, never a hand-made table;
 # NBM_SYS_RESOLVER swaps that command, for the test fixtures only.
@@ -9,7 +10,7 @@ set -eu
 export LC_ALL=C
 die() { echo "collect: $*" >&2; exit 1; }
 
-[ "$#" -eq 4 ] || die "usage: collect.sh native|container <input> <x86_64|aarch64> <out.txt>"
+[ "$#" -eq 4 ] || die "usage: collect.sh native|inproc|container <input> <x86_64|aarch64> <out.txt>"
 mode=$1 in=$2 arch=$3 out=$4
 [ -f "$in" ] || die "$in is missing"
 case $arch in
@@ -23,9 +24,12 @@ trap 'rm -rf "$tmp"' EXIT
 
 # Both parsers write `<kind> <role> <value>` lines (kind nr|af) to $tmp/raw and print one
 # report line on stdout; they exit 1 with a message on anything unexpected.
+# trace-inproc.bt keys its maps by the process name, nbm-in-<role>.
+pfx=''
+[ "$mode" = inproc ] && pfx=nbm-in-
 case $mode in
-native)
-  awk '
+native | inproc)
+  awk -v pfx="$pfx" '
     function fail(m) { print "collect: native: " m > "/dev/stderr"; failed = 1; exit 1 }
     function role_ok(r) { return r == "front" || r == "signer" || r == "admin" }
     function shown(x) {
@@ -62,6 +66,10 @@ native)
       key = line; sub(/^@[a-z_]+\[/, "", key); sub(/\]: *[0-9]+$/, "", key)
       gsub(/"/, "", key); gsub(/, */, " ", key)
       split(key, k, " ")
+      if (pfx != "") {
+        if (index(k[1], pfx) != 1) fail("unknown role in: " line)
+        k[1] = substr(k[1], length(pfx) + 1)
+      }
       if (!role_ok(k[1])) fail("unknown role in: " line)
       if (map == "calls" || map == "af") {
         if (k[2] !~ /^[0-9]+$/) fail("unreadable key: " line)
@@ -99,7 +107,7 @@ container)
     }
     END { if (failed) exit 1; print "dropped other-uid records: " dropped + 0 }' raw="$tmp/raw" "$in"
   ;;
-*) die "unknown mode '$mode' (native or container)" ;;
+*) die "unknown mode '$mode' (native, inproc or container)" ;;
 esac
 touch "$tmp/raw"
 

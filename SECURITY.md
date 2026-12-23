@@ -22,6 +22,10 @@ Out of scope: vulnerabilities in third-party dependencies that do not affect nio
 
 Only the latest release is supported. Fixes are made on the main branch and released from there.
 
+## Findings from the nightly fuzz run
+
+The nightly fuzz run keeps the fuzzer's output off the public job log. When it finds a failing input, the input and the run's output leave the runner only as an archive encrypted to the maintainers' [age](https://age-encryption.org/) public key (the repository variable `NBM_FUZZ_RECIPIENT`), and the maintainers handle it like a private report. Without that variable set, the findings are discarded with the runner and the run only shows as failed. A maintainer opens the archive with `age -d -i <identity> fuzz-findings.tar.age | tar -x`.
+
 ## What to expect
 
 We will read every report and reply through the private advisory thread. We will tell you whether we consider it a vulnerability, keep you informed as we work on a fix, and credit you in the advisory if you want that. This is a small project run by a small group, so we make no promise about response times, but we will not ignore a report.

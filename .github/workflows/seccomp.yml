@@ -1,7 +1,7 @@
 # Seccomp measurement: re-measures each role's syscalls, checks them against the committed
 # lists (the drift check) and runs the container suite under the real profiles.
 # It costs about an hour of CI minutes, so it never runs on a push or a pull request: nightly
-# on main, skipped cheaply when main hasn't moved since the last successful run, and on a
+# on main, skipped cheaply when a run already measured main's commit, and on a
 # manual dispatch (before a release, or to measure another branch).
 # amd64 runs here; arm64 runs the same scripts/seccomp/measure.sh on a real arm64 kernel
 # outside GitHub (QEMU user-mode emulation cannot measure syscalls).
@@ -19,14 +19,17 @@ env:
   # otherwise make rustup re-sync its components on top of it.
   RUSTUP_TOOLCHAIN: "1.98.1"
 jobs:
-  # Whether main moved since the last successful seccomp run. A dispatch always runs.
+  # Whether main's commit still needs measuring: skipped only when a schedule or dispatch run on
+  # main already measured this exact commit (scripts/ci-already-proven.sh). A dispatch always runs.
   changed:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -35,14 +38,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != schedule ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow seccomp.yml --branch main \
-            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
-          if [ "$last" = "$GITHUB_SHA" ]; then
-            echo "main is still $GITHUB_SHA, already measured by a successful run: skipping"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          rc=0
+          sh scripts/ci-already-proven.sh seccomp.yml measure || rc=$?
+          case $rc in
+            0) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
   measure:
     needs: changed
     if: needs.changed.outputs.run == 'true'
@@ -52,7 +54,8 @@ jobs:
         include:
           - { runner: ubuntu-24.04, arch: x86_64, docker: amd64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 75
+    # The native, in-process and container lanes build and run three test sets.
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch; toolchain pinned below
@@ -94,5 +97,8 @@ jobs:
             ${{ runner.temp }}/measure/fresh
             ${{ runner.temp }}/measure/draft
           if-no-files-found: warn
-      - run: sh scripts/seccomp-profiles.sh drift "$RUNNER_TEMP/measure/fresh"
+      # Also after a failed measure step that got as far as the fresh lists (for example on an
+      # unreviewed in-process line), so one run reports every difference.
+      - if: ${{ !cancelled() }}
+        run: sh scripts/seccomp-profiles.sh drift "$RUNNER_TEMP/measure/fresh"
       - run: NBM_IMAGE=niobiumm:seccomp NBM_SECCOMP_DIR="$GITHUB_WORKSPACE/deploy/seccomp" cargo test -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1 --skip idle_rss_within_budget_64_realms --skip containment_proof_in_containers

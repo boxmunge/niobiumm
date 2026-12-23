@@ -9,6 +9,8 @@
 #   sh fuzz/run.sh cmin <target>          minimise one corpus
 #   sh fuzz/run.sh flags <target>         the long-run libFuzzer flags (the nightly job's)
 #   sh fuzz/run.sh table                  the target table
+#   sh fuzz/run.sh seal <out.age> <path>...  tar the paths and encrypt them to the age public
+#                                         key in NBM_FUZZ_RECIPIENT (the nightly job's findings)
 #
 # Campaign limits: at most NBM_FUZZ_SLOTS (2) running fuzz binaries on the whole machine (a
 # stopped one doesn't count), at nice 19; a new target starts only while the 1-minute load is
@@ -242,12 +244,31 @@ cmd_cmin() {
   cargo "+$TC" fuzz cmin -a "$1" "fuzz/corpus/$1" -- $(flags_for "$1")
 }
 
-[ "$#" -ge 1 ] || die "usage: run.sh seeds|campaign|timing|tmin|cmin|flags|table [args]"
+# A failing input of a nightly run leaves the runner only sealed: the repository's logs and
+# artifacts are public, so it is encrypted to a maintainer's age public key, never uploaded
+# as is. Without a key the findings stay on the runner and go with it.
+cmd_seal() {
+  [ "$#" -ge 2 ] || die "usage: seal <out.age> <path>..."
+  out=$1
+  shift
+  r=${NBM_FUZZ_RECIPIENT:-}
+  [ -n "$r" ] || die "NBM_FUZZ_RECIPIENT is not set: the findings stay on this runner and are discarded with it (set the repository variable NBM_FUZZ_RECIPIENT to a maintainer's age public key)"
+  printf '%s\n' "$r" | grep -Eqx 'age1[02-9ac-hj-np-z]{58}' || die "NBM_FUZZ_RECIPIENT is not an age public key (age1...)"
+  command -v age >/dev/null 2>&1 || die "age is not installed"
+  for p in "$@"; do [ -e "$p" ] || die "$p is missing"; done
+  tar -cf "$out.tar" "$@" || { rm -f "$out.tar"; die "tar failed"; }
+  age -r "$r" -o "$out" "$out.tar" || { rm -f "$out.tar" "$out"; die "age failed"; }
+  rm -f "$out.tar"
+  echo "run.sh: sealed $# path(s) into $out"
+}
+
+[ "$#" -ge 1 ] || die "usage: run.sh seeds|campaign|timing|tmin|cmin|flags|table|seal [args]"
 sub=$1; shift
 # Read-only subcommands: no scratch directory, no logs.
 case $sub in
   table) printf '%s\n' "$TARGETS" | awk 'NF'; exit 0 ;;
   flags) [ "$#" -eq 1 ] || die "usage: flags <target>"; check_target "$1"; flags_for "$1" long; exit 0 ;;
+  seal) cmd_seal "$@"; exit 0 ;;
 esac
 # The fuzz crate is its own workspace with its own target dir.
 unset CARGO_TARGET_DIR

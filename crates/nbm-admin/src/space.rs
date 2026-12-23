@@ -3,11 +3,11 @@
 //! `witness/journal-space-low`, and while it exists `front` refuses changes that grant access
 //! in every realm. Nothing that removes access is refused for space.
 //!
-//! A reserve file of [`RESERVE_BYTES`] in the journal directory keeps room for those changes
+//! A reserve file of [`RESERVE_BYTES`] in the journal directory keeps room for admin's ops
 //! when something else fills the filesystem. `admin` writes it on its poll once free space is
 //! under [`ARM_BELOW_BYTES`] (a roomy filesystem needs none) while still above the floor with
-//! room for it, and deletes it once free space is under its size, on its poll and before
-//! every journal commit.
+//! room for it, and deletes it once free space is under its size, only before an op's journal
+//! commit: a plain flush of staged rows, or the poll, never releases it.
 use crate::paths::Paths;
 use nbm_store::witness::{self, marker_exists, witness_space_low_path};
 use std::fs::{File, OpenOptions};
@@ -79,9 +79,20 @@ pub struct Changed {
     pub reserve: Option<bool>,
 }
 
+/// Who is settling, which decides what may happen to the reserve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Settle {
+    /// The flusher's poll: may write the reserve, never releases it.
+    Poll,
+    /// A plain flush of staged rows: neither writes nor releases it.
+    Flush,
+    /// An op's journal commit: may release it, never writes it.
+    Op,
+}
+
 /// Brings the marker and the reserve in line with `free`. A `free` that could not be measured
-/// sets the marker (grants pause until it can be) and is returned as the error. `refill`
-/// allows writing the reserve: the poll does, a commit never does.
+/// sets the marker (grants pause until it can be) and is returned as the error. `by` decides
+/// whether the reserve may be written or released.
 ///
 /// # Errors
 /// The measuring error; any I/O error creating or removing the marker or the reserve.
@@ -89,7 +100,7 @@ pub fn settle(
     paths: &Paths,
     free: io::Result<u64>,
     limits: Limits,
-    refill: bool,
+    by: Settle,
 ) -> io::Result<(Standing, Changed)> {
     let marker = witness_space_low_path(&paths.witness_dir());
     let free = match free {
@@ -106,12 +117,12 @@ pub fn settle(
     };
     let reserve = reserve_path(paths);
     let mut held = marker_exists(&reserve)?;
-    if held && free < limits.reserve {
+    if held && by == Settle::Op && free < limits.reserve {
         std::fs::remove_file(&reserve)?;
         nbm_types::fsutil::sync_dir(&paths.journal_dir())?;
         (held, changed.reserve) = (false, Some(false));
     } else if !held
-        && refill
+        && by == Settle::Poll
         && free < limits.arm_below
         && free >= limits.floor.saturating_add(limits.reserve)
     {
@@ -189,14 +200,20 @@ fn log(r: &io::Result<(Standing, Changed)>, floor: u64) {
 
 /// The flusher's check, every poll: may write the reserve back.
 pub(crate) fn poll(paths: &Paths) {
-    let r = settle(paths, free(paths), LIMITS, true);
+    let r = settle(paths, free(paths), LIMITS, Settle::Poll);
     log(&r, LIMITS.floor);
 }
 
-/// Before a journal commit: may release the reserve, never writes it, and never stops the
-/// commit.
+/// Before a plain flush: never touches the reserve, and never stops the flush.
+pub(crate) fn before_flush(paths: &Paths) {
+    let r = settle(paths, free(paths), LIMITS, Settle::Flush);
+    log(&r, LIMITS.floor);
+}
+
+/// Before an op's journal commit: may release the reserve, never writes it, and never stops
+/// the commit.
 pub(crate) fn before_commit(paths: &Paths) {
-    let r = settle(paths, free(paths), LIMITS, false);
+    let r = settle(paths, free(paths), LIMITS, Settle::Op);
     log(&r, LIMITS.floor);
 }
 
@@ -232,12 +249,12 @@ mod tests {
     #[test]
     fn under_the_floor_the_marker_is_kept_and_removed_once_above() {
         let (_d, p) = root();
-        let (s, c) = settle(&p, Ok(999), SMALL, false).unwrap();
+        let (s, c) = settle(&p, Ok(999), SMALL, Settle::Op).unwrap();
         assert!(s.low && marker(&p));
         assert_eq!(c.marker, Some(true));
-        let (_, c) = settle(&p, Ok(500), SMALL, false).unwrap();
+        let (_, c) = settle(&p, Ok(500), SMALL, Settle::Op).unwrap();
         assert_eq!(c.marker, None);
-        let (s, c) = settle(&p, Ok(1000), SMALL, false).unwrap();
+        let (s, c) = settle(&p, Ok(1000), SMALL, Settle::Op).unwrap();
         assert!(!s.low && !marker(&p));
         assert_eq!(c.marker, Some(false));
     }
@@ -245,7 +262,7 @@ mod tests {
     #[test]
     fn space_that_cannot_be_measured_pauses_grants() {
         let (_d, p) = root();
-        assert!(settle(&p, Err(io::Error::other("no")), SMALL, true).is_err());
+        assert!(settle(&p, Err(io::Error::other("no")), SMALL, Settle::Poll).is_err());
         assert!(marker(&p));
         assert!(!reserve_path(&p).exists());
     }
@@ -254,29 +271,34 @@ mod tests {
     fn the_reserve_is_written_when_space_tightens_and_released_under_its_own_size() {
         let (_d, p) = root();
         // A roomy filesystem needs none.
-        let (s, _) = settle(&p, Ok(5000), SMALL, true).unwrap();
+        let (s, _) = settle(&p, Ok(5000), SMALL, Settle::Poll).unwrap();
         assert!(!s.reserve_held);
         // Room for the floor but not the reserve on top: not written.
-        let (s, _) = settle(&p, Ok(1050), SMALL, true).unwrap();
+        let (s, _) = settle(&p, Ok(1050), SMALL, Settle::Poll).unwrap();
         assert!(!s.reserve_held);
         // A commit never writes it.
-        let (s, _) = settle(&p, Ok(3000), SMALL, false).unwrap();
+        let (s, _) = settle(&p, Ok(3000), SMALL, Settle::Op).unwrap();
         assert!(!s.reserve_held);
-        let (s, c) = settle(&p, Ok(3000), SMALL, true).unwrap();
+        let (s, c) = settle(&p, Ok(3000), SMALL, Settle::Poll).unwrap();
         assert!(s.reserve_held);
         assert_eq!(c.reserve, Some(true));
         assert_eq!(std::fs::metadata(reserve_path(&p)).unwrap().len(), 100);
-        // Under the floor it is kept until free space is under its own size.
-        let (s, _) = settle(&p, Ok(200), SMALL, false).unwrap();
+        // Under the floor it is kept until free space is under its own size, and then only
+        // an op's commit releases it: the poll and a plain flush leave it for the ops.
+        let (s, _) = settle(&p, Ok(200), SMALL, Settle::Op).unwrap();
         assert!(s.low && s.reserve_held);
-        let (s, c) = settle(&p, Ok(99), SMALL, false).unwrap();
+        let (s, _) = settle(&p, Ok(99), SMALL, Settle::Poll).unwrap();
+        assert!(s.reserve_held);
+        let (s, _) = settle(&p, Ok(99), SMALL, Settle::Flush).unwrap();
+        assert!(s.reserve_held && reserve_path(&p).exists());
+        let (s, c) = settle(&p, Ok(99), SMALL, Settle::Op).unwrap();
         assert!(!s.reserve_held && !reserve_path(&p).exists());
         assert_eq!(c.reserve, Some(false));
         // Not written back while under the floor; kept once written, however roomy.
-        let (s, _) = settle(&p, Ok(900), SMALL, true).unwrap();
+        let (s, _) = settle(&p, Ok(900), SMALL, Settle::Poll).unwrap();
         assert!(!s.reserve_held);
-        settle(&p, Ok(3000), SMALL, true).unwrap();
-        let (s, _) = settle(&p, Ok(9000), SMALL, true).unwrap();
+        settle(&p, Ok(3000), SMALL, Settle::Poll).unwrap();
+        let (s, _) = settle(&p, Ok(9000), SMALL, Settle::Poll).unwrap();
         assert!(s.reserve_held);
     }
 }

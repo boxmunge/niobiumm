@@ -4,6 +4,7 @@
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::RecoveryReport;
+use crate::server::io_fail;
 use nbm_types::{ErrorCode, NbmError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,15 +85,6 @@ pub(crate) fn warning(failed: Option<&str>) -> serde_json::Value {
         ),
     };
     serde_json::json!({"code": "admin_starting", "message": message})
-}
-
-fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
-    NbmError::io(
-        what,
-        path,
-        e,
-        "Check the run directory is mounted and writable by admin.",
-    )
 }
 
 fn note_path(paths: &Paths) -> PathBuf {

@@ -123,7 +123,7 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
         cstring(format!("{id}.sqlite-wal"))?,
     );
     let shm_name = cstring(format!("{id}.sqlite-shm"))?;
-    let _hold = hold_shm(&stores, &shm_name, paths, id)?;
+    let mut hold = hold_shm(&stores, &shm_name, paths, id)?;
     let open = |name: &CStr, p: &std::path::Path| {
         stores
             .open_entry(name)
@@ -201,6 +201,9 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
             .remove(name)
             .map_err(|e| io_fail("cannot remove", &wal_path, &e))?;
     }
+    // The -shm is gone already: the hold must not remove it a second time, when front may
+    // have created a live one in its place.
+    hold.created = None;
     eprintln!("admin: {id}: the store's own -wal was folded into it");
     Ok(())
 }

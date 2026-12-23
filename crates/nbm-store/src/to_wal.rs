@@ -9,7 +9,7 @@ use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
 use crate::hot_journal::{refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::meta::{self, Meta};
-use crate::open::{check_regular, classify, sidecar, verify};
+use crate::open::{check_regular, classify, refuse_leftover_sidecars, verify};
 use crate::place::{check_private_parent, check_store_place};
 use nbm_types::fsutil::FileId;
 use nbm_types::RealmId;
@@ -167,15 +167,7 @@ pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
         .map_err(|e| explain_interrupt(copy, e))
         .map_err(|e| classify(copy, e))?;
     conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(copy, suffix);
-        if p.exists() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the copy closed",
-                p.display()
-            )));
-        }
-    }
+    refuse_leftover_sidecars(copy, "copy")?;
     File::open(copy)
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::io(copy, e))

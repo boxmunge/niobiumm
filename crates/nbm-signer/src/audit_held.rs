@@ -54,6 +54,8 @@ fn kind_of(s: &str) -> Option<&'static str> {
 
 /// The longest a further signature of a key already in the file waits to be written.
 pub const WRITE_GAP: Duration = Duration::from_millis(250);
+/// How often the server's timer looks for a deferred write: twice a gap, so none waits longer than one.
+pub const WRITE_TICK: Duration = Duration::from_millis(125);
 
 pub struct HeldFile {
     path: PathBuf,

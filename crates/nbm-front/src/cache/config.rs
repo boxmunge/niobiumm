@@ -5,6 +5,7 @@
 //! [`ConfigCache::last_good_gate_hosts`].
 use super::Unavailable;
 use crate::log::{Level, Line, Logger};
+use crate::rate::lock;
 use crate::stamp::{stamp, FileStamp};
 use nbm_store::{read_config, RealmConfig};
 use nbm_types::paths::Paths;
@@ -13,7 +14,7 @@ use std::collections::HashMap;
 use std::io;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::Barrier;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 #[derive(Default)]
 enum State {
@@ -39,10 +40,6 @@ pub struct ConfigCache {
     last_hosts: Mutex<HashMap<RealmId, Arc<[Host]>>>,
     #[cfg(any(test, feature = "test-hooks"))]
     hook: Mutex<Option<Hook>>,
-}
-
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl ConfigCache {

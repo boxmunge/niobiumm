@@ -9,7 +9,7 @@ use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
 use crate::hot_journal::refuse_journal;
 use crate::meta::{self, Meta};
-use crate::open::{classify, sidecar, verify, Store};
+use crate::open::{classify, refuse_leftover_sidecars, sidecar, verify, Store};
 use crate::place::check_private_parent;
 use nbm_types::RealmId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -30,19 +30,6 @@ pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32],
     match read_main_generation(path, realm_id) {
         Err(e) if !matches!(e, StoreError::Tampered(_)) => read_main_generation(path, realm_id),
         r => r,
-    }
-}
-
-/// How a failed unlocked read is reported: not as a finding about the store.
-fn unreadable(path: &Path, e: StoreError) -> StoreError {
-    match explain_interrupt(path, e) {
-        StoreError::Tampered(why) => StoreError::io(
-            path,
-            std::io::Error::other(format!(
-                "its main file could not be read consistently ({why}); it is read again on the next inspection"
-            )),
-        ),
-        e => e,
     }
 }
 
@@ -69,7 +56,15 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;
-        verify(&tx, &realm_id.to_string(), &[])?;
+        verify(&tx, &realm_id.to_string(), &[]).map_err(|e| match e {
+            StoreError::Tampered(why) => StoreError::io(
+                path,
+                std::io::Error::other(format!(
+                    "the store's schema check failed ({why}); it is checked again on the next inspection"
+                )),
+            ),
+            e => e,
+        })?;
         // `verify` saw exactly one row; a generation that isn't a 32-byte blob reads as none.
         tx.query_row(
             "SELECT data_generation FROM meta \
@@ -80,12 +75,14 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
         .optional()
         .map_err(err)
     })();
-    let gen = read.map_err(|e| unreadable(path, e))?.ok_or_else(|| {
-        StoreError::Tampered(format!(
-            "{}: its main file holds a malformed generation",
-            path.display()
-        ))
-    })?;
+    let gen = read
+        .map_err(|e| explain_interrupt(path, e))?
+        .ok_or_else(|| {
+            StoreError::Tampered(format!(
+                "{}: its main file holds a malformed generation",
+                path.display()
+            ))
+        })?;
     gen.try_into().map_err(|_| {
         StoreError::Tampered(format!(
             "{}: its main file holds a malformed generation",
@@ -164,15 +161,7 @@ pub fn fold_private_copy(copy: &Path, realm_id: &RealmId) -> Result<Meta, StoreE
         .map_err(|e| explain_interrupt(copy, e))
         .map_err(|e| classify(copy, e))?;
     conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(copy, suffix);
-        if p.symlink_metadata().is_ok() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the copy closed",
-                p.display()
-            )));
-        }
-    }
+    refuse_leftover_sidecars(copy, "copy")?;
     File::open(copy)
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::io(copy, e))?;

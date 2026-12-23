@@ -75,6 +75,21 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+/// Refuses a store that still has a `-wal`, `-shm` or `-journal` file beside it after its
+/// connection closed; `what` names the closed file in the message.
+pub(crate) fn refuse_leftover_sidecars(path: &Path, what: &str) -> Result<(), StoreError> {
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let p = sidecar(path, suffix);
+        if p.symlink_metadata().is_ok() {
+            return Err(StoreError::Tampered(format!(
+                "{} remains after the {what} closed",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present, are regular files.
 pub(crate) fn check_regular(path: &Path) -> Result<(), StoreError> {
     for (p, required) in [

@@ -1,7 +1,7 @@
 //! A self-contained copy of a store with a fresh data generation (export.snapshot).
 use crate::error::StoreError;
 use crate::meta::{self, Head};
-use crate::open::{sidecar, verify, Store};
+use crate::open::{refuse_leftover_sidecars, sidecar, verify, Store};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
@@ -122,15 +122,7 @@ fn build(
         )));
     }
     dst.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(dest, suffix);
-        if p.exists() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the snapshot closed",
-                p.display()
-            )));
-        }
-    }
+    refuse_leftover_sidecars(dest, "snapshot")?;
     OpenOptions::new()
         .write(true)
         .open(dest)

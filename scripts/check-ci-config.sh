@@ -145,6 +145,12 @@ $triggers"
   grep -Fq 'runner: ubuntu-24.04,' "$sec" || fail "seccomp.yml does not measure on ubuntu-24.04"
   grep -Fq 'sh scripts/seccomp/measure.sh' "$sec" || fail "seccomp.yml does not run scripts/seccomp/measure.sh"
   grep -Fq 'sh scripts/seccomp-profiles.sh drift' "$sec" || fail "seccomp.yml does not run the drift check"
+  # The measurement covers the library crates' own suites too, where each role's code runs in
+  # the test process (paths the binary suites may not reach).
+  for c in nbm-admin nbm-signer nbm-front; do
+    grep -Eq "^for pair in .*:$c( |;)" scripts/seccomp/measure.sh || fail "scripts/seccomp/measure.sh does not measure $c's suites"
+  done
+  grep -Fq 'scripts/seccomp/trace-inproc.bt' scripts/seccomp/measure.sh || fail "scripts/seccomp/measure.sh does not run trace-inproc.bt"
   # shellcheck disable=SC2016
   grep -Fq 'NBM_SECCOMP_DIR="$GITHUB_WORKSPACE/deploy/seccomp" cargo test' "$sec" || fail "seccomp.yml has no enforcing container run"
 else

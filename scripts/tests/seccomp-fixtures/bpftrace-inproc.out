@@ -1,0 +1,10 @@
+Attaching 7 probes...
+ready
+
+
+@af[nbm-in-admin, 1]: 4
+
+@calls[nbm-in-admin, 0]: 120
+@calls[nbm-in-admin, 41]: 4
+@calls[nbm-in-admin, 202]: 30
+@calls[nbm-in-signer, 0]: 8

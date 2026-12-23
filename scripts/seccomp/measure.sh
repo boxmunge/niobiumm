@@ -2,10 +2,12 @@
 # One architecture's seccomp measurement, shared by .github/workflows/seccomp.yml and
 # the arm64 lane so both run the same steps:
 #   native lane:    bpftrace (trace.bt) around the musl test-hooks binary suites;
+#   inproc lane:    bpftrace (trace-inproc.bt) around the musl test-hooks suites of nbm-admin,
+#                   nbm-signer and nbm-front, which run each role's code in the test process;
 #   container lane: the container suite under SCMP_ACT_LOG profiles, read back from auditd.
 # Usage: measure.sh <x86_64|aarch64> <image> <out-dir>. Needs passwordless sudo, docker,
 # bpftrace, auditd, scmp_sys_resolver, cargo-zigbuild (install-zig.sh) and the musl target.
-# Writes <out>/fresh/{native,container}-<arch>.txt, <out>/draft/*.json (profiles generated
+# Writes <out>/fresh/{native,inproc,container}-<arch>.txt, <out>/draft/*.json (profiles generated
 # from the fresh lists alone) and <out>/raw/.
 set -eu
 die() { echo "measure: $*" >&2; exit 1; }
@@ -35,6 +37,32 @@ run_tests() {
     (cd crates/niobiumm && "$exe" < /dev/null) || return 1
   done < "$out/raw/test-exes.txt"
 }
+
+# In-process lane build: each library crate's own suites (unit and integration tests), copied
+# as nbm-in-<role> so trace-inproc.bt attributes the process to that role by its name.
+# nbm-admin's suites drive the admin ops, restore and finalise, exports and the marker poll
+# through the same SharedDir and store code the admin role runs.
+: > "$out/raw/inproc-exes.txt"
+for pair in admin:nbm-admin signer:nbm-signer front:nbm-front; do
+  role=${pair%%:*} crate=${pair#*:}
+  cargo zigbuild --locked -p "$crate" --features test-hooks --target "$triple" --tests \
+    --message-format=json-render-diagnostics > "$out/raw/build-$crate.json"
+  sh scripts/seccomp/test-exes.sh --no-bin "$out/raw/build-$crate.json" "$triple" > "$out/raw/exes-$crate.txt"
+  n=0
+  while IFS= read -r exe; do
+    n=$((n + 1))
+    mkdir -p "$out/raw/inproc/$crate-$n"
+    cp "$exe" "$out/raw/inproc/$crate-$n/nbm-in-$role"
+    echo "$crate $out/raw/inproc/$crate-$n/nbm-in-$role" >> "$out/raw/inproc-exes.txt"
+  done < "$out/raw/exes-$crate.txt"
+done
+run_inproc_tests() {
+  while read -r crate copy; do
+    echo "measure: running $crate's $(basename "$(dirname "$copy")") as $(basename "$copy")"
+    (cd "crates/$crate" && "$copy" < /dev/null) || return 1
+  done < "$out/raw/inproc-exes.txt"
+}
+
 pidfile=$out/raw/bpftrace.pid
 # SIGINT makes bpftrace print its maps and exit; a bounded wait so a stuck trace fails
 # the lane instead of hanging it.
@@ -52,35 +80,51 @@ stop_trace() {
   wait || true
 }
 trap stop_trace EXIT
-# The output files stay the caller's (SC2024); $$ expands in the root shell, which execs bpftrace.
-# shellcheck disable=SC2016,SC2024
-sudo sh -c 'echo $$ > "$1"; exec bpftrace -B line "$2" "$3"' sh "$pidfile" "$repo/scripts/seccomp/trace.bt" "${#bin}" \
-  > "$out/raw/native.bt" 2> "$out/raw/native.bt.err" &
-tries=0
-until grep -qx ready "$out/raw/native.bt" 2> /dev/null; do
-  tries=$((tries + 1))
-  [ "$tries" -le 60 ] || { cat "$out/raw/native.bt.err" >&2; die "bpftrace not ready after 60 s"; }
-  sleep 1
-done
+# start_trace <script> <out-base> [arg...]: bpftrace in the background, writing
+# <out-base>.bt and <out-base>.bt.err; returns once it prints `ready`.
+start_trace() {
+  script=$1 tout=$2
+  shift 2
+  # The output files stay the caller's (SC2024); $$ expands in the root shell, which execs bpftrace.
+  # shellcheck disable=SC2016,SC2024
+  sudo sh -c 'echo $$ > "$1"; s=$2; shift 2; exec bpftrace -B line "$s" "$@"' sh "$pidfile" "$script" "$@" \
+    > "$tout.bt" 2> "$tout.bt.err" &
+  tries=0
+  until grep -qx ready "$tout.bt" 2> /dev/null; do
+    tries=$((tries + 1))
+    [ "$tries" -le 60 ] || { cat "$tout.bt.err" >&2; die "bpftrace not ready after 60 s"; }
+    sleep 1
+  done
+}
+start_trace "$repo/scripts/seccomp/trace.bt" "$out/raw/native" "${#bin}"
 rc=0
 run_tests || rc=$?
 stop_trace
 [ "$rc" -eq 0 ] || die "the binary suites failed under the trace (exit $rc)"
 sh scripts/seccomp/collect.sh native "$out/raw/native.bt" "$arch" "$out/fresh/native-$arch.txt"
 
+start_trace "$repo/scripts/seccomp/trace-inproc.bt" "$out/raw/inproc"
+rc=0
+run_inproc_tests || rc=$?
+stop_trace
+[ "$rc" -eq 0 ] || die "the in-process suites failed under the trace (exit $rc)"
+sh scripts/seccomp/collect.sh inproc "$out/raw/inproc.bt" "$arch" "$out/fresh/inproc-$arch.txt"
+
 # A repo root for the generator holding only this run's lists: the committed lists and
 # test-only.txt may not exist yet (first measurement).
 draft=$out/draft-root
 mkdir -p "$draft/deploy/seccomp/measured"
-if [ -f deploy/seccomp/test-only.txt ]; then cp deploy/seccomp/test-only.txt "$draft/deploy/seccomp/"; else : > "$draft/deploy/seccomp/test-only.txt"; fi
-cp "$out/fresh/native-$arch.txt" "$draft/deploy/seccomp/measured/"
+for f in test-only.txt inproc-only.txt; do
+  if [ -f "deploy/seccomp/$f" ]; then cp "deploy/seccomp/$f" "$draft/deploy/seccomp/"; else : > "$draft/deploy/seccomp/$f"; fi
+done
+cp "$out/fresh/native-$arch.txt" "$out/fresh/inproc-$arch.txt" "$draft/deploy/seccomp/measured/"
 
 # Container lane. The two seccomp:: tests assert enforcement, which log mode does not do.
 lost() { sudo auditctl -s | awk '$1 == "lost" { print $2 }'; }
 sudo auditctl -b 65536 -r 0 > /dev/null
 lost_before=$(lost)
 [ -n "$lost_before" ] || die "auditctl -s reports no lost counter: is auditd running?"
-NBM_SECCOMP_ROOT=$draft sh scripts/seccomp-profiles.sh log "$out/logmode" "$out/fresh/native-$arch.txt"
+NBM_SECCOMP_ROOT=$draft NBM_SECCOMP_ARCHS=$arch sh scripts/seccomp-profiles.sh log "$out/logmode" "$out/fresh/native-$arch.txt"
 # Canaries: a container under a log-everything profile, as a uid the collector drops, before
 # (64198) and after (64199) the suite. Their records prove the SCMP_ACT_LOG -> auditd ->
 # ausearch path works over the whole run (a rotated-away log loses the first canary), so an
@@ -115,5 +159,5 @@ docker version --format '{{range .Server.Components}}{{.Name}} {{.Version}}{{"\n
 
 # Draft profiles from this run's lists alone.
 cp "$out/fresh/container-$arch.txt" "$draft/deploy/seccomp/measured/"
-NBM_SECCOMP_ROOT=$draft sh scripts/seccomp-profiles.sh generate "$out/draft"
+NBM_SECCOMP_ROOT=$draft NBM_SECCOMP_ARCHS=$arch sh scripts/seccomp-profiles.sh generate "$out/draft"
 echo "measure: $arch done; lists in $out/fresh, draft profiles in $out/draft"

@@ -1,0 +1,5 @@
+af admin 1
+sys admin futex
+sys admin read
+sys admin socket
+sys signer read

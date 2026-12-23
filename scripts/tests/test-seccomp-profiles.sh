@@ -66,6 +66,16 @@ out=$(sh "$collect" native "$tmp/argv0.out" x86_64 "$tmp/x.txt" 2>&1) && bad "na
 printf 'Attaching 9 probes...\nready\n' > "$tmp/empty.out"
 sh "$collect" native "$tmp/empty.out" x86_64 "$tmp/x.txt" >/dev/null 2>&1 && bad "native_fails_on_empty_trace: passed" || ok native_fails_on_empty_trace
 
+# --- in-process lane ---
+# trace-inproc.bt keys counts by the nbm-in-<role> process name; collect strips the prefix.
+out=$(sh "$collect" inproc "$fx/bpftrace-inproc.out" x86_64 "$tmp/inproc.txt" 2>&1); rc=$?
+[ "$rc" = 0 ] && cmp -s "$tmp/inproc.txt" "$fx/expected-inproc-x86_64.txt" && ok inproc_attributes_roles_by_name \
+  || bad "inproc_attributes_roles_by_name (rc $rc): $out $(cat "$tmp/inproc.txt" 2>&1)"
+out=$(sh "$collect" inproc "$fx/bpftrace.out" x86_64 "$tmp/x.txt" 2>&1) && bad "inproc_rejects_unprefixed_role: passed" \
+  || case $out in *"unknown role"*) ok inproc_rejects_unprefixed_role ;; *) bad "inproc_rejects_unprefixed_role: $out" ;; esac
+out=$(sh "$collect" native "$fx/bpftrace-inproc.out" x86_64 "$tmp/x.txt" 2>&1) && bad "native_rejects_inproc_names: passed" \
+  || case $out in *"unknown role"*) ok native_rejects_inproc_names ;; *) bad "native_rejects_inproc_names: $out" ;; esac
+
 # --- test executables ---
 exes="$here/../seccomp/test-exes.sh"
 out=$(sh "$exes" "$fx/cargo-build.json" x86_64-unknown-linux-musl 2>&1); rc=$?
@@ -78,6 +88,10 @@ out=$(sh "$exes" --bin "$fx/cargo-build.json" x86_64-unknown-linux-musl 2>&1)
 [ "$out" = /src/target/x86_64-unknown-linux-musl/debug/niobiumm ] && ok test_exes_bin_prints_the_binary || bad "test_exes_bin_prints_the_binary: $out"
 grep -v 'debug/niobiumm"' "$fx/cargo-build.json" > "$tmp/nobin.json"
 sh "$exes" "$tmp/nobin.json" x86_64-unknown-linux-musl >/dev/null 2>&1 && bad "test_exes_requires_the_binary: passed" || ok test_exes_requires_the_binary
+out=$(sh "$exes" --no-bin "$tmp/nobin.json" x86_64-unknown-linux-musl 2>&1); rc=$?
+want="/src/target/x86_64-unknown-linux-musl/debug/deps/roles-e2d222b3ad74e843
+/src/target/x86_64-unknown-linux-musl/debug/deps/niobiumm-e5f5de267d44f1d7"
+[ "$rc" = 0 ] && [ "$out" = "$want" ] && ok test_exes_no_bin_lists_library_tests || bad "test_exes_no_bin_lists_library_tests (rc $rc): $out"
 
 # --- container lane ---
 out=$(sh "$collect" container "$fx/ausearch.raw" x86_64 "$tmp/container.txt" 2>&1); rc=$?
@@ -181,7 +195,9 @@ out=$(gen_in "$tmp/r10" generate "$tmp/g10" 2>&1) && bad "generate_refuses_unlis
 
 # --- in-process lane ---
 # inproc <root> <lines>: writes the root's inproc-x86_64.txt.
+# shellcheck disable=SC2059 # the fixture lines are the format, with \n escapes.
 inproc() { printf "$2" > "$1/deploy/seccomp/measured/inproc-x86_64.txt"; }
+# shellcheck disable=SC2059 # as above.
 review() { printf "$2" >> "$1/deploy/seccomp/inproc-only.txt"; }
 mkroot "$tmp/r11"
 echo 'sys admin rename' >> "$tmp/r11/deploy/seccomp/measured/native-x86_64.txt"

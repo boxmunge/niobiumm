@@ -49,7 +49,6 @@
         "gettid",
         "gettimeofday",
         "listen",
-        "lseek",
         "lstat",
         "mmap",
         "mprotect",

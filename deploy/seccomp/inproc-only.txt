@@ -4,3 +4,32 @@
 #   drop: the test harness or a test fixture makes it, never the role (say which).
 # A banned syscall is never kept. An entry that stops matching such a line fails generation.
 # Format: <keep|drop> <sys|af> <role> <value> # <reason>
+drop sys front chmod # test fixtures set modes by path; front sets its one mode with fchmod on an open file (cache/store_access.rs)
+drop sys front chown # test fixtures set a fixture's group; front changes no ownership
+drop sys front copy_file_range # test fixtures copy files; front copies none
+drop sys front fdatasync # the tests' journal fixtures (nbm-journal is only a dev-dependency of nbm-front)
+drop sys front ioctl # the test harness's terminal check; front's sockets are created non-blocking
+drop sys front lseek # the tests' fixture reads and journal scans; front reads files through bounded reads (Take) and SQLite's pread64
+drop sys front mkdir # test fixtures make directories; front makes none
+drop sys front pipe2 # the test harness spawns child processes; front spawns none
+drop sys front rename # test fixtures write config and registry files, which admin writes in production; stamp tests rename
+drop sys front rmdir # test directory clean-up
+drop sys front symlink # test fixtures plant symbolic links to check that they are refused
+drop sys front utimensat # stamp tests set file times; front only reads them (lstat)
+drop sys front wait4 # the test harness waits for its child processes; front spawns none
+drop sys signer clone # the test harness's threads; the signer runs a current-thread runtime and makes no blocking-pool call (runtime.rs SIGNER)
+drop sys signer copy_file_range # test fixtures copy files; the signer copies none
+drop sys signer exit # thread exit of the test harness's threads; the signer's one thread ends with exit_group
+drop sys signer gettid # the test harness's threads; the signer starts none
+drop sys signer lseek # the tests read files through File::read_to_string; the signer reads with fs::read_to_string and BufReader, which do not seek
+keep sys signer mremap # musl's realloc moves a growing mmapped allocation with mremap; the audit replay and held counts grow buffers (front and admin reach it in the native lane)
+drop sys signer shutdown # the tests' signer clients close their write side; the signer's server never calls shutdown
+drop sys signer symlink # test fixtures plant symbolic links to check that they are refused
+drop sys admin chown # test fixtures set a fixture's group; admin sets groups with fchown on an open descriptor (new_store.rs, to_wal.rs, SharedDir)
+drop sys admin ioctl # the test harness's terminal check; admin's sockets are created non-blocking
+drop sys admin kill # the test harness stops the processes it spawns; admin signals no process
+drop sys admin pipe2 # the test harness spawns child processes; admin spawns none
+drop sys admin rmdir # test directory clean-up; admin removes directories with unlinkat (SharedDir, std's remove_dir_all)
+drop sys admin symlink # test fixtures plant symbolic links to check that they are refused
+drop sys admin utimensat # test fixtures set file times; admin sets none
+drop sys admin wait4 # the test harness waits for its child processes; admin spawns none

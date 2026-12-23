@@ -6,10 +6,11 @@ sys admin accept4
 sys admin arch_prctl
 sys admin bind
 sys admin chmod
-sys admin chown
+sys admin clock_nanosleep
 sys admin clone
 sys admin close
 sys admin connect
+sys admin copy_file_range
 sys admin epoll_create1
 sys admin epoll_ctl
 sys admin epoll_pwait
@@ -43,6 +44,7 @@ sys admin mprotect
 sys admin mremap
 sys admin munmap
 sys admin nanosleep
+sys admin newfstatat
 sys admin open
 sys admin openat
 sys admin poll
@@ -53,6 +55,7 @@ sys admin read
 sys admin readlink
 sys admin recvfrom
 sys admin rename
+sys admin renameat
 sys admin rt_sigaction
 sys admin rt_sigprocmask
 sys admin rt_sigreturn
@@ -95,7 +98,6 @@ sys front getsockname
 sys front getsockopt
 sys front gettid
 sys front listen
-sys front lseek
 sys front lstat
 sys front mmap
 sys front mprotect
@@ -131,14 +133,12 @@ sys signer arch_prctl
 sys signer bind
 sys signer chmod
 sys signer chown
-sys signer clone
 sys signer close
 sys signer connect
 sys signer epoll_create1
 sys signer epoll_ctl
 sys signer epoll_pwait
 sys signer eventfd2
-sys signer exit
 sys signer exit_group
 sys signer fchmod
 sys signer fcntl
@@ -150,10 +150,8 @@ sys signer getdents64
 sys signer getpid
 sys signer getrandom
 sys signer getsockopt
-sys signer gettid
 sys signer ioctl
 sys signer listen
-sys signer lseek
 sys signer lstat
 sys signer mkdir
 sys signer mmap
@@ -162,7 +160,6 @@ sys signer munmap
 sys signer open
 sys signer openat
 sys signer poll
-sys signer prctl
 sys signer read
 sys signer readlink
 sys signer recvfrom

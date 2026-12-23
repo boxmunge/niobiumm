@@ -1,5 +1,4 @@
-sys admin fstatfs
-sys admin openat
+sys admin access
 sys admin openat2
 sys admin readlinkat
 sys admin statx
@@ -7,11 +6,9 @@ sys front fstatfs
 sys front openat
 sys front openat2
 sys front readlinkat
-sys front rt_sigreturn
 sys front statx
 sys signer fstatfs
 sys signer openat2
 sys signer prctl
 sys signer readlinkat
-sys signer rt_sigreturn
 sys signer statx

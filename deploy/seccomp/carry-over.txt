@@ -2,3 +2,5 @@
 # check accepts their absence. Each needs a reason naming the path and why a run can miss it.
 # Format: <sys|af> <role> <value> # <reason>
 sys admin nanosleep # SQLite's busy-wait sleep, reached only when a run happens to contend on a store lock
+sys front access # SQLite's unix VFS calls access() when it cannot create a store's -journal or -wal (EACCES); a run reaches it only when a sidecar's permissions refuse front
+sys signer prctl # runc's Go runtime names new anonymous mappings with prctl(PR_SET_VMA) between loading the filter and the exec, only when it maps memory there, so a container run can miss it

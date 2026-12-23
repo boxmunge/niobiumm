@@ -51,6 +51,10 @@ pub enum Deny {
     Refused(Refusal, String),
     RoleInvalid,
     InviteGone,
+    /// The realm, or this admin, has as many pending invitations as it may.
+    InvitesFull,
+    /// This admin made invitations faster than the page allows; retry after the seconds.
+    Throttled(u64),
     /// The admin socket has an open intent for the realm.
     AdminBusy,
 }
@@ -274,6 +278,8 @@ pub fn refusal(realm: &RealmCtx, deny: Deny) -> Response {
                 .into_response(StatusCode::BAD_REQUEST)
         }
         Deny::InviteGone => (PageCode::InviteGone, StatusCode::CONFLICT, None),
+        Deny::InvitesFull => (PageCode::InvitesFull, StatusCode::CONFLICT, None),
+        Deny::Throttled(retry_after) => return api::throttled(retry_after),
         Deny::AdminBusy => {
             let mut resp =
                 ApiError::of(PageCode::AdminBusy).into_response(StatusCode::SERVICE_UNAVAILABLE);

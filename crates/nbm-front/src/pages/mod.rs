@@ -21,7 +21,7 @@ use crate::oidc::authorize::params::Broken;
 pub use crate::oidc::end_session::page::EndSessionView;
 pub use account::{AccountTokens, AccountView, AppLink, PasskeyView};
 pub use activity::ActivityLine;
-pub use admin_body::{AdminMemberView, AdminTokens, AdminView};
+pub use admin_body::{AdminMemberView, AdminPaging, AdminTokens, AdminView};
 use axum::http::header::{CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};

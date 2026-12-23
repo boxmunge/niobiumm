@@ -6,6 +6,10 @@ mod page;
 mod reinvite;
 pub mod write;
 
+pub(crate) use page::SEARCH_MAX;
+#[cfg(test)]
+pub(crate) use page::PAGE_ROWS;
+
 use crate::http::state::AppState;
 use axum::routing::{get, post};
 use axum::Router;

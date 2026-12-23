@@ -249,3 +249,59 @@ async fn admin_get_writes_no_audit_or_journal() {
     }
     assert_eq!(written(&front), before);
 }
+
+/// Rows of the members table on a page.
+fn member_rows(html: &str) -> usize {
+    html.matches("href=\"/r/shop/admin/members/").count()
+}
+
+/// The `href` of the link labelled `label`, unescaped.
+fn link_to(html: &str, label: &str) -> Option<String> {
+    let (before, _) = html.split_once(&format!("\">{label}</a>"))?;
+    let (_, href) = before.rsplit_once("href=\"")?;
+    Some(unescape(href))
+}
+
+#[tokio::test]
+async fn admin_page_lists_members_and_invites_a_page_at_a_time() {
+    let front = Front::new();
+    let mut b = signed_in_as(&front, &user(1), true, 0).await;
+    for n in 2..=70u8 {
+        let name = if n % 10 == 0 { format!("Zed {n}") } else { format!("Member {n}") };
+        seed(&front, &user(n), &name, false, 0);
+    }
+    for _ in 0..55 {
+        make_invite(&front, &mut b).await;
+    }
+    let (status, first, _) = b.get(ADMIN).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(member_rows(&first), 50);
+    assert_eq!(first.matches("data-action=\"revoke\"").count(), 50);
+    assert!(!first.contains("Back to the start"));
+    let next = link_to(&first, "More members").expect("a next page of members");
+    let (_, second, _) = b.get(&next).await;
+    assert_eq!(member_rows(&second), 20);
+    assert!(link_to(&second, "More members").is_none());
+    assert_eq!(link_to(&second, "Back to the start").as_deref(), Some(ADMIN));
+    let more = link_to(&first, "More invitations").expect("a next page of invitations");
+    let (_, invites, _) = b.get(&more).await;
+    assert_eq!(invites.matches("data-action=\"revoke\"").count(), 5);
+    // A search narrows the members, and its next page keeps it.
+    let (_, found, _) = b.get(&format!("{ADMIN}?q=zed")).await;
+    assert_eq!(member_rows(&found), 7);
+    assert!(found.contains("value=\"zed\""));
+    let (_, none, _) = b.get(&format!("{ADMIN}?q=nobody")).await;
+    assert_eq!(member_rows(&none), 0);
+    assert!(none.contains("No member&#39;s name matches that search."), "{none}");
+    // A malformed or repeated window is refused.
+    for q in ["after=nonsense", "q=a&q=b", "page=2", &format!("q={}", "a".repeat(65))] {
+        let (status, _, _) = b.get(&format!("{ADMIN}?{q}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
+    }
+}
+
+async fn make_invite(front: &Front, b: &mut crate::ceremony::harness::Browser) {
+    let req = json!({"roles": [], "realm_admin": false, "name_hint": null});
+    let (status, v, _) = act(front, b, "/r/shop/admin/invites", req).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+}

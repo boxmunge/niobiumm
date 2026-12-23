@@ -306,3 +306,69 @@ async fn send(b: &crate::ceremony::harness::Browser, path: &str, req: &Value) ->
     let got = resp.status().as_u16();
     (got, serde_json::from_str(&body(resp).await).unwrap())
 }
+
+/// Adds `n` pending invites made by `by` at `created`, expiring at `expires`, with ids from
+/// `first`.
+fn invites_by(front: &Front, by: &str, n: u32, first: u32, created: i64, expires: i64) {
+    front.sql(&format!(
+        "WITH RECURSIVE k(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM k WHERE i + 1 < {n}) \
+         INSERT INTO invites (invite_id, token_hash, roles, realm_admin, name_hint, \
+         for_user_id, created_by, created_at, expires_at) \
+         SELECT printf('inv_01jf7%021d', i + {first}), randomblob(32), '[]', 0, NULL, NULL, \
+         '{by}', {created}, {expires} FROM k"
+    ));
+}
+
+fn invite_req() -> Value {
+    json!({"roles": [], "realm_admin": false, "name_hint": null})
+}
+
+#[tokio::test]
+async fn page_invites_are_paced_per_admin() {
+    let front = Front::new();
+    let a = user(1);
+    let mut b = signed_in_as(&front, &a, true, 0).await;
+    let now = front.clock.now();
+    let by = format!("admin_page:{a}");
+    // One just outside the window and 59 inside it: one more is allowed, then none.
+    invites_by(&front, &by, 1, 0, now - 600, now + 1_000);
+    invites_by(&front, &by, 59, 1, now - 10, now + 1_000);
+    make(&front, &mut b, invite_req()).await;
+    let before = written(&front);
+    let (status, v, headers) = act(&front, &mut b, INVITES, invite_req()).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"]["code"], "throttled");
+    assert_eq!(headers["retry-after"], "590");
+    assert_eq!(written(&front), before);
+    // Another admin is not held back by the first one's pace.
+    let other = user(2);
+    let mut c = signed_in_as(&front, &other, true, 0).await;
+    make(&front, &mut c, invite_req()).await;
+}
+
+#[tokio::test]
+async fn pending_page_invites_are_capped_per_admin_and_per_realm() {
+    let front = Front::new();
+    let a = user(1);
+    let mut b = signed_in_as(&front, &a, true, 0).await;
+    let now = front.clock.now();
+    let old = now - 10_000;
+    // Expired, used or socket-made invites do not count.
+    invites_by(&front, &format!("admin_page:{a}"), 300, 0, old, now);
+    invites_by(&front, "socket", 1_000, 1_000, old, now + 1_000);
+    invites_by(&front, &format!("admin_page:{a}"), 249, 3_000, old, now + 1_000);
+    make(&front, &mut b, invite_req()).await;
+    let (status, v, _) = act(&front, &mut b, INVITES, invite_req()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "invites_full");
+    // A revoked one frees a place.
+    front.sql("UPDATE invites SET voided_at = 1 WHERE invite_id = printf('inv_01jf7%021d', 3000)");
+    make(&front, &mut b, invite_req()).await;
+    // The realm's cap counts every admin's page invites.
+    let other = user(2);
+    let mut c = signed_in_as(&front, &other, true, 0).await;
+    invites_by(&front, &format!("admin_page:{}", user(3)), 750, 5_000, old, now + 1_000);
+    let (status, v, _) = act(&front, &mut c, INVITES, invite_req()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    assert_eq!(v["error"]["code"], "invites_full");
+}

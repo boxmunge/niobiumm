@@ -40,6 +40,7 @@ pub enum PageCode {
     NoSuchMember,
     RoleInvalid,
     InviteGone,
+    InvitesFull,
     /// 503, retryable: an admin socket intent is open for the realm.
     AdminBusy,
 }
@@ -83,6 +84,10 @@ impl PageCode {
                 Msg::AdminRefusedRoleInvalidFix,
             ),
             InviteGone => (Msg::AdminRefusedInviteGone, Msg::AdminRefusedInviteGoneFix),
+            InvitesFull => (
+                Msg::AdminRefusedInvitesFull,
+                Msg::AdminRefusedInvitesFullFix,
+            ),
             AdminBusy => (Msg::AdminRefusedAdminBusy, Msg::AdminRefusedAdminBusyFix),
         }
     }

@@ -209,7 +209,8 @@ async fn start_up_creates_the_marker_directory() {
 }
 
 /// A fresh mount root has no `data/realms/` (prepare-mounts creates only `data`): start-up
-/// creates it at mode 2770, so the first `realm.apply` can create its store there.
+/// creates it at mode 3770, so the first `realm.apply` can create its store there and nobody
+/// else can remove or replace a store in it. `data/` gains the sticky bit too.
 #[tokio::test]
 async fn start_up_creates_the_store_directory() {
     use std::os::unix::fs::PermissionsExt;
@@ -220,7 +221,49 @@ async fn start_up_creates_the_store_directory() {
     let _admin = nbm_admin::Server::bind(cfg).await.unwrap();
     let m = std::fs::metadata(env.lib("data/realms")).unwrap();
     assert!(m.is_dir());
-    assert_eq!(m.permissions().mode() & 0o7777, 0o2770);
+    assert_eq!(m.permissions().mode() & 0o7777, 0o3770);
+    let data = std::fs::metadata(env.lib("data")).unwrap();
+    assert_eq!(data.permissions().mode() & 0o1000, 0o1000);
+}
+
+/// A start-up that ended before admin was serving makes the next one bind first and finish
+/// its work on the stores afterwards; a start-up that finishes leaves no note.
+#[tokio::test]
+async fn after_an_unfinished_start_up_admin_serves_first() {
+    let env = Env::new();
+    let note = env.root.join("run/niobiumm/admin/starting");
+    std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+    std::fs::write(&note, b"").unwrap();
+    let _signer = env.start_signer().await;
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    let admin = nbm_admin::Server::bind(cfg).await.unwrap();
+    assert!(admin.recovery().recovered.is_empty());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while note.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "start-up work never finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    drop(admin);
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    let _again = nbm_admin::Server::bind(cfg).await.unwrap();
+    assert!(!note.exists());
+}
+
+/// An existing store directory keeps its mode and gains the sticky bit.
+#[tokio::test]
+async fn start_up_gives_an_existing_store_directory_the_sticky_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let dir = env.lib("data/realms");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2770)).unwrap();
+    let _signer = env.start_signer().await;
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    let _admin = nbm_admin::Server::bind(cfg).await.unwrap();
+    let m = std::fs::metadata(&dir).unwrap();
+    assert_eq!(m.permissions().mode() & 0o7777, 0o3770);
 }
 
 /// A file where the marker directory belongs stops admin before it serves.

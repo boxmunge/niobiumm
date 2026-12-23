@@ -1,0 +1,174 @@
+//! The settings every `admin` connection to a store gets before it reads a table. The store,
+//! its `-wal` and its `-shm` are written by `front`, so each setting bounds what those bytes
+//! can make `admin` do:
+//!
+//! - defensive mode, `trusted_schema` off and `cell_size_check` on, as for every connection;
+//! - triggers and views are switched off: the store schema has neither, so nothing in the
+//!   file can attach SQL to `admin`'s statements;
+//! - the main file is never memory-mapped (`mmap_size` 0), and sorts and sub-journals stay in
+//!   memory;
+//! - no value read may be over [`ADMIN_LENGTH_LIMIT`];
+//! - no statement may run for longer than [`ADMIN_STATEMENT_LIMIT`]: past it, SQLite stops the
+//!   statement and the caller gets an error naming the limit.
+use crate::error::StoreError;
+use rusqlite::config::DbConfig;
+use rusqlite::limits::Limit;
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
+use rusqlite::Connection;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
+
+/// The largest value, in bytes, `admin` reads from a store.
+pub(crate) const ADMIN_LENGTH_LIMIT: i32 = 1 << 20;
+
+/// The longest one statement on an `admin` connection may run, waits for a lock included.
+/// An honest statement on a store of any supported size ends well within it.
+pub const ADMIN_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
+
+/// How many virtual-machine steps pass between two checks of the statement's deadline.
+const CHECK_EVERY: i32 = 10_000;
+
+static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn limit_ms(limit: Duration) -> u64 {
+    u64::try_from(limit.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Applies every setting in the module doc to `conn`. None of them reads the file.
+///
+/// # Errors
+/// `Sqlite` when a setting can't be applied.
+pub(crate) fn harden(conn: &mut Connection) -> Result<(), StoreError> {
+    harden_with(conn, ADMIN_STATEMENT_LIMIT)
+}
+
+pub(crate) fn harden_with(conn: &mut Connection, limit: Duration) -> Result<(), StoreError> {
+    settings(conn).map_err(|e| StoreError::sqlite(conn, e))?;
+    bound_statements(conn, limit).map_err(|e| StoreError::sqlite(conn, e))
+}
+
+fn settings(conn: &Connection) -> rusqlite::Result<()> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_VIEW, false)?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    conn.pragma_update(None, "cell_size_check", true)?;
+    conn.pragma_update(None, "mmap_size", 0)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, ADMIN_LENGTH_LIMIT)?;
+    Ok(())
+}
+
+/// Each statement start sets a deadline `limit` away; the progress handler stops the
+/// statement once it has passed.
+fn bound_statements(conn: &mut Connection, limit: Duration) -> rusqlite::Result<()> {
+    let deadline = Arc::new(AtomicU64::new(u64::MAX));
+    let (set, check) = (Arc::clone(&deadline), deadline);
+    let span = limit_ms(limit);
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_STMT,
+        Some(move |e: TraceEvent<'_>| {
+            if let TraceEvent::Stmt(..) = e {
+                set.store(now_ms().saturating_add(span), Ordering::Relaxed);
+            }
+        }),
+    )?;
+    conn.progress_handler(
+        CHECK_EVERY,
+        Some(move || now_ms() > check.load(Ordering::Relaxed)),
+    )
+}
+
+/// Turns SQLite's "interrupted" (the statement ran past its limit) into an error that says
+/// so; every other error passes through.
+pub(crate) fn explain_interrupt(path: &Path, e: StoreError) -> StoreError {
+    match e {
+        StoreError::Sqlite {
+            source: rusqlite::Error::SqliteFailure(f, _),
+            ..
+        } if f.code == rusqlite::ErrorCode::OperationInterrupted => StoreError::io(
+            path,
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "a statement on the store ran for more than {} s and was stopped",
+                    ADMIN_STATEMENT_LIMIT.as_secs()
+                ),
+            ),
+        ),
+        e => e,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
+    use super::*;
+
+    fn hardened(limit: Duration) -> Connection {
+        let mut c = Connection::open_in_memory().unwrap();
+        harden_with(&mut c, limit).unwrap();
+        c
+    }
+
+    #[test]
+    fn a_statement_that_runs_past_its_limit_is_stopped() {
+        let c = hardened(Duration::from_millis(200));
+        let started = Instant::now();
+        let r: rusqlite::Result<i64> = c.query_row(
+            "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
+             SELECT count(*) FROM n",
+            [],
+            |r| r.get(0),
+        );
+        let e = r.unwrap_err();
+        assert_eq!(
+            e.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        // The next statement gets its own time.
+        let one: i64 = c.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(one, 1);
+    }
+
+    #[test]
+    fn triggers_and_views_do_not_run() {
+        let c = hardened(ADMIN_STATEMENT_LIMIT);
+        c.execute_batch(
+            "CREATE TABLE t (x INTEGER); CREATE TABLE seen (x INTEGER);
+             CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO seen VALUES (1); END;
+             CREATE VIEW v AS SELECT x FROM t;
+             INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        let seen: i64 = c
+            .query_row("SELECT count(*) FROM seen", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seen, 0);
+        assert!(c
+            .query_row("SELECT x FROM v", [], |r| r.get::<_, i64>(0))
+            .is_err());
+    }
+
+    #[test]
+    fn the_main_file_is_not_mapped_and_long_values_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Connection::open(d.path().join("s.sqlite")).unwrap();
+        harden(&mut c).unwrap();
+        let mmap: i64 = c.query_row("PRAGMA mmap_size", [], |r| r.get(0)).unwrap();
+        assert_eq!(mmap, 0);
+        let r: rusqlite::Result<i64> = c.query_row(
+            "SELECT length(zeroblob(?1))",
+            [ADMIN_LENGTH_LIMIT + 1],
+            |r| r.get(0),
+        );
+        assert!(r.is_err());
+    }
+}

@@ -28,7 +28,7 @@ for p in var var/lib var/lib/niobiumm run run/niobiumm etc etc/niobiumm; do
     install -d -o 0 -g 0 -m 0755 "$root/$p"
 done
 
-mk 64103 64100 2770 var/lib/niobiumm/data
+mk 64103 64100 3770 var/lib/niobiumm/data
 mk 64103 64100 2750 var/lib/niobiumm/config
 mk 64103 64100 2750 var/lib/niobiumm/witness
 mk 64103 64103 0700 var/lib/niobiumm/journal

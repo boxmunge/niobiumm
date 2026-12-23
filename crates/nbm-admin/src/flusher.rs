@@ -105,7 +105,8 @@ struct Scan {
 /// Lists up to [`MAX_PER_POLL`] entries of the marker directory through a checked handle
 /// (see [`SharedDir`]), and removes those that name no known realm: a missing directory is
 /// an empty one. When more entries are there than were listed, each known realm's marker is
-/// also looked up by name, so other entries never delay a known realm's flush.
+/// also looked up by name, so other entries never delay a known realm's flush; a lookup that
+/// fails is reported with the entries that could not be removed.
 fn scan(
     paths: &crate::paths::Paths,
     known: &std::collections::BTreeSet<RealmId>,
@@ -129,8 +130,12 @@ fn scan(
     if scan.more {
         for id in known.difference(&found) {
             let name = CString::new(id.to_string()).map_err(std::io::Error::other)?;
-            if d.contains(&name)? {
-                see(known, &d, &name, &mut scan);
+            // A lookup that fails is retried at the next poll; the realms found so far are
+            // still flushed.
+            match d.contains(&name) {
+                Ok(true) => see(known, &d, &name, &mut scan),
+                Ok(false) => {}
+                Err(e) => scan.failed.push((id.to_string(), e)),
             }
         }
     }
@@ -173,7 +178,7 @@ pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
     for (name, e) in &scan.failed {
         if log.should_log(name, now) == Logged::Name {
             eprintln!(
-                "admin: cannot delete the marker {name} in {}: {e}",
+                "admin: cannot look up or delete the marker {name} in {}: {e}",
                 dir.display()
             );
         }

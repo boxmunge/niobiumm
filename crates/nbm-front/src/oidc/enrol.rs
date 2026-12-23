@@ -384,11 +384,12 @@ async fn create(
 }
 
 /// Inside the transaction: what the enrolment was decided from still holds under the
-/// configuration the store has committed. When `admin` committed another revision meanwhile,
-/// it is judged again, once, against that configuration (read from its file, which must be
-/// that revision): the client entry (its secrets and enrolment settings) and each role the
-/// enrolment names (still active, and the same role) must be unchanged. A change elsewhere in
-/// the configuration (the brand, another client) lets it through.
+/// configuration the store has committed. It is judged again against that configuration (read
+/// from its file, which must be the store's revision) whatever the revision, since some
+/// commits (a secret rotation) change a client without a new revision: the client entry (its
+/// secrets and enrolment settings) and each role the enrolment names (still active, and the
+/// same role) must be unchanged. A change elsewhere in the configuration (the brand, another
+/// client) lets it through.
 ///
 /// # Errors
 /// `Refused` (`realm_not_ready`, retry) when it no longer holds or the file is not the store's
@@ -402,9 +403,6 @@ fn still_allowed(
     roles: &[RoleName],
 ) -> Result<(), StoreError> {
     let current = nbm_store::config_copy::revision(tx)?;
-    if current == decided.realm.revision {
-        return Ok(());
-    }
     let retry = |why: String| {
         StoreError::Refused(NbmError::new(
             ErrorCode::RealmNotReady,
@@ -439,7 +437,7 @@ fn still_allowed(
     });
     if client(&now) != client(decided) || !same_roles {
         return Err(retry(format!(
-            "the client or its enrolment roles changed in configuration revision {current} while this request was in flight"
+            "the client or its enrolment roles changed at configuration revision {current} while this request was in flight"
         )));
     }
     Ok(())

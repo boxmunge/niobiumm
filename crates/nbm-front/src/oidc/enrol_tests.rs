@@ -614,3 +614,26 @@ async fn enrol_refused_when_the_revision_changes_its_client_or_roles() {
     let err = judged_again(&front, decided, id).await.unwrap_err();
     assert_eq!(err.code, nbm_types::ErrorCode::RealmNotReady);
 }
+
+/// A commit that changes the client without a new revision (a secret rotation) still refuses
+/// an enrolment decided before it, for a retry under the new secret.
+#[tokio::test]
+async fn enrol_refused_when_its_client_secret_rotated_at_the_same_revision() {
+    let front = Front::new();
+    with_roles(&front);
+    let (id, _) = enrolling(&front, "shop-app", &["member"], false);
+    let decided = front.config();
+    edit(&front, |cfg| {
+        let c = cfg.clients.iter_mut().find(|c| c.client_id == id).unwrap();
+        c.prev_secret_hash = None;
+        c.secret_hash = Some(nbm_types::Sha256Hex::from_bytes(
+            &Sha256::digest(b"new").into(),
+        ));
+        c.secrets_invalidated = true;
+    });
+    assert_eq!(front.config().realm.revision, decided.realm.revision);
+    let err = judged_again(&front, decided, id).await.unwrap_err();
+    assert_eq!(err.code, nbm_types::ErrorCode::RealmNotReady);
+    // Under the configuration in force it goes through.
+    judged_again(&front, front.config(), id).await.unwrap();
+}

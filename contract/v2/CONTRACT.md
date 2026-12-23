@@ -1200,7 +1200,7 @@ Wherever this contract lists realm states (`realm.status`, `realm.list`, `health
    Proceed only with the owner's explicit consent if any of these happens:
    - `journal_pending` is `null` for that realm, because it is not ready, its store is damaged or it is `store_too_new`, or it is above 0;
    - `journal.export` reports that realm with a `flush` other than `"done"`, or lists it in `not_copied`;
-   - `journal.export` is refused.
+   - `journal.export` is refused and `journal_pending` is not 0 for that realm. A refused export with `journal_pending` 0 needs no consent: nothing is waiting to be journaled.
 
    Staged changes may then never reach the journal. `restore.finalise` reports the gap and needs `accept_journal_gap` (§6.20).
 2. Stop all three containers.

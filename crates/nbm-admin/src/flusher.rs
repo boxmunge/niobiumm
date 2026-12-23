@@ -145,6 +145,8 @@ pub fn spawn_flusher(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
+            let paths = ctx.paths.clone();
+            ctx.pool.run(move || crate::space::poll(&paths)).await;
             poll_markers(&ctx, &mut log).await;
         }
     })

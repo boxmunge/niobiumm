@@ -21,6 +21,7 @@ test-hooks = ["nbm-journal/test-hooks", "nbm-store/test-hooks", "nbm-types/test-
 base64.workspace = true
 getrandom.workspace = true
 rusqlite.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

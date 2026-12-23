@@ -439,6 +439,8 @@ Every revocation (disabling or reinviting a member included) also moves the jour
 
 **Journal quota.** Each realm journal has a quota (1 GiB). Past it, `admin` keeps `witness/<realm_id>.journal-full`, and while that marker exists `front` refuses changes that grant access. `front` also refuses them while the realm's outbox holds 2,048 rows or more. Changes that remove access are always staged, and `admin` journals every staged row and every op whatever the journal's size, so `member.disable` and the other revocations always work. Health warns from three quarters of the quota.
 
+**Journal space.** `admin` checks the free space of the journal and witness filesystems every 2 seconds and before every journal commit. Under 1 GiB on either (or when it can't be measured) it keeps `witness/journal-space-low`, and while that marker exists `front` refuses changes that grant access in every realm, exactly as for a realm over its quota. Health reports the instance warning `journal_space_low`. Changes that remove access, and every admin op, still go through. To keep room for them when something else fills the filesystem, `admin` holds `journal/space-reserve`, 64 MiB of zeros: it deletes the file once free space is under 64 MiB, and writes it again once free space is back above 1 GiB plus 64 MiB. The operator's remedy is to free space on that filesystem, or grow it. Grants resume on `admin`'s next check, within seconds, with no restart and no op.
+
 **Refused staged events** are discarded (deleted in step 7), recorded by the `admin`-origin `journal.refused` entry, and reported in `health` as the realm warning `journal_refused`. They **never** take the realm offline.
 
 **When `admin` flushes:**

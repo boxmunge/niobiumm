@@ -31,7 +31,8 @@
         "properties": {
           "code": {
             "enum": [
-              "unknown_store"
+              "unknown_store",
+              "journal_space_low"
             ]
           },
           "message": {

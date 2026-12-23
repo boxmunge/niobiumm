@@ -119,6 +119,27 @@ pub fn journal_full(witness_dir: &Path, realm_id: &RealmId) -> Result<bool, Witn
     }
 }
 
+/// `witness/journal-space-low`: present while the journal or witness filesystem has less free
+/// space than `admin`'s floor. `admin` creates and removes it; while it exists `front` refuses
+/// changes that grant access in every realm, and still stages every change that removes it.
+#[must_use]
+pub fn witness_space_low_path(witness_dir: &Path) -> PathBuf {
+    witness_dir.join("journal-space-low")
+}
+
+/// Whether the space-low marker exists.
+///
+/// # Errors
+/// Any I/O failure other than the file being absent.
+pub fn space_low(witness_dir: &Path) -> Result<bool, WitnessError> {
+    let path = witness_space_low_path(witness_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(WitnessError::Io { path, source }),
+    }
+}
+
 /// The `op` of a plain outbox flush's intent. Rolling one forward only moves the journal head
 /// and deletes staged rows, so it never races a member change.
 pub const FLUSH_INTENT_OP: &str = "flush";

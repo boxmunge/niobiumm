@@ -24,6 +24,7 @@ pub mod recover;
 mod registry;
 mod secret;
 pub mod server;
+pub mod space;
 pub mod state;
 pub mod tick;
 mod tick_keys;

@@ -15,12 +15,15 @@ bad() { echo "FAIL - $1"; fail=1; }
 NBM_SYS_RESOLVER="sh $fx/resolver/resolve.sh"
 export NBM_SYS_RESOLVER
 
-# A fixture repo root for the generator: measured lists, test-only.txt, compose.yaml.
+# A fixture repo root for the generator: measured lists, test-only.txt, inproc-only.txt,
+# carry-over.txt, compose.yaml.
 mkroot() {
   rm -rf "$1"
   mkdir -p "$1/deploy/seccomp/measured"
   cp "$fx"/measured/*.txt "$1/deploy/seccomp/measured/"
   cp "$fx/test-only.txt" "$1/deploy/seccomp/test-only.txt"
+  cp "$fx/inproc-only.txt" "$1/deploy/seccomp/inproc-only.txt"
+  cp "$fx/carry-over.txt" "$1/deploy/seccomp/carry-over.txt"
   cp "$fx/compose.yaml" "$1/deploy/compose.yaml"
 }
 gen_in() { r=$1; shift; NBM_SECCOMP_ROOT="$r" sh "$gen" "$@"; }
@@ -132,12 +135,82 @@ gen_in "$tmp/r1" log "$tmp/logmode" "$fx/measured/native-x86_64.txt" \
   && grep -q '"defaultAction": "SCMP_ACT_LOG",' "$tmp/logmode/front.json" && ! grep -q defaultErrnoRet "$tmp/logmode/front.json" \
   && ok log_mode_default_is_log || bad log_mode_default_is_log
 
-mkdir -p "$tmp/fresh1" "$tmp/fresh2"
-{ cat "$fx/measured/native-x86_64.txt"; echo 'sys front newcall'; } > "$tmp/fresh1/native-x86_64.txt"
+mkdir -p "$tmp/fresh1" "$tmp/fresh2" "$tmp/fresh3" "$tmp/fresh4"
+cp "$fx"/measured/*.txt "$tmp/fresh1/"
+echo 'sys front newcall' >> "$tmp/fresh1/native-x86_64.txt"
 out=$(gen_in "$tmp/r1" drift "$tmp/fresh1" 2>&1) && bad "drift_detects_new_line: passed" \
   || case $out in *"drift: native-x86_64.txt: sys front newcall"*) ok drift_detects_new_line ;; *) bad "drift_detects_new_line: $out" ;; esac
-head -n 3 "$fx/measured/native-x86_64.txt" > "$tmp/fresh2/native-x86_64.txt"
-gen_in "$tmp/r1" drift "$tmp/fresh2" >/dev/null 2>&1 && ok drift_passes_on_subset || bad drift_passes_on_subset
+cp "$fx"/measured/*.txt "$tmp/fresh2/"
+gen_in "$tmp/r1" drift "$tmp/fresh2" > /dev/null 2>&1 && ok drift_passes_on_equal_lists || bad drift_passes_on_equal_lists
+# The other direction: a committed line no measurement produced fails, unless it is carried.
+cp "$fx"/measured/*.txt "$tmp/fresh3/"
+grep -v '^sys front epoll_wait$' "$fx/measured/native-x86_64.txt" > "$tmp/fresh3/native-x86_64.txt"
+out=$(gen_in "$tmp/r1" drift "$tmp/fresh3" 2>&1) && bad "drift_detects_committed_only_line: passed" \
+  || case $out in *"drift: native-x86_64.txt: sys front epoll_wait (committed, not measured"*) ok drift_detects_committed_only_line ;; *) bad "drift_detects_committed_only_line: $out" ;; esac
+mkroot "$tmp/r6"
+echo 'sys front epoll_wait # example: reached only under load' >> "$tmp/r6/deploy/seccomp/carry-over.txt"
+gen_in "$tmp/r6" drift "$tmp/fresh3" > /dev/null 2>&1 && ok drift_honours_carry_over || bad "drift_honours_carry_over: $(gen_in "$tmp/r6" drift "$tmp/fresh3" 2>&1)"
+cp "$fx/measured/native-x86_64.txt" "$tmp/fresh4/"
+out=$(gen_in "$tmp/r1" drift "$tmp/fresh4" 2>&1) && bad "drift_detects_unmeasured_committed_list: passed" \
+  || case $out in *"drift: container-x86_64.txt: committed, but this measurement wrote no such list"*) ok drift_detects_unmeasured_committed_list ;; *) bad "drift_detects_unmeasured_committed_list: $out" ;; esac
+mkroot "$tmp/r7"
+gen_in "$tmp/r7" generate > /dev/null 2>&1
+echo 'sys front nosuchline # example' >> "$tmp/r7/deploy/seccomp/carry-over.txt"
+out=$(gen_in "$tmp/r7" check 2>&1) && bad "check_detects_stale_carry_over: passed" \
+  || case $out in *"names lines no committed list has: sys front nosuchline"*) ok check_detects_stale_carry_over ;; *) bad "check_detects_stale_carry_over: $out" ;; esac
+
+# --- *at forms, architectures, socket families ---
+mkroot "$tmp/r8"
+printf 'sys admin rename\nsys admin stat\nsys admin open\n' >> "$tmp/r8/deploy/seccomp/measured/native-x86_64.txt"
+if gen_in "$tmp/r8" generate "$tmp/g8" > /dev/null 2>&1; then
+  miss=''
+  for n in renameat renameat2 newfstatat openat rename stat open; do grep -q "\"$n\"" "$tmp/g8/admin.json" || miss="$miss $n"; done
+  grep -q '"renameat"' "$tmp/g8/front.json" && miss="$miss (front gained renameat)"
+  [ -z "$miss" ] && ok generate_adds_at_forms || bad "generate_adds_at_forms: missing$miss"
+else bad "generate_adds_at_forms: generate failed"; fi
+gen_in "$tmp/r8" log "$tmp/log8" "$tmp/r8/deploy/seccomp/measured/native-x86_64.txt" \
+  && ! grep -q '"renameat"' "$tmp/log8/admin.json" && ok log_mode_adds_no_at_forms || bad log_mode_adds_no_at_forms
+mkroot "$tmp/r9"
+cp "$fx/measured/native-x86_64.txt" "$tmp/r9/deploy/seccomp/measured/native-aarch64.txt"
+out=$(gen_in "$tmp/r9" generate "$tmp/g9" 2>&1) && bad "generate_refuses_unmeasured_arch: passed" \
+  || case $out in *"aarch64 is not a measured architecture"*) ok generate_refuses_unmeasured_arch ;; *) bad "generate_refuses_unmeasured_arch: $out" ;; esac
+mkroot "$tmp/r10"
+echo 'af signer 2' >> "$tmp/r10/deploy/seccomp/measured/native-x86_64.txt"
+out=$(gen_in "$tmp/r10" generate "$tmp/g10" 2>&1) && bad "generate_refuses_unlisted_family: passed" \
+  || case $out in *"socket family 2 measured for signer is not on its allowed list"*) ok generate_refuses_unlisted_family ;; *) bad "generate_refuses_unlisted_family: $out" ;; esac
+
+# --- in-process lane ---
+# inproc <root> <lines>: writes the root's inproc-x86_64.txt.
+inproc() { printf "$2" > "$1/deploy/seccomp/measured/inproc-x86_64.txt"; }
+review() { printf "$2" >> "$1/deploy/seccomp/inproc-only.txt"; }
+mkroot "$tmp/r11"
+echo 'sys admin rename' >> "$tmp/r11/deploy/seccomp/measured/native-x86_64.txt"
+inproc "$tmp/r11" 'sys admin read\nsys admin renameat\naf admin 1\n'
+gen_in "$tmp/r11" generate "$tmp/g11" > /dev/null 2>&1 && ok inproc_line_already_allowed_needs_no_review \
+  || bad "inproc_line_already_allowed_needs_no_review: $(gen_in "$tmp/r11" generate "$tmp/g11" 2>&1)"
+inproc "$tmp/r11" 'sys admin symlink\naf admin 2\n'
+out=$(gen_in "$tmp/r11" generate "$tmp/g11" 2>&1) && bad "inproc_unreviewed_line_fails: passed" \
+  || case $out in *"no binary lane reaches"*"sys admin symlink"*"af admin 2"*) ok inproc_unreviewed_line_fails ;; *) bad "inproc_unreviewed_line_fails: $out" ;; esac
+mkroot "$tmp/r12"
+inproc "$tmp/r12" 'sys admin fsync\nsys admin symlink\nsys admin mknodat\naf admin 2\nsys admin chmod\n'
+review "$tmp/r12" 'keep sys admin fsync # example call site\ndrop sys admin symlink # example fixture\ndrop sys admin mknodat # example fixture\ndrop af admin 2 # example fixture\nkeep sys admin chmod # example call site\n'
+if gen_in "$tmp/r12" generate "$tmp/g12" > /dev/null 2>&1; then
+  grep -q '"fsync"' "$tmp/g12/admin.json" && grep -q '"fchmodat"' "$tmp/g12/admin.json" && ! grep -q '"symlink"' "$tmp/g12/admin.json" \
+    && ! grep -q '"mknodat"' "$tmp/g12/admin.json" && ! grep -q '"value": 2,' "$tmp/g12/admin.json" \
+    && ! grep -q '"fsync"' "$tmp/g12/front.json" && ok inproc_review_keeps_and_drops || bad "inproc_review_keeps_and_drops: $(cat "$tmp/g12/admin.json")"
+else bad "inproc_review_keeps_and_drops: $(gen_in "$tmp/r12" generate "$tmp/g12" 2>&1)"; fi
+mkroot "$tmp/r13"
+inproc "$tmp/r13" 'sys admin mknodat\n'
+review "$tmp/r13" 'keep sys admin mknodat # example\n'
+out=$(gen_in "$tmp/r13" generate "$tmp/g13" 2>&1) && bad "inproc_keep_of_banned_fails: passed" \
+  || case $out in *"banned syscall mknodat kept for admin"*) ok inproc_keep_of_banned_fails ;; *) bad "inproc_keep_of_banned_fails: $out" ;; esac
+mkroot "$tmp/r14"
+inproc "$tmp/r14" 'sys admin read\n'
+review "$tmp/r14" 'drop sys admin read # example\n'
+out=$(gen_in "$tmp/r14" generate "$tmp/g14" 2>&1) && bad "inproc_stale_review_fails: passed" \
+  || case $out in *"\"sys read\" for admin is not an in-process-only measured line"*) ok inproc_stale_review_fails ;; *) bad "inproc_stale_review_fails: $out" ;; esac
+gen_in "$tmp/r12" log "$tmp/log12" "$tmp/r12/deploy/seccomp/measured/inproc-x86_64.txt" > /dev/null 2>&1 \
+  && bad "log_mode_refuses_inproc: passed" || ok log_mode_refuses_inproc
 
 mkroot "$tmp/r4"
 gen_in "$tmp/r4" generate >/dev/null 2>&1

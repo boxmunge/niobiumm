@@ -1,0 +1,6 @@
+# Lines of measured/inproc-*.txt (the library crates' own suites, run in the test process)
+# that no binary lane reaches and that no other rule already allows. Each is reviewed once:
+#   keep: a call site in the role's own code (cite it); it joins the role's profile;
+#   drop: the test harness or a test fixture makes it, never the role (say which).
+# A banned syscall is never kept. An entry that stops matching such a line fails generation.
+# Format: <keep|drop> <sys|af> <role> <value> # <reason>

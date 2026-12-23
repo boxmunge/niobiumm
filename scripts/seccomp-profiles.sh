@@ -47,6 +47,25 @@ process_madvise pidfd_open pidfd_send_signal migrate_pages move_pages seccomp"
 #   tkill            musl's abort() raises SIGABRT with it; without it a panic dies by SIGSEGV
 #   rt_sigreturn     return from any signal handler (Rust std installs SIGSEGV/SIGBUS handlers)
 fixed="execve clock_gettime clock_getres gettimeofday time getcpu restart_syscall clock_nanosleep tkill rt_sigreturn"
+# Also always allowed: runc's Go runtime between loading the filter and the exec (container
+# start, and every `docker exec` healthcheck). Its scheduler, GC and sysmon threads run there
+# on their own timing, so a measurement sees each call on only some runs, and a refused clone
+# is fatal to Go ("failed to create new OS thread").
+#   clone        start a thread (Go directly, or glibc's pthread_create after clone3 gets
+#                ENOSYS); emitted with the same namespace-flag mask as every clone rule
+#   exit         end a thread (Go's thread exit; glibc's thread exit)
+#   gettid       a new thread's setup
+#   prctl        the runtime names new anonymous mappings (PR_SET_VMA)
+#   madvise      the scavenger and GC return memory; glibc frees an exited thread's stack
+#   nanosleep    Go's usleep: sysmon's poll interval and spin back-off
+#   sched_yield  Go's osyield in its spin locks and stop-the-world
+#   tgkill       Go's goroutine preemption signal to one of its own threads
+# The rest of what runs there (futex, mmap, munmap, mprotect, rt_sigprocmask, sigaltstack,
+# getpid, epoll_pwait, arch_prctl) is measured for every role already. Not added: lseek
+# (neither runc's last steps nor the Go runtime seek), set_robust_list and rseq (glibc
+# carries on when a new thread's call is refused).
+runtime="clone exit gettid prctl madvise nanosleep sched_yield tgkill"
+fixed="$fixed $runtime"
 
 die() { echo "seccomp-profiles: $*" >&2; exit 1; }
 
@@ -271,6 +290,8 @@ drift)
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT
   carried_lines "$tmp/carried"
+  # Runtime-group lines are allowed whether or not a run reaches them, so they never drift.
+  for role in $roles; do for n in $runtime; do echo "sys $role $n"; done; done | sort -u > "$tmp/runtime"
   found=0
   : > "$tmp/archs"
   for f in "$@"; do
@@ -278,8 +299,8 @@ drift)
     case $base in native-*.txt | container-*.txt | inproc-*.txt) ;; *) die "$f: not a <native|container|inproc>-<arch>.txt list" ;; esac
     a=${base#*-}
     echo "${a%.txt}" >> "$tmp/archs"
-    sort -u "$f" > "$tmp/fresh"
-    if [ -f "$measured/$base" ]; then sort -u "$measured/$base" > "$tmp/committed"; else : > "$tmp/committed"; fi
+    sort -u "$f" | comm -23 - "$tmp/runtime" > "$tmp/fresh"
+    if [ -f "$measured/$base" ]; then sort -u "$measured/$base" | comm -23 - "$tmp/runtime" > "$tmp/committed"; else : > "$tmp/committed"; fi
     comm -23 "$tmp/fresh" "$tmp/committed" > "$tmp/new"
     comm -13 "$tmp/fresh" "$tmp/committed" | comm -23 - "$tmp/carried" > "$tmp/gone"
     while IFS= read -r l; do

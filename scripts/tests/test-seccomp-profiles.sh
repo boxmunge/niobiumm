@@ -117,7 +117,7 @@ if cmp -s "$tmp/g1/front.json" "$fx/golden/front.json" && cmp -s "$tmp/g1/front.
   && cmp -s "$tmp/g1/signer.json" "$tmp/g2/signer.json"; then
   ok generate_is_deterministic_and_matches_golden
 else bad "generate_is_deterministic_and_matches_golden: $(diff "$fx/golden/front.json" "$tmp/g1/front.json" 2>&1 | head -20)"; fi
-n=$(grep -c '"value": [0-9]*,$' "$tmp/g1/signer.json")
+n=$(grep -c '"op": "SCMP_CMP_EQ"' "$tmp/g1/signer.json")
 grep -q '"value": 1,' "$tmp/g1/signer.json" && [ "$n" = 1 ] && ! grep -q '"value": 2,' "$tmp/g1/signer.json" \
   && ok generate_signer_unix_only || bad "generate_signer_unix_only: $(cat "$tmp/g1/signer.json")"
 
@@ -129,6 +129,18 @@ for r in front signer admin; do
   done
 done
 [ "$fixed_ok" = 1 ] && ok generate_adds_fixed_entries || bad generate_adds_fixed_entries
+# The runtime group (runc's Go runtime after the filter loads) is in every role's profile,
+# measured or not: the names in the allow list, clone as one masked rule.
+rt_ok=1
+for r in front signer admin; do
+  for n in exit gettid prctl madvise nanosleep sched_yield tgkill; do
+    grep -q "\"$n\"" "$tmp/g1/$r.json" || { rt_ok=0; echo "  $r lacks $n"; }
+  done
+  [ "$(grep -c '"clone"' "$tmp/g1/$r.json")" = 1 ] && grep -q '"value": 2114060288,' "$tmp/g1/$r.json" \
+    && grep -q '"op": "SCMP_CMP_MASKED_EQ"' "$tmp/g1/$r.json" || { rt_ok=0; echo "  $r lacks the masked clone rule"; }
+done
+grep -q '^sys signer clone$' "$fx"/measured/*.txt && { rt_ok=0; echo "  fixture measures signer clone, so the test proves nothing"; }
+[ "$rt_ok" = 1 ] && ok generate_adds_runtime_group_to_every_role || bad generate_adds_runtime_group_to_every_role
 # No allow-all log twins are generated for deployment.
 [ ! -e "$tmp/g1/log" ] && ok generate_writes_no_log_twins || bad generate_writes_no_log_twins
 
@@ -164,6 +176,12 @@ out=$(gen_in "$tmp/r1" drift "$tmp/fresh3" 2>&1) && bad "drift_detects_committed
 mkroot "$tmp/r6"
 echo 'sys front epoll_wait # example: reached only under load' >> "$tmp/r6/deploy/seccomp/carry-over.txt"
 gen_in "$tmp/r6" drift "$tmp/fresh3" > /dev/null 2>&1 && ok drift_honours_carry_over || bad "drift_honours_carry_over: $(gen_in "$tmp/r6" drift "$tmp/fresh3" 2>&1)"
+# A runtime-group line on one side only is not drift: those calls are allowed either way.
+mkdir -p "$tmp/fresh5"
+cp "$fx"/measured/*.txt "$tmp/fresh5/"
+echo 'sys signer prctl' >> "$tmp/fresh5/container-x86_64.txt"
+gen_in "$tmp/r1" drift "$tmp/fresh5" > /dev/null 2>&1 && ok drift_ignores_runtime_group \
+  || bad "drift_ignores_runtime_group: $(gen_in "$tmp/r1" drift "$tmp/fresh5" 2>&1)"
 cp "$fx/measured/native-x86_64.txt" "$tmp/fresh4/"
 out=$(gen_in "$tmp/r1" drift "$tmp/fresh4" 2>&1) && bad "drift_detects_unmeasured_committed_list: passed" \
   || case $out in *"drift: container-x86_64.txt: committed, but this measurement wrote no such list"*) ok drift_detects_unmeasured_committed_list ;; *) bad "drift_detects_unmeasured_committed_list: $out" ;; esac

@@ -77,7 +77,8 @@ pub async fn resolve(
     };
     // A host is one realm's gate host and nothing else: any other claim on it (an auth host,
     // or another realm's configuration listing it) is ambiguous, and an ambiguous host is
-    // refused. So is a host while another realm's configuration cannot be read: it may list it.
+    // refused. So is a host that another realm's configuration, now unusable, listed when it
+    // last loaded.
     if let Some(why) = claimed_elsewhere(state, &registry, host, realm_id) {
         state.logger().emit_coalesced(
             &format!("gate_host_ambiguous {host}"),
@@ -184,6 +185,11 @@ pub async fn resolve(
 
 /// Why `host`, which the registry gives to `owner`, may belong elsewhere; `None` when nothing
 /// else claims it.
+///
+/// Another realm whose configuration cannot be used now is taken to claim what its last good
+/// configuration claimed, and with none loaded yet, what the registry gives it (which is not
+/// `host`). So an unusable configuration holds back only the hosts it is known to claim, not
+/// every realm's gate hosts; while it stays unusable that realm serves nothing itself.
 fn claimed_elsewhere(
     state: &AppState,
     registry: &Registry,
@@ -200,10 +206,14 @@ fn claimed_elsewhere(
             }
             Ok(_) => {}
             Err(_) => {
-                return Some(format!(
-                    "may be claimed by realm {}, whose configuration cannot be used",
-                    e.realm_id
-                ));
+                let last = state.configs().last_good_gate_hosts(&e.realm_id);
+                if last.is_some_and(|hosts| hosts.contains(host)) {
+                    return Some(format!(
+                        "may be claimed by realm {}, whose configuration cannot be used and \
+                         claimed it when it last loaded",
+                        e.realm_id
+                    ));
+                }
             }
         }
     }

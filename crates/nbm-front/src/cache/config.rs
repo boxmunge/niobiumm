@@ -1,13 +1,14 @@
 //! Per-realm configuration cache: stat on every call, reload when the file's stamp changes.
 //! A file that fails to load is unavailable for as long as its stamp stands; there is no
-//! last-good copy. A load that failed because reading failed is not recorded: the next call
-//! loads again.
+//! last-good copy to serve from. A load that failed because reading failed is not recorded:
+//! the next call loads again. Only the gate hosts of the last good load are kept, for
+//! [`ConfigCache::last_good_gate_hosts`].
 use super::Unavailable;
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
 use nbm_store::{read_config, RealmConfig};
 use nbm_types::paths::Paths;
-use nbm_types::{ErrorCode, RealmId};
+use nbm_types::{ErrorCode, Host, RealmId};
 use std::collections::HashMap;
 use std::io;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -34,6 +35,8 @@ pub struct ConfigCache {
     paths: Paths,
     logger: Logger,
     slots: Mutex<HashMap<RealmId, Slot>>,
+    /// The gate hosts of each realm's last good load in this process.
+    last_hosts: Mutex<HashMap<RealmId, Arc<[Host]>>>,
     #[cfg(any(test, feature = "test-hooks"))]
     hook: Mutex<Option<Hook>>,
 }
@@ -49,6 +52,7 @@ impl ConfigCache {
             paths,
             logger,
             slots: Mutex::new(HashMap::new()),
+            last_hosts: Mutex::new(HashMap::new()),
             #[cfg(any(test, feature = "test-hooks"))]
             hook: Mutex::new(None),
         }
@@ -70,6 +74,7 @@ impl ConfigCache {
         let now = match now {
             Ok(None) => {
                 lock(&self.slots).remove(id);
+                lock(&self.last_hosts).remove(id);
                 return Ok(None);
             }
             other => other,
@@ -117,6 +122,8 @@ impl ConfigCache {
             Ok(cfg) => {
                 let cfg = Arc::new(cfg);
                 *state = State::Good(now, Arc::clone(&cfg));
+                let hosts = cfg.gate_routes.iter().map(|r| r.host.clone()).collect();
+                lock(&self.last_hosts).insert(*id, hosts);
                 Ok(Some(cfg))
             }
             // Reading failed (out of descriptors, an I/O error): nothing is learned about
@@ -138,6 +145,14 @@ impl ConfigCache {
                 Err(Unavailable::ConfigInvalid)
             }
         }
+    }
+
+    /// The gate hosts of the realm's last configuration that loaded in this process, or `None`
+    /// when none has (or its file has since gone). For deciding what a configuration that
+    /// cannot be used now may claim; never for serving the realm.
+    #[must_use]
+    pub fn last_good_gate_hosts(&self, id: &RealmId) -> Option<Arc<[Host]>> {
+        lock(&self.last_hosts).get(id).cloned()
     }
 
     /// Test hook: the next load of `id` waits on `entered`, then on `release`.

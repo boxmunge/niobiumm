@@ -81,7 +81,7 @@ pub fn create(tx: &Transaction, s: &NewSession) -> Result<(), StoreError> {
 }
 
 /// The session behind `hash` if it is not ended or expired, was created at or after the
-/// restore epoch, and its user is active.
+/// restore epoch, its user is active and its passkey still exists (as the gate's lookup).
 ///
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if the row is malformed.
@@ -98,7 +98,8 @@ pub fn live(
              FROM sessions s JOIN users u ON u.user_id = s.user_id \
              WHERE s.session_hash = ?1 AND s.ended_at IS NULL AND ?2 < s.idle_expires_at \
              AND ?2 < s.absolute_expires_at AND (?3 IS NULL OR s.created_at >= ?3) \
-             AND u.state = 'active'",
+             AND u.state = 'active' AND EXISTS (SELECT 1 FROM credentials c \
+             WHERE c.id = s.credential_id AND c.user_id = s.user_id)",
             params![hash.as_slice(), now, restore_epoch],
             |r| {
                 Ok((
@@ -147,7 +148,8 @@ pub fn live_by_sid(
             "SELECT s.session_hash FROM sessions s JOIN users u ON u.user_id = s.user_id \
              WHERE s.public_sid = ?1 AND s.ended_at IS NULL AND ?2 < s.idle_expires_at \
              AND ?2 < s.absolute_expires_at AND (?3 IS NULL OR s.created_at >= ?3) \
-             AND u.state = 'active'",
+             AND u.state = 'active' AND EXISTS (SELECT 1 FROM credentials c \
+             WHERE c.id = s.credential_id AND c.user_id = s.user_id)",
             params![sid, now, restore_epoch],
             |r| r.get(0),
         )

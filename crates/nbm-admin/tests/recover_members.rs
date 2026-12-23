@@ -378,10 +378,11 @@ async fn disable_recovery_ends_holdings_made_in_the_gap() {
     common::crash::assert_consistent(&r.env, &id);
 }
 
-/// After a reinvite the follow-up ends what a removed passkey still holds, and keeps a
-/// session on a passkey that still exists.
+/// A reinvite stopped before its store transaction committed: the new invite was never
+/// usable, so recovery removes every passkey the member holds, one enrolled in the gap
+/// included, and the follow-up ends everything those passkeys still hold.
 #[tokio::test]
-async fn reinvite_recovery_ends_gap_holdings_of_removed_passkeys_only() {
+async fn reinvite_recovery_before_its_commit_removes_every_passkey_and_what_it_holds() {
     let _g = SERIAL.lock().await;
     let l = live().await;
     let id = shop_with_holdings(&l).await;
@@ -410,9 +411,11 @@ async fn reinvite_recovery_ends_gap_holdings_of_removed_passkeys_only() {
         rows(&r.env, &id, ended),
         vec![
             vec![json!(GAP_SID), json!("user_reinvited")],
-            vec![json!(NEW_SID), Value::Null]
+            vec![json!(NEW_SID), json!("user_reinvited")]
         ]
     );
+    let creds = format!("SELECT COUNT(*) FROM credentials WHERE user_id = '{U}'");
+    assert_eq!(rows(&r.env, &id, &creds), vec![vec![json!(0)]]);
     let revoked = format!("SELECT revoke_reason FROM families WHERE public_gid = '{GAP_GID}'");
     assert_eq!(
         rows(&r.env, &id, &revoked),
@@ -421,7 +424,7 @@ async fn reinvite_recovery_ends_gap_holdings_of_removed_passkeys_only() {
     let sys = |e: &str| vec![(e.to_owned(), "system".to_owned())];
     assert_eq!(journaled(&r.env, &id, GAP_SID), sys("session.ended"));
     assert_eq!(journaled(&r.env, &id, GAP_GID), sys("family.revoked"));
-    assert!(journaled(&r.env, &id, NEW_SID).is_empty());
+    assert_eq!(journaled(&r.env, &id, NEW_SID), sys("session.ended"));
     // The reinvite's own invite stays live.
     assert_eq!(rows(&r.env, &id, BOUND_LIVE).len(), 1);
     common::crash::assert_consistent(&r.env, &id);

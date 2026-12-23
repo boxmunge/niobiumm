@@ -13,7 +13,7 @@
 //! | `flush`           | none        | none                            | none (front's effects are already stored) |
 //! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it |
 //! | `member.enable`   | none        | none                            | `user.enabled`: state active |
-//! | `member.reinvite` | none        | none                            | `user.reinvited`: access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it; then the passkeys in `rows.credential_ids` deleted and `rows.invite` inserted |
+//! | `member.reinvite` | none        | none                            | `user.reinvited`: access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it; then the passkeys deleted (those in `rows.credential_ids` once the op's store transaction committed, every one of the member's before) and `rows.invite` inserted |
 //! | `export.snapshot` | none        | none                            | none (`snapshot.taken` is detection-only) |
 //!
 //! After a `member.disable` or `member.reinvite` (and their sweeps' own `user.holdings_ended`
@@ -296,7 +296,7 @@ fn store_effects(
     for line in &admin_lines {
         line_effect(tx, &rec.op, line)?;
     }
-    recover_rows(tx, &rec.op, rec.rows.as_ref(), &admin_lines)?;
+    recover_rows(tx, &rec.op, rec.rows.as_ref(), &admin_lines, committed)?;
     if let Some(event) = audit_event(&rec.op).filter(|_| !committed) {
         let entry = AuditEntry {
             at: now,

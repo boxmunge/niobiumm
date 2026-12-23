@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 /// list, `RANGES` and the defaults, so a key can't meet another key's default.
 macro_rules! limits {
     ($($f:ident: $def:literal, $min:literal, $max:literal;)*) => {
-        /// `(key, default, min, max)` for the seven limits, in contract order.
-        pub const RANGES: [(&str, u32, u32, u32); 7] = [$((stringify!($f), $def, $min, $max)),*];
+        /// `(key, default, min, max)` for the eight limits, in contract order.
+        pub const RANGES: [(&str, u32, u32, u32); 8] = [$((stringify!($f), $def, $min, $max)),*];
 
         /// The owner's limits; `None` is the default.
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,7 +25,7 @@ macro_rules! limits {
 
         impl Limits {
             /// The value of each key in `RANGES` order; `None` when unset.
-            fn values(&self) -> [Option<u32>; 7] {
+            fn values(&self) -> [Option<u32>; 8] {
                 [$(self.$f),*]
             }
 
@@ -48,6 +48,7 @@ limits! {
     ceremonies_per_realm: 20_000, 1_000, 200_000;
     failures_per_ip_per_10min: 300, 10, 10_000;
     authorize_per_ip_per_min: 600, 10, 10_000;
+    journal_quota_mib: 1_024, 64, 65_536;
 }
 
 impl Limits {

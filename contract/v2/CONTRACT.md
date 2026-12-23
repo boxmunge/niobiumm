@@ -59,7 +59,7 @@ Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.cont
 - §6.5: an apply that leaves an existing client with no `redirect_uris` (gate-only) removes its secret and revokes its refresh families, journaled as a detection-only `client.secret_rotated` entry and one `family.revoked` entry per family. A client with no `redirect_uris` never authenticates at `/token`, `/revoke` or `/enrol`. An apply that removes a client, or removes a client's `enrolment`, voids that client's outstanding enrolments; giving it `enrolment` again revives none of them.
 - §6.10: `revoke_previous: true` also voids every outstanding enrolment the client created.
 - §6.15: `retire_previous_now: true` also retires any key still `retiring` from an earlier rotation, and deletes its private key, so only the two new keys remain in JWKS.
-- §2.3, §6.16: a realm journal has a quota. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
+- §2.3, §6.5, §6.16: a realm journal has a quota, the new `spec.limits` key `journal_quota_mib` (MiB; default 1,024, range 64-65,536). Raising it is how the owner resumes grants for a realm whose journal has reached it; the marker follows the new quota as soon as the apply commits. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
 - §2.3, §6.16: the journal and witness filesystems have a free-space floor (1 GiB). `witness/journal-space-low` exists while either has less free space than that, or while `admin` cannot measure it, and the instance warning `journal_space_low` reports it. While it exists, `front` refuses changes that grant access in every realm, as for a realm over its journal quota. `admin` keeps a 64 MiB reserve file, `journal/space-reserve`, which it deletes when free space falls under 64 MiB so that changes that remove access still fit, and writes again once free space is back above the floor. The control plane never touches either file.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
@@ -685,6 +685,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 | `ceremonies_per_realm` | 20,000 | 1,000-200,000 |
 | `failures_per_ip_per_10min` | 300 | 10-10,000 |
 | `authorize_per_ip_per_min` | 600 | 10-10,000 |
+| `journal_quota_mib` | 1,024 | 64-65,536 |
 
 Fixed, and not settings: three open ceremonies per browser cookie, ten failures per browser, and every `/token`, userinfo and gate limit.
 
@@ -920,8 +921,8 @@ Journaled as a detection-only `keys.rotated` entry.
   - `signer_throttled`;
   - `no_signable_admin`: the realm has no active realm admin with a passkey (§6.6);
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
-  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (1 GiB);
-  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work.
+  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (`journal_quota_mib`, §6.5; 1 GiB by default);
+  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work. A journal never shrinks, so the remedy is to raise `journal_quota_mib` with `realm.apply`, after checking what grew it (`journal.export`).
 
   The list may be empty. Unknown codes are a contract change.
 - The top-level `warnings` list carries instance-level conditions with the same shape. It may be empty. The codes are:

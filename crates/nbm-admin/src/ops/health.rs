@@ -107,9 +107,14 @@ fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Ve
             "No active realm admin has a passkey, so nobody can administer this realm from its admin page.",
         ));
     }
+    let quota = f
+        .config
+        .as_ref()
+        .map(|c| crate::quota::quota_bytes(&c.realm.effective_limits()));
     if let Some(q) = f
         .journal_bytes
-        .and_then(|b| quota_warning(b, crate::quota::JOURNAL_QUOTA_BYTES))
+        .zip(quota)
+        .and_then(|(b, q)| quota_warning(b, q))
     {
         w.push(q);
     }
@@ -132,11 +137,11 @@ fn quota_warning(bytes: u64, quota: u64) -> Option<Value> {
         Standing::Under => None,
         Standing::Near => Some(warning(
             "journal_near_quota",
-            format!("The realm journal holds {bytes} bytes of its {quota}-byte quota. Past the quota, changes that grant access are paused."),
+            format!("The realm journal holds {bytes} bytes of its {quota}-byte quota. Past the quota, changes that grant access are paused. Raise journal_quota_mib with realm.apply if the growth is expected."),
         )),
         Standing::Over => Some(warning(
             "journal_over_quota",
-            format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work."),
+            format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work. Raise journal_quota_mib with realm.apply; grants resume at once."),
         )),
     }
 }

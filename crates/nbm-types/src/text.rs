@@ -2,12 +2,28 @@
 use crate::error::NbmError;
 use unicode_normalization::UnicodeNormalization;
 
+/// True for a character that changes how text is laid out or hides in it without showing:
+/// bidi embeddings, overrides and isolates, zero-width space, word joiner and the invisible
+/// operators, the byte-order mark, line and paragraph separators, and the interlinear
+/// annotation marks. Zero-width joiners and non-joiners stay: scripts and emoji need them.
+fn is_layout_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+    )
+}
+
 /// NFC-normalises `input`, counts characters (`min..=max`), refuses control
-/// characters, and returns the normalised string. `field` is the JSON Pointer
+/// characters and bidi or invisible layout characters, and returns the normalised string. `field` is the JSON Pointer
 /// the error points at.
 ///
 /// # Errors
-/// `invalid_value` when the length or a control character breaks the rule.
+/// `invalid_value` when the length, a control character or a layout character breaks the rule.
 pub fn text_rule(input: &str, min: usize, max: usize, field: &str) -> Result<String, NbmError> {
     let nfc: String = input.nfc().collect();
     let n = nfc.chars().count();
@@ -24,6 +40,13 @@ pub fn text_rule(input: &str, min: usize, max: usize, field: &str) -> Result<Str
         return Err(NbmError::invalid(
             "The text must not contain control characters",
             "Remove control characters such as newlines, tabs and escapes.",
+        )
+        .at(field));
+    }
+    if nfc.chars().any(is_layout_char) {
+        return Err(NbmError::invalid(
+            "The text must not contain bidirectional overrides or invisible layout characters",
+            "Remove characters such as U+202E, U+2066 to U+2069, U+200B and U+FEFF.",
         )
         .at(field));
     }
@@ -55,5 +78,28 @@ mod tests {
         assert!(text_rule("a\u{7}b", 1, 64, "/x").is_err());
         assert!(text_rule("a\nb", 1, 64, "/x").is_err());
         assert!(text_rule("a", 1, 64, "/x").is_ok());
+    }
+
+    #[test]
+    fn bidi_overrides_and_invisible_layout_characters_are_refused() {
+        for c in [
+            '\u{200B}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202D}', '\u{202E}', '\u{2060}',
+            '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{FFF9}',
+        ] {
+            let e = text_rule(&format!("a{c}b"), 1, 64, "/x").unwrap_err();
+            assert_eq!(e.field.as_deref(), Some("/x"), "{:04X}", u32::from(c));
+        }
+    }
+
+    #[test]
+    fn joiners_and_ordinary_scripts_are_kept() {
+        for ok in [
+            "\u{645}\u{6CC}\u{200C}\u{62E}\u{648}\u{627}\u{647}\u{645}",
+            "\u{1F468}\u{200D}\u{1F469}",
+            "\u{5E9}\u{5DC}\u{5D5}\u{5DD}",
+            "Zo\u{eb}",
+        ] {
+            assert_eq!(text_rule(ok, 1, 64, "/x").unwrap(), ok);
+        }
     }
 }

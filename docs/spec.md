@@ -551,7 +551,7 @@ At consumption the roles granted are the enrolment's roles ∩ the client's curr
 
 ### 5.4 Renaming and removing a passkey
 
-- **Rename:** names are 1-64 characters, NFC-normalised, with no control characters.
+- **Rename:** names are 1-64 characters, NFC-normalised, with no control characters and no bidirectional or invisible layout characters.
 - **Remove** requires recent authentication (§6.3), and is refused for the user's last passkey ("This is your only passkey. Add another one first, or ask an administrator to send you a new invitation.").
 
   In one transaction, removing a passkey:

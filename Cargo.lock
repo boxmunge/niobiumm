@@ -1473,6 +1473,7 @@ dependencies = [
  "nbm-testkit",
  "nbm-types",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1629,6 +1630,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
  "form_urlencoded",
+ "getrandom",
  "jsonwebtoken",
  "nbm-admin",
  "nbm-front",

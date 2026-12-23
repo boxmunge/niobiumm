@@ -14,6 +14,7 @@ pub mod error;
 pub mod fault;
 pub mod fsutil;
 pub mod ids;
+pub mod logtext;
 pub mod names;
 pub mod paths;
 pub mod text;

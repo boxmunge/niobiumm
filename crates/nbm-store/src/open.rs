@@ -1,5 +1,6 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
 use crate::error::StoreError;
+use crate::hot_journal::{first_read, refuse_journal, ReadGuard};
 use crate::migrate::compiled_migrations;
 use crate::schema::{expected_hash, schema_hash, SCHEMA_V1, STORE_SCHEMA};
 use nbm_types::RealmId;
@@ -95,16 +96,15 @@ fn check_regular(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Maps "this is not a usable database" to `Tampered`; other SQLite errors pass through.
-fn classify(conn: &Connection, e: StoreError) -> StoreError {
+fn classify(path: &Path, e: StoreError) -> StoreError {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     match e {
         StoreError::Sqlite {
             source: rusqlite::Error::SqliteFailure(f, _),
             ..
-        } if matches!(f.code, NotADatabase | DatabaseCorrupt) => StoreError::Tampered(format!(
-            "{} is not a valid database",
-            conn.path().unwrap_or_default()
-        )),
+        } if matches!(f.code, NotADatabase | DatabaseCorrupt) => {
+            StoreError::Tampered(format!("{} is not a valid database", path.display()))
+        }
         e => e,
     }
 }
@@ -142,7 +142,8 @@ pub(crate) fn verify(
     match rows.as_slice() {
         [(id, schema)] if id == realm_id && *schema == i64::from(uv) => Ok(()),
         [(id, _)] if id != realm_id => Err(StoreError::Tampered(format!(
-            "meta.realm_id is {id}, expected {realm_id}"
+            "meta.realm_id is {}, expected {realm_id}",
+            nbm_types::logtext::one_line(id, 40)
         ))),
         [_] => Err(StoreError::Tampered(
             "meta.store_schema disagrees with user_version".into(),
@@ -175,6 +176,7 @@ pub fn create_store(
             path.to_path_buf(),
             sidecar(path, "-wal"),
             sidecar(path, "-shm"),
+            sidecar(path, "-journal"),
         ] {
             let _ = fs::remove_file(p);
         }
@@ -319,9 +321,16 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
 pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
-    if mode == OpenMode::Admin {
+    refuse_journal(path)?;
+    let guard = if mode == OpenMode::Admin {
         check_regular(path)?;
-    }
+        let g = ReadGuard::take(path)
+            .map_err(|e| classify(path, e))
+            .map_err(|e| explain_open_failure(path, mode, e))?;
+        Some(g)
+    } else {
+        None
+    };
     let sqlite = |e| StoreError::Sqlite {
         path: path.to_path_buf(),
         source: e,
@@ -329,6 +338,14 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
+    if let Some(g) = guard {
+        first_read(&conn, path, g)
+            .map_err(|e| classify(path, e))
+            .map_err(|e| explain_open_failure(path, mode, e))?;
+        // A store not yet in WAL mode (a placed snapshot) reads its header again when
+        // `apply_pragmas` switches it; refuse a journal that appeared in between.
+        refuse_journal(path)?;
+    }
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {
         if mode == OpenMode::Admin {
@@ -340,7 +357,7 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
         Ok(())
     });
     checked
-        .map_err(|e| classify(&conn, e))
+        .map_err(|e| classify(path, e))
         .map_err(|e| explain_open_failure(path, mode, e))?;
     Ok(Store {
         conn,

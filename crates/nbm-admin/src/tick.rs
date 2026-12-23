@@ -8,7 +8,7 @@
 //! a new one).
 use crate::ctx::Ctx;
 use crate::flush::{flush_realm, log_flush, Flush};
-use crate::ops::health::{keys_consistent, unknown_store_names};
+use crate::ops::health::keys_consistent;
 use crate::recover::{recover_realm, Outcome};
 use crate::registry;
 use crate::state::{inspect, RealmState};
@@ -133,6 +133,9 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
     }
 }
 
+/// The most stray names the tick remembers.
+const MEMORY_MAX: usize = 256;
+
 /// What the tick remembers between runs, so a standing condition is logged once.
 #[derive(Default)]
 pub struct TickMemory {
@@ -165,17 +168,28 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
             eprintln!("admin: tick: the registry was not rebuilt, the previous one is kept: {e}")
         }
     }
-    report.unknown_stores = ctx
+    let found = ctx
         .pool
-        .run(move || unknown_store_names(&paths, &known))
+        .run(move || crate::stray_stores::scan(&paths, &known))
         .await;
-    for name in &report.unknown_stores {
+    if memory.unknown_stores.len() > MEMORY_MAX {
+        // Bounded: past this, a standing stray name may be logged again.
+        memory.unknown_stores.clear();
+    }
+    for name in &found.names {
         if memory.unknown_stores.insert(name.clone()) {
             eprintln!(
                 "admin: tick: {name} in the data directory belongs to no known realm; ignored"
             );
         }
     }
+    if found.more > 0 || found.incomplete {
+        eprintln!(
+            "admin: tick: more files in the data directory belong to no known realm ({} beyond those named)",
+            found.more
+        );
+    }
+    report.unknown_stores = found.names;
     report
 }
 

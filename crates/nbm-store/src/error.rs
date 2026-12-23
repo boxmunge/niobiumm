@@ -44,20 +44,27 @@ impl StoreError {
     }
 }
 
+fn line(s: &str) -> String {
+    nbm_types::logtext::one_line(s, 400)
+}
+
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Tampered(d) => write!(f, "store failed verification: {d}"),
+            // Details may quote store text; they are kept to one escaped, bounded line.
+            Self::Tampered(d) => write!(f, "store failed verification: {}", line(d)),
             Self::TooNew(v) => write!(f, "store schema {v} is newer than this binary"),
             Self::SymlinkedPath(p) => write!(
                 f,
                 "the store path {} contains a symbolic link; the store path must not contain symbolic links",
                 p.display()
             ),
-            Self::Migration(d) => write!(f, "migration failed: {d}"),
+            Self::Migration(d) => write!(f, "migration failed: {}", line(d)),
             Self::Witness(e) => e.fmt(f),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Sqlite { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Sqlite { path, source } => {
+                write!(f, "{}: {}", path.display(), line(&source.to_string()))
+            }
             Self::Refused(e) => f.write_str(&e.message),
         }
     }
@@ -122,6 +129,12 @@ impl From<StoreError> for NbmError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_text_in_an_error_stays_on_one_line() {
+        let e = StoreError::Tampered("meta.realm_id is x\nadmin: done".into());
+        assert!(!e.to_string().contains('\n'));
+    }
 
     #[test]
     fn refused_passes_through_unchanged() {

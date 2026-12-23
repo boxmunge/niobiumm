@@ -19,6 +19,7 @@ test-hooks = ["nbm-admin/test-hooks", "nbm-signer/test-hooks", "nbm-front/test-h
 containment-demo = ["nbm-front/containment-demo"]
 
 [dependencies]
+getrandom.workspace = true
 nbm-admin = { path = "../nbm-admin" }
 nbm-front = { path = "../nbm-front" }
 nbm-proto.workspace = true

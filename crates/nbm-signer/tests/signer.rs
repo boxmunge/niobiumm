@@ -667,7 +667,8 @@ async fn bind_names_an_audit_file_it_cannot_open() {
     let held = root
         .path()
         .join("var/lib/niobiumm/keys/signer-audit.held.json");
-    std::fs::remove_file(&held).unwrap();
+    // An empty held set is never written, so the first start may leave no file.
+    let _ = std::fs::remove_file(&held);
     std::fs::create_dir(&held).unwrap();
     let err = Server::bind_with_clock(cfg(), clock).err().unwrap();
     assert!(err.message.contains(held.to_str().unwrap()), "{err}");

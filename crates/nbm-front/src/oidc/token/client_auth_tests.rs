@@ -360,12 +360,18 @@ async fn client_auth_failures_throttle_wrong_secrets_never_the_right_one() {
             .await;
         assert_invalid_client(&front, &got);
     }
-    let blocked = Call::form(&post_form(&b, &b_secret))
+    let blocked = Call::form(&post_form(&b, &other_secret()))
         .from(20)
         .send(&app)
         .await;
     assert_eq!(blocked.0, StatusCode::TOO_MANY_REQUESTS);
     assert!(blocked.2.get("retry-after").is_some());
+    // The right secret from the same address still authenticates.
+    let shared = Call::form(&post_form(&b, &b_secret))
+        .from(20)
+        .send(&app)
+        .await;
+    assert_eq!(shared.0, StatusCode::OK);
     let elsewhere = Call::form(&post_form(&b, &b_secret))
         .from(30)
         .send(&app)
@@ -445,6 +451,8 @@ async fn unknown_client_ids_count_only_per_ip() {
         .await;
     assert_invalid_client(&front, &got);
     assert_eq!(front.query_i64("SELECT COUNT(*) FROM rate_buckets"), 8);
+    // A wrong secret never uses up the client's own request volume.
+    assert_eq!(volume_keys(), 0);
     assert_eq!(
         Call::form(&post_form(&a, &a_secret))
             .from(51)

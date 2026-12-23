@@ -5,7 +5,14 @@
 //! refused: the cookie's oldest unfinished ceremony is deleted in the same transaction and
 //! the new one inserted, so a user who abandons a prompt can always begin again. "Oldest" is
 //! the soonest `expires_at` (ties go to the lowest rowid); the table has no start time, and
-//! `expires_at - TTL` stands in for it. The per-address and per-realm caps refuse.
+//! `expires_at - TTL` stands in for it. The per-address cap refuses.
+//!
+//! The per-realm cap is shared out by address: at the cap, a start from an address holding
+//! fewer than [`FAIR_SHARE`] live ceremonies, or by a signed-in member (adding a passkey, a
+//! recent authentication), replaces the realm's oldest ceremony instead of being refused. Only
+//! an address already holding its fair share is refused, so filling the realm takes many
+//! addresses, each starting again before its ceremonies age out, and an address holding few
+//! always starts.
 use crate::error::StoreError;
 use crate::limits::Effective;
 use crate::members::{sql, tampered};
@@ -18,6 +25,8 @@ pub const TTL: i64 = 300;
 pub const STATE_MAX: usize = 2048;
 /// Live ceremonies one pre-auth cookie may hold. Fixed; not a realm setting.
 pub const CAP_PER_COOKIE: i64 = 3;
+/// At the realm cap, an address holding fewer live ceremonies than this still starts one.
+pub const FAIR_SHARE: i64 = 8;
 
 /// The open-ceremony caps. `per_ip` and `per_realm` come from the realm's limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,15 +162,48 @@ fn capped(soonest: Option<i64>, now: i64, limit: &'static str) -> Capped {
 /// What the caps decide for a start, from reads alone.
 enum Decision {
     Capped(Capped),
-    /// Insert, first deleting this row (the cookie's oldest, at the cookie cap).
-    Insert(Option<i64>),
+    /// Insert, first deleting these rows: the cookie's oldest, at the cookie cap, and the
+    /// realm's oldest, at the realm cap.
+    Insert(Option<i64>, Option<i64>),
 }
 
-/// Applies the caps in order: cookie (which evicts rather than refuses), address, realm.
+/// Whether a start of `kind` is made by a signed-in member.
+fn signed_in(kind: CeremonyKind) -> bool {
+    matches!(
+        kind,
+        CeremonyKind::RegisterAdd | CeremonyKind::Reauthenticate
+    )
+}
+
+/// At the realm cap: the realm's oldest live row, when a start of `kind` from an address
+/// holding `mine` live rows may replace it. `skip` is a row already about to be evicted.
+fn realm_victim(
+    tx: &Transaction,
+    mine: i64,
+    kind: CeremonyKind,
+    now: i64,
+    skip: Option<i64>,
+) -> Result<Option<i64>, StoreError> {
+    if !(signed_in(kind) || mine < FAIR_SHARE) {
+        return Ok(None);
+    }
+    tx.query_row(
+        "SELECT rowid FROM ceremonies WHERE expires_at > ?1 AND rowid IS NOT ?2 \
+         ORDER BY expires_at, rowid LIMIT 1",
+        params![now, skip],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .map_err(|e| sql(tx, e))
+}
+
+/// Applies the caps in order: cookie (which evicts rather than refuses), address, realm
+/// (which evicts for an address under its fair share, see the module docs).
 fn decide(
     tx: &Transaction,
     cookie: &[u8; 32],
     ip: &[u8; 32],
+    kind: CeremonyKind,
     now: i64,
     caps: &Caps,
 ) -> Result<Decision, StoreError> {
@@ -185,19 +227,22 @@ fn decide(
         return Ok(Decision::Capped(capped(soonest, now, "ceremonies_per_ip")));
     }
     let (n_realm, soonest) = live(tx, REALM_ROWS, None, now, victim)?;
-    if n_realm >= caps.per_realm {
-        return Ok(Decision::Capped(capped(
+    if n_realm < caps.per_realm {
+        return Ok(Decision::Insert(victim, None));
+    }
+    match realm_victim(tx, n, kind, now, victim)? {
+        Some(row) => Ok(Decision::Insert(victim, Some(row))),
+        None => Ok(Decision::Capped(capped(
             soonest,
             now,
             "ceremonies_per_realm",
-        )));
+        ))),
     }
-    Ok(Decision::Insert(victim))
 }
 
-/// The caps' answer for a start from `ip` bound to `cookie`, from reads alone, so it can run
-/// before the write lock is taken: `Some` is a start the caps refuse now. `insert` decides
-/// again under the lock.
+/// The caps' answer for a start of `kind` from `ip` bound to `cookie`, from reads alone, so
+/// it can run before the write lock is taken: `Some` is a start the caps refuse now. `insert`
+/// decides again under the lock.
 ///
 /// # Errors
 /// `Sqlite` on failure.
@@ -205,12 +250,13 @@ pub fn check(
     tx: &Transaction,
     cookie: &[u8; 32],
     ip: &[u8; 32],
+    kind: CeremonyKind,
     now: i64,
     caps: &Caps,
 ) -> Result<Option<Capped>, StoreError> {
-    Ok(match decide(tx, cookie, ip, now, caps)? {
+    Ok(match decide(tx, cookie, ip, kind, now, caps)? {
         Decision::Capped(c) => Some(c),
-        Decision::Insert(_) => None,
+        Decision::Insert(..) => None,
     })
 }
 
@@ -234,11 +280,11 @@ pub fn insert(
             .at("state"),
         ));
     }
-    let victim = match decide(tx, &c.bound_cookie_hash, &c.ip_key_hash, now, caps)? {
+    let victims = match decide(tx, &c.bound_cookie_hash, &c.ip_key_hash, c.kind, now, caps)? {
         Decision::Capped(capped) => return Ok(capped.into()),
-        Decision::Insert(victim) => victim,
+        Decision::Insert(a, b) => [a, b],
     };
-    if let Some(row) = victim {
+    for row in victims.into_iter().flatten() {
         tx.execute("DELETE FROM ceremonies WHERE rowid = ?1", [row])
             .map_err(|e| sql(tx, e))?;
     }
@@ -258,6 +304,32 @@ pub fn insert(
     )
     .map_err(|e| sql(tx, e))?;
     Ok(Inserted::Ok)
+}
+
+/// Whether a live ceremony `hash` of `kind`, bound to `bound_cookie_hash`, exists now. One
+/// keyed read; nothing is consumed.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub fn is_live(
+    tx: &Transaction,
+    hash: &[u8; 32],
+    bound_cookie_hash: &[u8; 32],
+    kind: CeremonyKind,
+    now: i64,
+) -> Result<bool, StoreError> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM ceremonies WHERE ceremony_hash = ?1 \
+         AND bound_cookie_hash = ?2 AND kind = ?3 AND expires_at > ?4)",
+        params![
+            hash.as_slice(),
+            bound_cookie_hash.as_slice(),
+            kind.as_str(),
+            now
+        ],
+        |r| r.get(0),
+    )
+    .map_err(|e| sql(tx, e))
 }
 
 /// Consumes a ceremony: it is deleted whether or not it is still usable. A row past its

@@ -4,8 +4,9 @@
 //! not by the callers: a failure that identified no member gets none (its `ceremony_failed`
 //! log line stands in), and one that named a member is recorded at most
 //! [`PER_MEMBER_PER_WINDOW`] times per member per [`WINDOW_SECS`]. The count lives in a
-//! `rate_buckets` row, which the tick purges once its window ends.
-use crate::rate::{window_start, MAX_BUCKET_ROWS};
+//! `rate_buckets` row, which the tick purges once its window ends. Members' rows have room
+//! kept for them that address keys cannot fill.
+use crate::rate::{room, window_start, MAX_BUCKET_ROWS};
 use nbm_store::StoreError;
 use nbm_types::UserId;
 use rusqlite::{params, Transaction};
@@ -88,10 +89,7 @@ pub fn take(
     if exists {
         return Ok(Some(Unrecorded::MemberBudgetSpent));
     }
-    let rows: i64 = tx
-        .query_row("SELECT COUNT(*) FROM rate_buckets", [], |r| r.get(0))
-        .map_err(|e| sqlite(tx, e))?;
-    if rows >= i64::from(MAX_BUCKET_ROWS) {
+    if !room(tx, now, MAX_BUCKET_ROWS)? {
         return Ok(Some(Unrecorded::TableFull));
     }
     tx.execute(

@@ -160,21 +160,28 @@ async fn start(
         ip: (FailureBucket::InviteInvalidIp, &ip_key),
         browser: &browser_key,
     };
-    match rate::check_levels(&realm, &levels).await {
-        Ok(Decision::Allowed) => {}
-        Ok(Decision::Throttled { retry_after }) => return api::throttled(retry_after),
-        Err(e) => return engine::unavailable(&realm, START_ROUTE, &rid, &e),
-    }
-    let Some(hash) = token_hash(&req.token) else {
-        return refuse(&realm, &rid, &levels).await;
-    };
     let now = realm.clock.now();
-    let found = match realm.store.read(move |tx| lookup(tx, &hash, now)).await {
-        Ok(f) => f,
-        Err(e) => return engine::unavailable(&realm, START_ROUTE, &rid, &e),
+    if let Decision::Throttled { retry_after } =
+        (realm.browser_failures).check(&realm.realm_id, &browser_key, now)
+    {
+        return api::throttled(retry_after);
+    }
+    // A live invite is looked up before the address's failures are: those refuse only a
+    // token that redeems nothing, so others failing behind the same address never lock out
+    // a valid invite.
+    let found = match token_hash(&req.token) {
+        None => None,
+        Some(hash) => match realm.store.read(move |tx| lookup(tx, &hash, now)).await {
+            Ok(f) => f,
+            Err(e) => return engine::unavailable(&realm, START_ROUTE, &rid, &e),
+        },
     };
     let Some(who) = found else {
-        return refuse(&realm, &rid, &levels).await;
+        return match rate::check_levels(&realm, &levels).await {
+            Ok(Decision::Allowed) => refuse(&realm, &rid, &levels).await,
+            Ok(Decision::Throttled { retry_after }) => api::throttled(retry_after),
+            Err(e) => engine::unavailable(&realm, START_ROUTE, &rid, &e),
+        };
     };
     let bound = cookie::hash(pre);
     match begin(&state, &realm, &ip, &rid, START_ROUTE, bound, who).await {

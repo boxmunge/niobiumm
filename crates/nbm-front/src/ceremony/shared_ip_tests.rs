@@ -1,5 +1,6 @@
 //! Shared-address behaviour of the two-level failure counters: a few browsers failing never
-//! block the others behind the same address, and a full limiter never refuses everyone.
+//! block the others behind the same address, many never block a live ceremony or a valid
+//! invite, and a full limiter never refuses everyone.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -57,6 +58,10 @@ async fn shared_ip_failures_do_not_block_other_browsers() {
     let resp = fail_once(&realm, [99; 32]).await.unwrap_err();
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().contains_key("retry-after"));
+    // A browser finishing its own live ceremony is never refused for the others' failures.
+    let d = begin(&front, &realm, [98; 32]).await;
+    let done = end(&realm, &d, [98; 32], ok_effects()).await.unwrap();
+    assert_eq!(done, Ok(5));
 }
 
 #[tokio::test]
@@ -92,9 +97,12 @@ async fn shared_ip_invalid_tokens_do_not_block_other_browsers() {
     }
     let mut d = front.browser();
     let pd = load(&mut d).await;
-    let (status, _, headers) = start(&mut d, &pd, &tok).await;
+    let (status, _, headers) = start(&mut d, &pd, &token('z')).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     assert!(headers.contains_key("retry-after"));
+    // A valid invite is never refused for the others' failures.
+    let (status, v, _) = start(&mut d, &pd, &tok).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
 }
 
 fn ok_effects() -> Effects {

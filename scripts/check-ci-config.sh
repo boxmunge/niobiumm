@@ -55,7 +55,12 @@ grep -Fq 'cargo +nightly fuzz list' "$nightly" || fail "nightly.yml's fuzz job d
 grep -Fq -- '-max_total_time=600' "$nightly" || fail "nightly.yml's fuzz job does not keep -max_total_time=600"
 grep -Fq 'sh fuzz/run.sh flags' "$nightly" || fail "nightly.yml's fuzz job does not take its flags from 'sh fuzz/run.sh flags'"
 grep -Fq 'fuzz run -a' "$nightly" || fail "nightly.yml's fuzz job does not run with debug assertions (-a)"
-grep -Fq 'name: fuzz-artifacts' "$nightly" || fail "nightly.yml's fuzz job does not upload its artifacts"
+# Fuzz findings stay off the public log and artifacts: the output goes to a file, and only a
+# sealed (age-encrypted) archive is uploaded.
+grep -Fq '> "$RUNNER_TEMP/fuzz.log" 2>&1' "$nightly" || fail "nightly.yml's fuzz run does not keep its output off the log"
+grep -Fq 'sh fuzz/run.sh seal ' "$nightly" && grep -Fq 'name: fuzz-findings-sealed' "$nightly" \
+  || fail "nightly.yml's fuzz job does not upload its findings sealed"
+grep -Eq '^ +path: .*fuzz/artifacts' "$nightly" && fail "nightly.yml uploads fuzz/artifacts unsealed"
 # The PR fuzz job runs the harness self-checks, not just the build.
 for cmd in 'sh scripts/tests/test-fuzz-runner.sh' 'cargo +nightly fuzz build -a' 'sh fuzz/run.sh seeds' \
   'NBM_FUZZ_EXPECT_SOME=1 sh fuzz/run.sh seeds txn_cookie'; do

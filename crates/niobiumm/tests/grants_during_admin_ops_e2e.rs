@@ -21,6 +21,9 @@ const SLUG: &str = "shop";
 const REDEEMS: usize = 80;
 /// Rounds of four ordinary admin ops run while grants and sign-ins go on.
 const ROUNDS: u64 = 8;
+/// The member signs in at most once per this interval, so one address stays under the
+/// realm's default `ceremony_starts_per_ip_per_min` (300) however fast the host runs.
+const SIGN_IN_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The realm's spec for `round`: each round adds an unrelated role, so every apply commits a
 /// new revision while grants decided under the previous one are in flight.
@@ -67,14 +70,21 @@ fn grants_and_sign_ins_are_never_refused_during_ordinary_admin_ops() {
             (failures, redeemed)
         });
         let signer_in = s.spawn(|| {
-            let mut failures = Vec::new();
+            let (mut failures, mut signed_in) = (Vec::new(), 0_usize);
             while !done.load(Ordering::SeqCst) {
-                let (status, v) = member.sign_in(SLUG, &mut member_auth);
-                if status != 200 {
+                let next = std::time::Instant::now() + SIGN_IN_EVERY;
+                let (status, v) = match member.start_sign_in(SLUG, &mut member_auth) {
+                    Ok(p) => member.finish(&p),
+                    Err(refused) => refused,
+                };
+                if status == 200 {
+                    signed_in += 1;
+                } else {
                     failures.push(v);
                 }
+                std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
             }
-            failures
+            (failures, signed_in)
         });
         let who = json!({"realm": SLUG, "user_id": USER});
         let mut ops = 0_u64;
@@ -95,8 +105,10 @@ fn grants_and_sign_ins_are_never_refused_during_ordinary_admin_ops() {
         (redeemer.join().unwrap(), signer_in.join().unwrap(), ops)
     });
     let (redeems, redeemed) = redeems;
+    let (sign_ins, signed_in) = sign_ins;
     assert_eq!(ops, ROUNDS * 4);
     assert!(redeemed >= 4, "grants ran alongside: {redeemed}");
+    assert!(signed_in >= 4, "sign-ins ran alongside: {signed_in}");
     assert!(redeems.is_empty(), "refused redeems: {redeems:?}");
     assert!(sign_ins.is_empty(), "refused sign-ins: {sign_ins:?}");
 }

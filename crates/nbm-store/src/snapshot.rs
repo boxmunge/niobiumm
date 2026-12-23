@@ -57,6 +57,41 @@ pub fn write_snapshot(
     built
 }
 
+/// The most pages the store's main file and `-wal` together can hold. A store that says it
+/// has more is refused before anything is copied.
+fn most_pages(src: &Store) -> Result<u64, StoreError> {
+    let conn = src.conn();
+    let path = conn
+        .path()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let len = |p: &Path| match fs::symlink_metadata(p) {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(StoreError::io(p, e)),
+    };
+    let bytes = len(&path)?.saturating_add(len(&sidecar(&path, "-wal"))?);
+    let (pages, size): (i64, i64) = src.read_tx(|tx| {
+        let q = |sql: &str| {
+            tx.query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map_err(|e| StoreError::sqlite(tx, e))
+        };
+        Ok((q("PRAGMA page_count")?, q("PRAGMA page_size")?))
+    })?;
+    let size = u64::try_from(size)
+        .ok()
+        .filter(|s| *s > 0)
+        .ok_or_else(|| StoreError::Tampered(format!("{}: page size {size}", path.display())))?;
+    let most = bytes.checked_div(size).unwrap_or(0).saturating_add(1);
+    if u64::try_from(pages).map_or(true, |p| p > most) {
+        return Err(StoreError::Tampered(format!(
+            "{}: the store says it has {pages} pages, more than its files hold ({most})",
+            path.display()
+        )));
+    }
+    Ok(most)
+}
+
 fn build(
     src: &Store,
     dest: &Path,
@@ -82,6 +117,15 @@ fn build(
         .map_err(err)?;
     dst.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(err)?;
+    // The copy stops at the pages the source's files can hold, so it never writes more than
+    // the store's real size, whatever the source's header or `-wal` claims.
+    let most = most_pages(src)?;
+    dst.pragma_update(
+        None,
+        "max_page_count",
+        i64::try_from(most).unwrap_or(i64::MAX),
+    )
+    .map_err(|e| StoreError::sqlite(&dst, e))?;
     {
         let backup =
             Backup::new(src.conn(), &mut dst).map_err(|e| StoreError::sqlite(src.conn(), e))?;

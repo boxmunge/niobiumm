@@ -11,24 +11,38 @@ use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
 use tokio::sync::{MutexGuard, OwnedMutexGuard};
 
-/// The configuration lock and the realm's op lock, held until dropped, with the realm set
-/// as it was when they were taken.
+/// The realm's op lock (and, for an op that changes the realm set, the configuration lock),
+/// held until dropped, with the realm set as it was when they were taken.
 pub(crate) struct Held<'a> {
-    _config: MutexGuard<'a, ()>,
+    _config: Option<MutexGuard<'a, ()>>,
     _realm: OwnedMutexGuard<()>,
     pub id: RealmId,
     pub realms: BTreeMap<RealmId, RealmEntry>,
 }
 
-/// Takes the configuration lock, then the realm's lock (the order every config op uses).
+/// Takes the realm's lock only. An op that changes nothing shared between realms (no slug,
+/// gate host or registry entry) never waits for another realm's work.
 ///
 /// # Errors
 /// `realm_not_found`, `realm_tombstoned`, or `realm_not_ready` when the instance journal
 /// is too new to change anything.
 pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>, NbmError> {
+    let (id, _, too_new) = resolve(ctx, slug)?;
+    held(ctx, None, id, too_new, slug.as_str()).await
+}
+
+/// [`hold`] for an op that changes the realm set: the configuration lock first, then the
+/// realm's lock (the order every such op uses).
+///
+/// # Errors
+/// As [`hold`].
+pub(crate) async fn hold_config<'a>(
+    ctx: &'a Ctx,
+    slug: &RealmSlug,
+) -> Result<Held<'a>, NbmError> {
     let config = ctx.config_lock.lock().await;
     let (id, _, too_new) = resolve(ctx, slug)?;
-    held(ctx, config, id, too_new, slug.as_str()).await
+    held(ctx, Some(config), id, too_new, slug.as_str()).await
 }
 
 /// [`hold`] for a caller that already knows the realm id (the maintenance tick).
@@ -36,14 +50,13 @@ pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>,
 /// # Errors
 /// `realm_not_ready` when the instance journal is too new; `conflict` while an intent is open.
 pub(crate) async fn hold_id(ctx: &Ctx, id: RealmId) -> Result<Held<'_>, NbmError> {
-    let config = ctx.config_lock.lock().await;
     let too_new = ctx.realms.all().1;
-    held(ctx, config, id, too_new, &id.to_string()).await
+    held(ctx, None, id, too_new, &id.to_string()).await
 }
 
 async fn held<'a>(
     ctx: &'a Ctx,
-    config: MutexGuard<'a, ()>,
+    config: Option<MutexGuard<'a, ()>>,
     id: RealmId,
     too_new: bool,
     name: &str,
@@ -52,12 +65,22 @@ async fn held<'a>(
         return Err(not_ready("journal_too_new"));
     }
     let realm = ctx.locks.lock(&id).await;
+    let realms = ctx.realms.all().0;
+    // The realm may have been tombstoned while this op waited for its lock.
+    if !realms.contains_key(&id) {
+        return Err(NbmError::new(
+            ErrorCode::RealmTombstoned,
+            Some("/args/realm".into()),
+            format!("The realm `{name}` was retired while this operation waited."),
+            "Nothing was changed; the realm no longer exists.",
+        ));
+    }
     no_open_intent(&ctx.paths, &id, name)?;
     Ok(Held {
         _config: config,
         _realm: realm,
         id,
-        realms: ctx.realms.all().0,
+        realms,
     })
 }
 

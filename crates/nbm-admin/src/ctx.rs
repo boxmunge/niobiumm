@@ -344,8 +344,10 @@ impl RealmTable {
 }
 
 pub struct Ctx {
-    /// Held by every `realm.apply` before its realm lock: slugs and gate hosts are shared
-    /// between realms, so changes to them run one at a time.
+    /// Held, before the realm lock, only by what changes state shared between realms (slugs,
+    /// gate hosts, the realm set, the registry): `realm.apply`, `realm.tombstone`,
+    /// `restore.finalise`, recovery and start-up migration. Every other op takes only its
+    /// realm's lock, so one realm's slow work never delays another realm's ops.
     pub config_lock: AsyncMutex<()>,
     pub paths: Paths,
     pub signer: SignerHandle,

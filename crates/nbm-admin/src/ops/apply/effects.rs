@@ -19,22 +19,30 @@ const FAMILY_REASON: &str = "client_removed";
 /// The reason recorded on a refresh family revoked because its client's secret was removed.
 const SECRET_REASON: &str = "secret_rotated";
 
+/// The `details` key of a `realm.applied` line naming the clients the apply removed; recovery
+/// revokes their families from it.
+pub const CLIENTS_REMOVED: &str = "clients_removed";
+
 /// Removing a client revokes its families (contract §6.5 `remove_clients`), and so does
-/// removing its secret (a client left gate-only), each journaled as `family.revoked` in the
-/// commit's own transaction.
+/// removing its secret (a client left gate-only), set-wise in the commit's own transaction.
+/// A removed client's revocation is journaled by `realm.applied` (its `clients_removed`); a
+/// removed secret's by its `client.secret_rotated` line, which carries the count and is
+/// returned here.
 fn revoke_families(
     tx: &Transaction,
     plan: &ApplyPlan,
     now: i64,
 ) -> Result<Vec<(Event, Value, Value)>, StoreError> {
-    let mut lines = Vec::new();
     for id in &plan.removed_clients {
-        lines.extend(families::revoke_client(tx, id, now, FAMILY_REASON)?);
+        families::revoke_client(tx, id, now, now, FAMILY_REASON)?;
     }
-    for id in &plan.secrets_removed {
-        lines.extend(families::revoke_client(tx, id, now, SECRET_REASON)?);
-    }
-    Ok(lines)
+    plan.secrets_removed
+        .iter()
+        .map(|id| {
+            let n = families::revoke_client(tx, id, now, now, SECRET_REASON)?;
+            Ok(families::rotated_line(id, n))
+        })
+        .collect()
 }
 
 /// Voids the outstanding enrolments of every client whose `enrolment` ended.
@@ -58,25 +66,35 @@ fn clear_created_roles(tx: &Transaction, plan: &ApplyPlan) -> Result<(), StoreEr
     Ok(())
 }
 
-/// The op's own journal lines: `realm.applied` when the revision changed, then
-/// `client.secret_rotated` for a mint and for each secret removed. Never a secret or a
-/// secret hash.
+/// The op's own journal lines known before its transaction: `realm.applied` when the
+/// revision changed, whose `details` name the clients it removes (`clients_removed`, whose
+/// families it revokes), then `client.secret_rotated` for a mint. Each secret removed adds
+/// its `client.secret_rotated` line from the transaction ([`revoke_families`]). Never a
+/// secret or a secret hash.
 ///
 /// # Errors
-/// `internal` if the configuration can't be serialised.
+/// `internal` if the configuration can't be serialised, or clients are removed without a
+/// new revision.
 pub fn admin_lines(plan: &ApplyPlan) -> Result<Vec<(Event, Value, Value)>, NbmError> {
     let mut lines = applied_lines(
         &plan.target,
         plan.revision_bumped,
         plan.minted.as_ref().map(|m| &m.client_id),
     )?;
-    lines.extend(plan.secrets_removed.iter().map(|client_id| {
-        (
-            Event::ClientSecretRotated,
-            json!({"client_id": client_id}),
-            json!({}),
-        )
-    }));
+    if !plan.removed_clients.is_empty() {
+        let applied = lines
+            .iter_mut()
+            .find(|(e, _, _)| *e == Event::RealmApplied)
+            .ok_or_else(|| {
+                NbmError::new(
+                    nbm_types::ErrorCode::Internal,
+                    None,
+                    "an apply removes clients without a new revision",
+                    "Report this as a bug; nothing was changed.",
+                )
+            })?;
+        applied.2 = json!({CLIENTS_REMOVED: plan.removed_clients});
+    }
     Ok(lines)
 }
 

@@ -6,9 +6,9 @@
 //! | op                | config file | signer steps                    | store effects |
 //! |-------------------|-------------|---------------------------------|---------------|
 //! | `realm.create`    | target      | activate active, keep unretired | `config_copy` |
-//! | `realm.apply`     | target      | none                            | `config_copy`; per `family.revoked`: revoke that family; enrolments of clients without `enrolment` in the target voided |
+//! | `realm.apply`     | target      | none                            | `config_copy`; per `realm.applied` with `clients_removed`: revoke those clients' families; per `client.secret_rotated` with `families_revoked`: revoke that client's families; enrolments of clients without `enrolment` in the target voided |
 //! | `realm.prune`     | target      | none                            | `config_copy`; per `role.purged`: delete its assignments |
-//! | `client.rotate`   | target      | none                            | `config_copy`; per `family.revoked`: revoke that family; with `revoke_previous`, the client's enrolments voided |
+//! | `client.rotate`   | target      | none                            | `config_copy`; per `client.secret_rotated` with `families_revoked`: revoke that client's families; with `revoke_previous`, the client's enrolments voided |
 //! | `keys.rotate`     | target      | activate active, keep unretired | `config_copy` |
 //! | `flush`           | none        | none                            | none (front's effects are already stored) |
 //! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; every live holding ended |
@@ -33,7 +33,9 @@
 use super::sweep::Sweep;
 use super::{internal, Fail, Outcome};
 use crate::ctx::Ctx;
+use crate::ops::apply::CLIENTS_REMOVED;
 use crate::ops::commit_op::write_config_copy;
+use crate::ops::families::{self, FAMILIES_REVOKED};
 use crate::ops::member_effects::{
     recover_line, recover_rows, subject_str, DISABLE_SWEEP, REINVITE_SWEEP,
 };
@@ -52,6 +54,11 @@ use nbm_types::{ClientId, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::json;
 use std::sync::Arc;
+
+/// The reason a rotation's revoked families carry.
+const SECRET_ROTATED: &str = "secret_rotated";
+/// The reason a removed client's revoked families carry.
+const CLIENT_REMOVED: &str = "client_removed";
 
 /// The ops whose roll-forward redoes signer steps: their configuration's key set is what
 /// the signer must hold.
@@ -416,6 +423,29 @@ fn line_effect(tx: &Transaction, op: &str, line: &JournalLine) -> Result<(), Sto
             tx.execute("DELETE FROM user_roles WHERE role = ?1", [role])
                 .map_err(|e| sq(tx, e))?;
         }
+        // An apply that removed clients names them.
+        Event::RealmApplied => {
+            let removed = line.details.get(CLIENTS_REMOVED).map(|v| {
+                serde_json::from_value::<Vec<ClientId>>(v.clone()).map_err(|_| {
+                    StoreError::Tampered(format!(
+                        "recorded realm.applied seq {} names removed clients that do not parse",
+                        line.seq
+                    ))
+                })
+            });
+            for client in removed.transpose()?.unwrap_or_default() {
+                families::revoke_client(tx, &client, line.at, line.at, CLIENT_REMOVED)?;
+            }
+        }
+        // A rotation that revoked the client's families says so with their count.
+        Event::ClientSecretRotated if line.details.get(FAMILIES_REVOKED).is_some() => {
+            let raw = subject_str(line, "client_id")?;
+            let client = ClientId::parse(raw).map_err(|_| {
+                StoreError::Tampered(format!("recorded client_id {raw} does not parse"))
+            })?;
+            families::revoke_client(tx, &client, line.at, line.at, SECRET_ROTATED)?;
+        }
+        // Written by an earlier version, one per family.
         Event::FamilyRevoked => {
             let (gid, reason) = (subject_str(line, "gid")?, subject_str(line, "reason")?);
             tx.execute(

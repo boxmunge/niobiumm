@@ -454,14 +454,13 @@ async fn remove_clients_revokes_and_removes_routes() {
         revoked,
         ["01jf0000000000000000000006", "01jf0000000000000000000007"]
     );
-    // Every revocation is journaled, in the apply's own commit.
-    let journaled: Vec<String> = l
-        .journal_lines(&realm_id)
-        .iter()
-        .filter(|x| x["event"] == "family.revoked" && x["subject"]["reason"] == "client_removed")
-        .map(|x| x["subject"]["gid"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(journaled, revoked);
+    // The apply's own `realm.applied` stands for the removed client's families: no line
+    // per family.
+    let lines = l.journal_lines(&realm_id);
+    assert!(lines.iter().all(|x| x["event"] != "family.revoked"));
+    let applied = lines.last().unwrap();
+    assert_eq!(applied["event"], "realm.applied");
+    assert_eq!(applied["details"], json!({"clients_removed": [cid]}));
     let reg: Value =
         serde_json::from_slice(&std::fs::read(l.env.lib("config/registry.json")).unwrap()).unwrap();
     assert_eq!(reg["gate_hosts"], json!({}));

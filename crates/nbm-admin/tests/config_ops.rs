@@ -357,7 +357,7 @@ async fn client_rotate_revoke_previous_removes_prev_hash() {
 }
 
 #[tokio::test]
-async fn client_rotate_revoke_families_journals_detection_entry() {
+async fn client_rotate_revoke_families_journals_one_counted_line() {
     let l = live().await;
     let r = l.create_shop().await;
     let id = r["realm_id"].as_str().unwrap().to_owned();
@@ -369,6 +369,10 @@ async fn client_rotate_revoke_families_journals_detection_entry() {
     );
     assert_eq!(out["families_revoked"], 0);
     assert_eq!(last_events(&l, &id, 1), ["client.secret_rotated"]);
+    assert_eq!(
+        l.journal_lines(&id).last().unwrap()["details"],
+        json!({"families_revoked": 0})
+    );
     l.sql(
         &id,
         &format!(
@@ -386,21 +390,17 @@ async fn client_rotate_revoke_families_journals_detection_entry() {
         &l.call("client.rotate", rotate("shop", false, true)).await,
     );
     assert_eq!(out["families_revoked"], 2);
+    // One line stands for every family revoked, with their count.
     assert_eq!(
-        last_events(&l, &id, 3),
-        ["client.secret_rotated", "family.revoked", "family.revoked"]
+        last_events(&l, &id, 2),
+        ["client.secret_rotated", "client.secret_rotated"]
     );
     let lines = l.journal_lines(&id);
-    let gids: Vec<_> = lines[lines.len() - 2..]
-        .iter()
-        .map(|x| x["subject"]["gid"].as_str().unwrap().to_owned())
-        .collect();
-    assert_eq!(
-        gids,
-        ["01jf0000000000000000000006", "01jf0000000000000000000007"]
-    );
-    assert_eq!(lines.last().unwrap()["origin"], "admin");
-    // Exactly the journaled families were revoked by the rotation: f3 (other client) and
+    let last = lines.last().unwrap();
+    assert_eq!(last["details"], json!({"families_revoked": 2}));
+    assert_eq!(last["subject"], json!({"client_id": cid}));
+    assert_eq!(last["origin"], "admin");
+    // Exactly the client's live families were revoked by the rotation: f3 (other client) and
     // f4 (already revoked, reason kept) are untouched.
     let n = |w: &str| l.count(&id, &format!("SELECT COUNT(*) FROM families WHERE {w}"));
     assert_eq!(n("revoke_reason = 'secret_rotated'"), 2);

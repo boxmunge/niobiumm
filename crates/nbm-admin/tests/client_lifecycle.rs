@@ -186,13 +186,12 @@ async fn client_left_without_redirect_uris_loses_secret_and_families() {
         .journal_lines(&id)
         .iter()
         .rev()
-        .take(3)
+        .take(2)
         .map(|x| x["event"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(
-        events,
-        ["family.revoked", "client.secret_rotated", "realm.applied"]
-    );
+    assert_eq!(events, ["client.secret_rotated", "realm.applied"]);
+    let last = l.journal_lines(&id).last().unwrap().clone();
+    assert_eq!(last["details"]["families_revoked"], 1, "{last}");
     // The same spec again changes nothing more.
     let out = ok("realm.apply", &l.apply(args("shop", 2, spec, None)).await);
     assert_eq!(out["revision"], 2);

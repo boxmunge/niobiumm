@@ -9,7 +9,7 @@ pub(crate) mod plan;
 mod validate;
 
 pub use args::ApplyArgs;
-pub use effects::{applied_lines, audit, Requester};
+pub use effects::{applied_lines, audit, Requester, CLIENTS_REMOVED};
 pub(crate) use plan::rotate_secret;
 pub use plan::{plan_apply, ApplyPlan};
 pub use validate::validate_apply;

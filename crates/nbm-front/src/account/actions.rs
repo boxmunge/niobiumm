@@ -8,6 +8,7 @@ use crate::cookies::FormPurpose;
 use crate::http::api_error::{ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::rate::RateKey;
 use crate::realm_ctx::RealmCtx;
 use crate::session::{cookie, SessionCtx};
 use crate::stage::{staged_write_with, ClaimedActor, CredentialId, FrontEvent, Staged};
@@ -238,6 +239,11 @@ pub(super) async fn remove(
     .await;
     match removed {
         Ok(Removal::Done(sids)) => {
+            // Never refused, but counted: a member's adds and removals share one budget.
+            state
+                .volume()
+                .passkey_changes
+                .count(&realm.realm_id, &RateKey::User(user), now);
             let own = sids.contains(&ctx.public_sid);
             let page = if own { "sign-in" } else { "account" };
             reply(&realm, &next(&realm, page), own)

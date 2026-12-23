@@ -315,3 +315,23 @@ async fn revoke_missing_token_invalid_request() {
     let e: Value = serde_json::from_str(&got.2).unwrap();
     assert_eq!(e["error"], "invalid_request");
 }
+
+/// `/revoke` counts towards the client's `/token` request volume: once it is used up, a
+/// revocation answers `429` with `Retry-After` and writes nothing.
+#[tokio::test]
+async fn revoke_counts_towards_the_client_request_volume() {
+    let s = shop().await;
+    let realm = s.front.env.id;
+    let key = crate::rate::RateKey::Client(s.client);
+    let now = s.front.realm().await.clock.now();
+    let volume = &s.front.state.volume().token_per_client;
+    for _ in 1..crate::rate::TOKEN_PER_CLIENT {
+        volume.allow(&realm, &key, now, crate::rate::TOKEN_PER_CLIENT);
+    }
+    assert_empty_ok(&revoke(&s, "nbmrt_unknown").await);
+    let before = snapshot(&s);
+    let (status, headers, _) = revoke(&s, "nbmrt_unknown").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(headers.contains_key("retry-after"));
+    assert_eq!(snapshot(&s), before);
+}

@@ -1,5 +1,5 @@
 //! Adding a passkey to a signed-in account (spec §5.3). The start needs a recent
-//! authentication; the finish checks that the session it was started in still stands, stores
+//! authentication and counts towards the member's passkey changes (spec §13); the finish checks that the session it was started in still stands, stores
 //! the passkey and journals it. Every refusal that consumed the ceremony answers one uniform
 //! `passkey_failed`.
 use crate::ceremony::api::{self, JsonBody};
@@ -11,6 +11,7 @@ use crate::cookies::FormPurpose;
 use crate::http::api_error::{ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::rate::{Decision, RateKey, PASSKEY_CHANGES};
 use crate::realm_ctx::RealmCtx;
 use crate::session::SessionCtx;
 use crate::stage::{ClaimedActor, CredentialId, FrontEvent, Staged};
@@ -78,8 +79,16 @@ async fn start(
     if !ctx.recent(realm.clock.now()) {
         return bound::reauth_required();
     }
-    let fail = |e: NbmError| engine::unavailable(&realm, START_ROUTE, &rid, &e);
     let user = ctx.user_id;
+    if let Decision::Throttled { retry_after } = state.volume().passkey_changes.allow(
+        &realm.realm_id,
+        &RateKey::User(user),
+        realm.clock.now(),
+        PASSKEY_CHANGES,
+    ) {
+        return api::throttled(retry_after);
+    }
+    let fail = |e: NbmError| engine::unavailable(&realm, START_ROUTE, &rid, &e);
     let held = match realm.store.read(move |tx| load(tx, &user)).await {
         Ok(h) => h,
         Err(e) => return fail(e),

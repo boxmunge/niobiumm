@@ -196,7 +196,7 @@ fn enrolment_and_limits_roundtrip_and_stay_absent_when_unset() {
 }
 
 #[test]
-fn all_seven_effective_defaults() {
+fn all_eight_effective_defaults() {
     use nbm_store::limits::{Limits, RANGES};
     let e = Limits::default().effective();
     let got = [
@@ -207,8 +207,9 @@ fn all_seven_effective_defaults() {
         e.ceremonies_per_realm,
         e.failures_per_ip_per_10min,
         e.authorize_per_ip_per_min,
+        e.journal_quota_mib,
     ];
-    assert_eq!(got, [1_000, 20_000, 300, 200, 20_000, 300, 600]);
+    assert_eq!(got, [1_000, 20_000, 300, 200, 20_000, 300, 600, 1_024]);
     assert_eq!(got, RANGES.map(|r| r.1));
 }
 

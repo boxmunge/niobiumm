@@ -164,6 +164,20 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         Added::Counted(entry.1)
     }
 
+    /// Raises `key`'s count in the window holding `now` to at least `to`. A key with no count
+    /// in that window (not counted, the budget being full) is left alone.
+    pub(crate) fn raise_to(&self, realm: &RealmId, key: &K, now: i64, to: u32) {
+        let start = window_start(now, self.window);
+        if let Some((w, n)) = lock(&self.realms)
+            .get_mut(realm)
+            .and_then(|c| c.keys.get_mut(key))
+        {
+            if *w == start {
+                *n = (*n).max(to);
+            }
+        }
+    }
+
     /// Drops every realm's ended windows and gives their keys back to the budget.
     pub(crate) fn sweep(&self, now: i64) {
         let start = window_start(now, self.window);

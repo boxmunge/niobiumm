@@ -1,0 +1,306 @@
+//! Free space where `admin` journals (spec §4.3 "Journal space"). While the journal or the
+//! witness filesystem has less than [`FLOOR_BYTES`] free, `admin` keeps
+//! `witness/journal-space-low`, and while it exists `front` refuses changes that grant access
+//! in every realm. Nothing that removes access is refused for space.
+//!
+//! A reserve file of [`RESERVE_BYTES`] in the journal directory keeps room for those changes
+//! when something else fills the filesystem. `admin` writes it on its poll once free space is
+//! under [`ARM_BELOW_BYTES`] (a roomy filesystem needs none) while still above the floor with
+//! room for it, and deletes it once free space is under its size, on its poll and before
+//! every journal commit.
+use crate::paths::Paths;
+use nbm_store::witness::{witness_space_low_path, WITNESS_MODE};
+use nbm_types::fsutil::atomic_write;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+/// Free bytes under which changes that grant access are paused.
+pub const FLOOR_BYTES: u64 = 1 << 30;
+
+/// The size of the reserve file.
+pub const RESERVE_BYTES: u64 = 64 << 20;
+
+/// Free bytes under which the reserve is written.
+pub const ARM_BELOW_BYTES: u64 = 4 << 30;
+
+/// The reserve file's name in the journal directory.
+pub const RESERVE_NAME: &str = "space-reserve";
+
+/// The floor and the reserve size; tests use small ones.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub floor: u64,
+    pub reserve: u64,
+    pub arm_below: u64,
+}
+
+pub const LIMITS: Limits = Limits {
+    floor: FLOOR_BYTES,
+    reserve: RESERVE_BYTES,
+    arm_below: ARM_BELOW_BYTES,
+};
+
+/// Bytes an unprivileged writer may still use on the filesystem holding `dir`.
+///
+/// # Errors
+/// Any I/O error opening `dir` or reading its filesystem's figures.
+pub fn available(dir: &Path) -> io::Result<u64> {
+    let s = rustix::fs::fstatvfs(File::open(dir)?)?;
+    Ok(s.f_bavail.saturating_mul(s.f_frsize))
+}
+
+/// The smaller of the journal and witness filesystems' free bytes.
+///
+/// # Errors
+/// As [`available`], for either directory.
+pub fn free(paths: &Paths) -> io::Result<u64> {
+    Ok(available(&paths.journal_dir())?.min(available(&paths.witness_dir())?))
+}
+
+#[must_use]
+pub fn reserve_path(paths: &Paths) -> PathBuf {
+    paths.journal_dir().join(RESERVE_NAME)
+}
+
+/// Where free space stands after [`settle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Standing {
+    pub free: u64,
+    /// Under the floor: the marker exists.
+    pub low: bool,
+    pub reserve_held: bool,
+}
+
+/// What [`settle`] changed, for the log.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Changed {
+    pub marker: Option<bool>,
+    pub reserve: Option<bool>,
+}
+
+/// Brings the marker and the reserve in line with `free`. A `free` that could not be measured
+/// sets the marker (grants pause until it can be) and is returned as the error. `refill`
+/// allows writing the reserve: the poll does, a commit never does.
+///
+/// # Errors
+/// The measuring error; any I/O error creating or removing the marker or the reserve.
+pub fn settle(
+    paths: &Paths,
+    free: io::Result<u64>,
+    limits: Limits,
+    refill: bool,
+) -> io::Result<(Standing, Changed)> {
+    let marker = witness_space_low_path(&paths.witness_dir());
+    let free = match free {
+        Ok(f) => f,
+        Err(e) => {
+            set_marker(&marker, true)?;
+            return Err(e);
+        }
+    };
+    let low = free < limits.floor;
+    let mut changed = Changed {
+        marker: set_marker(&marker, low)?.then_some(low),
+        reserve: None,
+    };
+    let reserve = reserve_path(paths);
+    let mut held = exists(&reserve)?;
+    if held && free < limits.reserve {
+        std::fs::remove_file(&reserve)?;
+        File::open(paths.journal_dir())?.sync_all()?;
+        (held, changed.reserve) = (false, Some(false));
+    } else if !held
+        && refill
+        && free < limits.arm_below
+        && free >= limits.floor.saturating_add(limits.reserve)
+    {
+        write_reserve(&reserve, limits.reserve)?;
+        (held, changed.reserve) = (true, Some(true));
+    }
+    Ok((
+        Standing {
+            free,
+            low,
+            reserve_held: held,
+        },
+        changed,
+    ))
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates or removes the marker; says whether it changed.
+fn set_marker(path: &Path, on: bool) -> io::Result<bool> {
+    match (exists(path)?, on) {
+        (false, true) => atomic_write(path, b"", WITNESS_MODE).map(|()| true),
+        (true, false) => {
+            std::fs::remove_file(path)?;
+            if let Some(dir) = path.parent() {
+                File::open(dir)?.sync_all()?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Writes `size` zero bytes to a temporary file, syncs it and renames it into place.
+fn write_reserve(path: &Path, size: u64) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    let written = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        let chunk = vec![0u8; 1 << 20];
+        let mut left = size;
+        while left > 0 {
+            let n = left.min(1 << 20);
+            let part = chunk
+                .get(..usize::try_from(n).map_err(io::Error::other)?)
+                .ok_or_else(|| io::Error::other("reserve chunk out of range"))?;
+            f.write_all(part)?;
+            left = left.saturating_sub(n);
+        }
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)?;
+        File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+fn log(r: &io::Result<(Standing, Changed)>, floor: u64) {
+    match r {
+        Ok((s, c)) => {
+            match c.marker {
+                Some(true) => eprintln!(
+                    "admin: {} bytes free for the journal, under the {floor}-byte floor; front pauses changes that grant access in every realm",
+                    s.free
+                ),
+                Some(false) => eprintln!(
+                    "admin: {} bytes free for the journal; changes that grant access resume",
+                    s.free
+                ),
+                None => {}
+            }
+            match c.reserve {
+                Some(false) => eprintln!(
+                    "admin: {} bytes free for the journal; the space reserve was released for changes that remove access",
+                    s.free
+                ),
+                Some(true) => eprintln!("admin: the journal space reserve was written"),
+                None => {}
+            }
+        }
+        Err(e) => eprintln!(
+            "admin: free space for the journal could not be checked: {e}; changes that grant access stay paused"
+        ),
+    }
+}
+
+/// The flusher's check, every poll: may write the reserve back.
+pub(crate) fn poll(paths: &Paths) {
+    let r = settle(paths, free(paths), LIMITS, true);
+    log(&r, LIMITS.floor);
+}
+
+/// Before a journal commit: may release the reserve, never writes it, and never stops the
+/// commit.
+pub(crate) fn before_commit(paths: &Paths) {
+    let r = settle(paths, free(paths), LIMITS, false);
+    log(&r, LIMITS.floor);
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const SMALL: Limits = Limits {
+        floor: 1000,
+        reserve: 100,
+        arm_below: 4000,
+    };
+
+    fn root() -> (tempfile::TempDir, Paths) {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(d.path().to_path_buf());
+        std::fs::create_dir_all(paths.journal_dir()).unwrap();
+        std::fs::create_dir_all(paths.witness_dir()).unwrap();
+        (d, paths)
+    }
+
+    fn marker(p: &Paths) -> bool {
+        nbm_store::witness::space_low(&p.witness_dir()).unwrap()
+    }
+
+    #[test]
+    fn free_space_is_measured() {
+        let (_d, p) = root();
+        assert!(free(&p).unwrap() > 0);
+    }
+
+    #[test]
+    fn under_the_floor_the_marker_is_kept_and_removed_once_above() {
+        let (_d, p) = root();
+        let (s, c) = settle(&p, Ok(999), SMALL, false).unwrap();
+        assert!(s.low && marker(&p));
+        assert_eq!(c.marker, Some(true));
+        let (_, c) = settle(&p, Ok(500), SMALL, false).unwrap();
+        assert_eq!(c.marker, None);
+        let (s, c) = settle(&p, Ok(1000), SMALL, false).unwrap();
+        assert!(!s.low && !marker(&p));
+        assert_eq!(c.marker, Some(false));
+    }
+
+    #[test]
+    fn space_that_cannot_be_measured_pauses_grants() {
+        let (_d, p) = root();
+        assert!(settle(&p, Err(io::Error::other("no")), SMALL, true).is_err());
+        assert!(marker(&p));
+        assert!(!reserve_path(&p).exists());
+    }
+
+    #[test]
+    fn the_reserve_is_written_when_space_tightens_and_released_under_its_own_size() {
+        let (_d, p) = root();
+        // A roomy filesystem needs none.
+        let (s, _) = settle(&p, Ok(5000), SMALL, true).unwrap();
+        assert!(!s.reserve_held);
+        // Room for the floor but not the reserve on top: not written.
+        let (s, _) = settle(&p, Ok(1050), SMALL, true).unwrap();
+        assert!(!s.reserve_held);
+        // A commit never writes it.
+        let (s, _) = settle(&p, Ok(3000), SMALL, false).unwrap();
+        assert!(!s.reserve_held);
+        let (s, c) = settle(&p, Ok(3000), SMALL, true).unwrap();
+        assert!(s.reserve_held);
+        assert_eq!(c.reserve, Some(true));
+        assert_eq!(std::fs::metadata(reserve_path(&p)).unwrap().len(), 100);
+        // Under the floor it is kept until free space is under its own size.
+        let (s, _) = settle(&p, Ok(200), SMALL, false).unwrap();
+        assert!(s.low && s.reserve_held);
+        let (s, c) = settle(&p, Ok(99), SMALL, false).unwrap();
+        assert!(!s.reserve_held && !reserve_path(&p).exists());
+        assert_eq!(c.reserve, Some(false));
+        // Not written back while under the floor; kept once written, however roomy.
+        let (s, _) = settle(&p, Ok(900), SMALL, true).unwrap();
+        assert!(!s.reserve_held);
+        settle(&p, Ok(3000), SMALL, true).unwrap();
+        let (s, _) = settle(&p, Ok(9000), SMALL, true).unwrap();
+        assert!(s.reserve_held);
+    }
+}

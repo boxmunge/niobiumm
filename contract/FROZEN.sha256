@@ -1,6 +1,6 @@
 # SHA-256 of every file under contract/v2 (sha256sum format; check with: cd contract && sha256sum -c FROZEN.sha256).
 # The contract_vectors test fails on any difference. Changing a file is a new contract version.
-2a390ffd7f61a0b35b57bc3dd052f533fcf27269b7f5d385e26b738ebf5c2581  v2/CONTRACT.md
+939638f822a83a55a778987902d94f946ec6756ca3b15eaff31cb510307d2c9f  v2/CONTRACT.md
 3f75a722fa24c48f6826eb1701b93732ed0c5f29191b11eee3062729552726f5  v2/resource-budget.json
 a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-budget.schema.json
 9adadb5036506f021dc3e89bc8f5d52206900c86f4304a3021680a96de1de7dc  v2/schemas/asset.put.args.json
@@ -9,13 +9,13 @@ a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-bu
 ebe6548acd9b0d9fe478fa9460e85dd22636c7a7f51ecfe45dc2bb0b8a377c59  v2/schemas/audit.export.result.json
 be89e31a8a6f9e8f66b2b29853b2631a6c557c6c66217a663fe5e9c13afde82e  v2/schemas/client.rotate.args.json
 1af892d7093a94a5790b51d9e0217b50450a52e5b3c378001b6f6c7adf516f1d  v2/schemas/client.rotate.result.json
-7cd205acef59994dfe3726365772d5788bde638fa8c58e960a9938a347eb97ab  v2/schemas/common.json
+23c9dc25db5e7abf5521e5498b185e9ebb614ce68d65842d3c4508a3df8cd5c3  v2/schemas/common.json
 87e5b33fec0d6fc1d062f2e3545736d8b2f8d4d2768a7c1fe4c45c72f5178a4e  v2/schemas/envelope.request.json
 dd0ef070c76b23324cbf947c29cb310a36c9691b5daf4e273765ef95ef35442f  v2/schemas/envelope.response.json
 6311d5806fa4b114a86564c038184da477db3208fe77a9c5c5ef60894d13999f  v2/schemas/export.snapshot.args.json
 b4a884b532f5b30699e5a242f8c4db2f11425b63db5c40e08fa1de1fb8cfbced  v2/schemas/export.snapshot.result.json
 9bc2e81e0627ac8733c94b5f0c93baacc014e13ec3b3a3dbf34fa5be814dc376  v2/schemas/health.args.json
-15cc599c6c17bec0e42231e9ef742791cf965cc7cf03af5a9ee5521553e8a027  v2/schemas/health.result.json
+cde75d8f7e8b77ac2ea24f0a3652c684e03a3124431ce85cf3fd957f7674549a  v2/schemas/health.result.json
 46af91c84e41d639e5420fe24e5758b55a3b55ed882ae6da44a55358edb22095  v2/schemas/index.json
 c47f3e1d0c0bc5cf71b9458be3b12d6ba99eaa997b59adcca12c40278dc56a13  v2/schemas/invite.create.args.json
 c4af7d0cb46a08c79e9a12006975af1919305a3f013948b8bb0362ae7a9c8aea  v2/schemas/invite.create.result.json

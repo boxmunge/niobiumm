@@ -156,6 +156,7 @@ pub fn run(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmError> {
             )
         })?;
     let now = c.clock.now();
+    crate::space::before_commit(c.paths);
     let mut store = open_store(&c.paths.store(&c.realm_id), &c.realm_id, OpenMode::Admin)?;
     // The audit record commits in the same transaction as the change. A malformed last audit row
     // forged by front makes this append fail (Tampered) and the op refuse: accepted,

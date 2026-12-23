@@ -3,7 +3,8 @@
 use crate::error::StoreError;
 use crate::open::Store;
 use crate::schema::{
-    schema_hash, MIGRATION_V2, MIGRATION_V3, SCHEMA_V2_HASH, SCHEMA_V3_HASH, STORE_SCHEMA,
+    schema_hash, MIGRATION_V2, MIGRATION_V3, MIGRATION_V4, SCHEMA_V2_HASH, SCHEMA_V3_HASH,
+    SCHEMA_V4_HASH, STORE_SCHEMA,
 };
 use rusqlite::Transaction;
 
@@ -36,6 +37,12 @@ static MIGRATIONS: &[Migration] = &[
         expected_hash: SCHEMA_V3_HASH,
         apply: v3,
     },
+    Migration {
+        to: 4,
+        name: "credential_rows_not_reused",
+        expected_hash: SCHEMA_V4_HASH,
+        apply: v4,
+    },
 ];
 
 fn v2(tx: &Transaction) -> Result<(), StoreError> {
@@ -45,6 +52,11 @@ fn v2(tx: &Transaction) -> Result<(), StoreError> {
 
 fn v3(tx: &Transaction) -> Result<(), StoreError> {
     tx.execute_batch(MIGRATION_V3)
+        .map_err(|e| StoreError::sqlite(tx, e))
+}
+
+fn v4(tx: &Transaction) -> Result<(), StoreError> {
+    tx.execute_batch(MIGRATION_V4)
         .map_err(|e| StoreError::sqlite(tx, e))
 }
 

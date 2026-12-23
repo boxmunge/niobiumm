@@ -198,6 +198,8 @@ impl Update {
                 &mut journal,
             )?;
             fault_point!("apply.committed");
+            // A changed journal_quota_mib takes effect now, not at the next flush.
+            crate::quota::after_flush(paths, id);
         } else if !to_remove.is_empty() {
             // No commit, but the clean-up will delete images: record that first.
             let details = effects::apply_details(&plan, &to_remove);

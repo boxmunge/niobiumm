@@ -400,3 +400,26 @@ async fn account_actions_need_origin_and_token() {
     assert_eq!(count(&front, "sessions WHERE ended_at IS NULL"), 1);
     assert!(events(&front).is_empty());
 }
+
+/// Removing a passkey counts towards the member's passkey changes but is never refused for it.
+#[tokio::test]
+async fn removal_counts_towards_passkey_changes_and_is_never_refused() {
+    use crate::rate::{RateKey, PASSKEY_CHANGES};
+    let (front, mut b, user) = member().await;
+    let realm = front.env.id;
+    let key = RateKey::User(nbm_types::UserId::parse(&user).unwrap());
+    let changes = &front.state.volume().passkey_changes;
+    let now = front.realm().await.clock.now();
+    for _ in 0..PASSKEY_CHANGES {
+        changes.allow(&realm, &key, now, PASSKEY_CHANGES);
+    }
+    let c2 = add_row(&front, &user, "second");
+    let (status, v) = post(&front, &mut b, "passkeys/remove", json!({"passkey": c2})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(count(&front, "credentials"), 1);
+    let (front, mut b, user) = member().await;
+    let c2 = add_row(&front, &user, "second");
+    let (status, v) = post(&front, &mut b, "passkeys/remove", json!({"passkey": c2})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(front.state.volume().passkey_changes.keys(&front.env.id), 1);
+}

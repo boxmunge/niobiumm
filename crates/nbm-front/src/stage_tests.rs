@@ -452,6 +452,27 @@ fn a_full_journal_pauses_grants_and_still_stages_revocations() {
 }
 
 #[test]
+fn low_journal_space_pauses_grants_and_still_stages_revocations() {
+    let rt = rt();
+    let e = env(&rt);
+    fs::write(
+        nbm_store::witness::witness_space_low_path(&e.paths.witness_dir()),
+        b"",
+    )
+    .unwrap();
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RealmNotReady);
+    assert!(err.message.contains("free space"), "{}", err.message);
+    assert_eq!(e.users(&rt), 0, "the change rolled back with its events");
+    assert!(e.rows(&rt).is_empty());
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
+        .unwrap();
+    assert_eq!(e.rows(&rt).len(), 1);
+}
+
+#[test]
 fn a_large_backlog_pauses_grants_and_still_stages_revocations() {
     let rt = rt();
     let e = env(&rt);

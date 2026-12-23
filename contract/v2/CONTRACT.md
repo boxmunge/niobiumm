@@ -6,7 +6,7 @@ Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It chang
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
 
-Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind, a journal quota, and restore refinements (see "Changes in 2.3"). Additive schema changes only (two new health warning codes); the image label and `health.contract` stay `2`.
+Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind, a journal quota and a journal free-space floor, restore refinements, and a per-client count for `/revoke` (see "Changes in 2.3"). Additive schema changes only (three new health warning codes); the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -59,7 +59,7 @@ Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.cont
 - §6.5: an apply that leaves an existing client with no `redirect_uris` (gate-only) removes its secret and revokes its refresh families, journaled as a detection-only `client.secret_rotated` entry and one `family.revoked` entry per family. A client with no `redirect_uris` never authenticates at `/token`, `/revoke` or `/enrol`. An apply that removes a client, or removes a client's `enrolment`, voids that client's outstanding enrolments; giving it `enrolment` again revives none of them.
 - §6.10: `revoke_previous: true` also voids every outstanding enrolment the client created.
 - §6.15: `retire_previous_now: true` also retires any key still `retiring` from an earlier rotation, and deletes its private key, so only the two new keys remain in JWKS.
-- §2.3, §6.16: a realm journal has a quota. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
+- §2.3, §6.5, §6.16: a realm journal has a quota, the new `spec.limits` key `journal_quota_mib` (MiB; default 1,024, range 64-65,536). Raising it is how the owner resumes grants for a realm whose journal has reached it; the marker follows the new quota as soon as the apply commits. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
 - §6.20, §9.3 check 3: `restore.finalise` refuses with `conflict` a snapshot whose attested head is after `replay_until_seq` (field `/args/replay_until_seq`), and a snapshot whose attested head is after the cut of an earlier `journal.rejected` but before that entry (field `/args/realm`). Such a snapshot already holds what was written after the cut. Restore an older snapshot, or one taken after that finalise.
 - §6.20, §9.3 check 3: changes staged in the replaced store that may not have reached the journal are a gap. Without `accept_journal_gap`, finalise refuses with `conflict` at `/args/accept_journal_gap`; with it, the result says `journal: "gap"` and the journal is not re-anchored.
 - §9.2: before stopping the containers, the control plane calls `journal.export` (which flushes) and checks that `health.realms[].journal_pending` is 0 for the realm, so nothing staged is left behind with the replaced store.
@@ -67,6 +67,8 @@ Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.cont
 - §9.3 steps 7 and 11: with `replay_until_seq`, finalise always appends `journal.rejected`, with an empty `rejected` list when nothing was rejected, and splits a long list over several `journal.rejected` entries with the same `after_seq`. A replay already reads every `journal.rejected`, so readers see no difference.
 - §9.2 step 3 also removes a `<realm_id>.sqlite-journal`. A store is always in WAL mode, so `admin` and `front` refuse to open a store with a rollback journal beside it (the realm is not ready) rather than play the journal back.
 - §9.2 and §6.18: the restore steps now start with `journal.export` and the `journal_pending` check, and say when to go on only with the owner's consent. The `journal.export` result gains `flush` and `flush_message` on each realm entry and a `not_copied` list.
+- §2.3, §6.16: the journal and witness filesystems have a free-space floor (1 GiB). `witness/journal-space-low` exists while either has less free space than that, or while `admin` cannot measure it, and the instance warning `journal_space_low` reports it. While it exists, `front` refuses changes that grant access in every realm, as for a realm over its journal quota. Once free space is under 4 GiB, `admin` keeps a 64 MiB reserve file, `journal/space-reserve`, which it deletes when free space falls under 64 MiB so that changes that remove access still fit, and writes again once free space is back above the floor. The control plane never touches either file.
+- §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
@@ -156,8 +158,8 @@ Paths are inside the containers. The control plane chooses the host paths and se
 |---|---|---|---|---|---|
 | `/var/lib/niobiumm/data` | rw | | rw | `realms/<realm_id>.sqlite` (with `-wal` and `-shm`), one file per realm: members, passkeys, role assignments, invites, sessions, tokens, audit. Also `outbox-pending/<realm_id>`, the empty marker files `front` touches to ask `admin` to flush the journal. | **Only** through `export.snapshot`. A raw copy of a live file is not a backup. |
 | `/var/lib/niobiumm/config` | ro | | rw | `registry.json` (the derived slug and gate-host index) and `<realm_id>.json`: the realm's configuration. It holds the realm settings (the brand included), roles, clients, secret hashes, redirect URIs, gate routes and public keys. Also `assets/<realm_id>/<sha256>`, the brand image files stored by `asset.put` (§6.22). Only `admin` writes any of it. | **Never.** The configuration is derived: `restore.finalise` rebuilds it from the journal's `realm.applied` entries (§9.3). Brand images are not in the journal; the control plane keeps their source files and puts them again after a rebuild (§6.22). |
-| `/var/lib/niobiumm/journal` | | | rw | `instance.jsonl`, plus `<realm_id>.jsonl` per realm. `admin` is the only writer. | Its own off-box stream, through `journal.export`. Never restored together with realm data. |
-| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one), and `<realm_id>.journal-full` (empty, present while the realm journal is over its quota, §6.16) | **Never.** |
+| `/var/lib/niobiumm/journal` | | | rw | `instance.jsonl`, plus `<realm_id>.jsonl` per realm. `admin` is the only writer. Also `space-reserve`, a file of zeros that holds room for changes that remove access (§6.16); it is not part of the journal. | Its own off-box stream, through `journal.export`. Never restored together with realm data. |
+| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one), and `<realm_id>.journal-full` (empty, present while the realm journal is over its quota, §6.16). Also `journal-space-low` (empty, present while free space for the journal is under the floor, §6.16) | **Never.** |
 | `/var/lib/niobiumm/keys` | | rw | | Private signing keys | **Never.** A restore always replaces keys (§9). |
 | `/var/lib/niobiumm/export` | | | rw | Output of `export.snapshot`, `journal.export` and `audit.export` | The control plane collects files from here and deletes them. |
 | `/run/niobiumm/signer` | ro | rw | ro | `signer.sock` (mode 0660, group 64100; signer is a member through supplementary group 64100). `front` and `admin` mount it read-only, so they can connect but can't replace the socket. `admin` also checks, with `SO_PEERCRED`, that the socket it connected to belongs to uid 64102. | n/a |
@@ -691,6 +693,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 | `ceremonies_per_realm` | 20,000 | 1,000-200,000 |
 | `failures_per_ip_per_10min` | 300 | 10-10,000 |
 | `authorize_per_ip_per_min` | 600 | 10-10,000 |
+| `journal_quota_mib` | 1,024 | 64-65,536 |
 
 Fixed, and not settings: three open ceremonies per browser cookie, ten failures per browser, and every `/token`, userinfo and gate limit.
 
@@ -926,11 +929,13 @@ Journaled as a detection-only `keys.rotated` entry.
   - `signer_throttled`;
   - `no_signable_admin`: the realm has no active realm admin with a passkey (§6.6);
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
-  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (1 GiB);
-  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work.
+  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (`journal_quota_mib`, §6.5; 1 GiB by default);
+  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work. A journal never shrinks, so the remedy is to raise `journal_quota_mib` with `realm.apply`, after checking what grew it (`journal.export`).
 
   The list may be empty. Unknown codes are a contract change.
-- The top-level `warnings` list carries instance-level conditions with the same shape. Today that is only `unknown_store`, which names the file but belongs to no realm. It may be empty.
+- The top-level `warnings` list carries instance-level conditions with the same shape. It may be empty. The codes are:
+  - `unknown_store`, which names the file but belongs to no realm;
+  - `journal_space_low`: the journal or witness filesystem has less than 1 GiB free, or its free space can't be measured. Changes that grant access are refused with `503` in every realm until it is back above that; changes that remove access, and every admin-socket op, still work. To clear it, free space on that filesystem or grow it.
 
 The IdP never refuses `health`.
 

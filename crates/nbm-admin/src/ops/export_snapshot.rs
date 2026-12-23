@@ -137,6 +137,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
 
 /// Flushes, copies and journals `snapshot.taken`, all on one locked journal file.
 fn ready_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
+    crate::space::before_commit(&j.paths);
     let mut store =
         open_store(&j.paths.store(&j.id), &j.id, OpenMode::Admin).map_err(store_err(&j.slug))?;
     let mut journal = JournalFile::open(&j.paths.realm_journal(&j.id))?;

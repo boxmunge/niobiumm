@@ -290,3 +290,22 @@ async fn realm_applied_carries_enrolment_and_set_limits_only() {
         .unwrap();
     assert_eq!(app["enrolment"], json!({"roles": [], "name_hint": true}));
 }
+
+/// The journal quota is a realm limit; an apply that changes it brings the realm's marker up
+/// to date at once.
+#[tokio::test]
+async fn an_apply_brings_the_journal_quota_marker_up_to_date() {
+    let l = live().await;
+    let created = l.create_shop().await;
+    let id = nbm_types::RealmId::parse(created["realm_id"].as_str().unwrap()).unwrap();
+    let marker = nbm_store::witness::witness_journal_full_path(&l.env.lib("witness"), &id);
+    std::fs::write(&marker, b"").unwrap();
+    let mut s = shop_spec();
+    s["limits"] = json!({"journal_quota_mib": 2048});
+    let r = ok("realm.apply", &l.apply(args("shop", 1, s, None)).await);
+    assert_eq!(
+        r["diff"]["realm"]["limits"]["to"],
+        json!({"journal_quota_mib": 2048})
+    );
+    assert!(!marker.exists());
+}

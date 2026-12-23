@@ -12,7 +12,7 @@ use crate::rate_table::{Added, CountTable, KeyBudget};
 use crate::realm_ctx::RealmCtx;
 use nbm_store::limits::Effective;
 use nbm_store::StoreError;
-use nbm_types::{ClientId, ErrorCode, NbmError, RealmId};
+use nbm_types::{ClientId, ErrorCode, NbmError, RealmId, UserId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::num::NonZeroU32;
@@ -74,12 +74,15 @@ pub enum RateKey {
     /// `ClientIp::rate_key`: the IPv4 address, or the IPv6 `/64` prefix.
     Ip(IpRateKey),
     Client(ClientId),
+    /// A signed-in member, for limits on what a member does to their own account.
+    User(UserId),
 }
 
 #[derive(PartialEq, Eq)]
 enum KeyKind {
     Ip,
     Client,
+    User,
 }
 
 impl RateKey {
@@ -87,6 +90,7 @@ impl RateKey {
         match self {
             Self::Ip(_) => KeyKind::Ip,
             Self::Client(_) => KeyKind::Client,
+            Self::User(_) => KeyKind::User,
         }
     }
 
@@ -94,6 +98,7 @@ impl RateKey {
         match self {
             Self::Ip(k) => k.as_str().as_bytes().to_vec(),
             Self::Client(c) => c.to_string().into_bytes(),
+            Self::User(u) => u.to_string().into_bytes(),
         }
     }
 }
@@ -346,6 +351,7 @@ impl MemKey {
         h.update(match key.kind() {
             KeyKind::Ip => b"i",
             KeyKind::Client => b"c",
+            KeyKind::User => b"u",
         });
         h.update(key.bytes());
         let digest: [u8; 32] = h.finalize().into();
@@ -387,6 +393,19 @@ impl VolumeLimiter {
         }
     }
 
+    /// Counts one request from `key` whatever its count: for changes that are never refused
+    /// but still use up what [`Self::allow`] grants.
+    pub fn count(&self, realm: &RealmId, key: &RateKey, now: i64) {
+        self.table.add(realm, &MemKey::of(key), now, None);
+    }
+
+    /// Uses up `key`'s remaining requests in the current window: it is throttled until the
+    /// window ends. Returns the seconds until then.
+    pub fn use_up(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> u64 {
+        self.table.raise_to(realm, &MemKey::of(key), now, limit);
+        until_window_end(now, self.window)
+    }
+
     #[cfg(test)]
     pub(crate) fn keys(&self, realm: &RealmId) -> usize {
         self.table.len(realm)
@@ -394,6 +413,7 @@ impl VolumeLimiter {
 }
 
 const MINUTE: NonZeroU32 = NonZeroU32::MIN.saturating_add(59);
+const TEN_MINUTES: NonZeroU32 = NonZeroU32::MIN.saturating_add(599);
 
 /// The `/token` request limit per client, per minute. Fixed.
 pub const TOKEN_PER_CLIENT: u32 = 300;
@@ -401,19 +421,24 @@ pub const TOKEN_PER_CLIENT: u32 = 300;
 pub const USERINFO: u32 = 600;
 /// The gate callback limit per IP key, per minute. Fixed.
 pub const GATE_CALLBACK: u32 = 30;
+/// Passkey changes per member, per 10 minutes: adding starts and removals count, and past it
+/// adding is refused (removing never is). Fixed.
+pub const PASSKEY_CHANGES: u32 = 10;
 
-/// The success-path limiters of spec §13, all per minute. The limit is the caller's: the
-/// realm's `ceremony_starts_per_ip_per_min` and `authorize_per_ip_per_min`, or a constant above.
+/// The success-path limiters of spec §13, per minute but for `passkey_changes` (per 10
+/// minutes). The limit is the caller's: the realm's `ceremony_starts_per_ip_per_min` and
+/// `authorize_per_ip_per_min`, or a constant above.
 pub struct VolumeLimiters {
     pub ceremony_start: VolumeLimiter,
     pub authorize: VolumeLimiter,
     pub token_per_client: VolumeLimiter,
     pub userinfo: VolumeLimiter,
     pub gate_callback: VolumeLimiter,
+    pub passkey_changes: VolumeLimiter,
 }
 
 impl VolumeLimiters {
-    /// All five count against `budget`.
+    /// All six count against `budget`.
     #[must_use]
     pub fn new(budget: &Arc<KeyBudget>) -> Self {
         let limiter = || VolumeLimiter::new(MINUTE, Arc::clone(budget));
@@ -423,10 +448,11 @@ impl VolumeLimiters {
             token_per_client: limiter(),
             userinfo: limiter(),
             gate_callback: limiter(),
+            passkey_changes: VolumeLimiter::new(TEN_MINUTES, Arc::clone(budget)),
         }
     }
 
-    /// Drops ended windows from all five.
+    /// Drops ended windows from all six.
     pub fn sweep(&self, now: i64) {
         for l in [
             &self.ceremony_start,
@@ -434,6 +460,7 @@ impl VolumeLimiters {
             &self.token_per_client,
             &self.userinfo,
             &self.gate_callback,
+            &self.passkey_changes,
         ] {
             l.table.sweep(now);
         }

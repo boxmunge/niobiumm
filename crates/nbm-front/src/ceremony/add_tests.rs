@@ -249,3 +249,15 @@ async fn add_and_reauth_tokens_are_not_interchangeable() {
     // Neither refusal consumed the add ceremony.
     assert_eq!(count(&front, "ceremonies"), 2);
 }
+
+#[tokio::test]
+async fn adding_passkeys_is_limited_per_member() {
+    let (front, _auth, mut b, _) = member(0).await;
+    for _ in 0..crate::rate::PASSKEY_CHANGES {
+        let (status, v) = start(&mut b, &front).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    let (status, v) = start(&mut b, &front).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"]["code"], "throttled");
+}

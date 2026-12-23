@@ -55,7 +55,7 @@ fn migrate_at_current_is_noop() {
     let (_d, path) = fresh();
     let mut s = admin(&path);
     let o = migrate(&mut s).unwrap();
-    assert_eq!((o.from, o.to), (3, 3));
+    assert_eq!((o.from, o.to), (4, 4));
 }
 
 #[test]
@@ -122,20 +122,23 @@ fn schema_hash_matches_committed_constants() {
     let (_d, path) = fresh_at(2);
     let h = admin(&path).schema_hash().unwrap();
     assert_eq!(h, nbm_store::SCHEMA_V2_HASH, "v2 DDL changed: {h:02x?}");
-    let (_d, path) = fresh();
+    let (_d, path) = fresh_at(3);
     let h = admin(&path).schema_hash().unwrap();
     assert_eq!(h, nbm_store::SCHEMA_V3_HASH, "v3 DDL changed: {h:02x?}");
+    let (_d, path) = fresh();
+    let h = admin(&path).schema_hash().unwrap();
+    assert_eq!(h, nbm_store::SCHEMA_V4_HASH, "v4 DDL changed: {h:02x?}");
 }
 
 #[test]
 fn fresh_store_hash_equals_migrated_v1() {
     let (_d, v1) = fresh_v1();
     let mut s = admin(&v1);
-    assert_eq!(migrate(&mut s).unwrap().to, 3);
+    assert_eq!(migrate(&mut s).unwrap().to, 4);
     let migrated = s.schema_hash().unwrap();
-    let (_d2, v3) = fresh();
-    assert_eq!(admin(&v3).schema_hash().unwrap(), migrated);
-    assert_eq!(migrated, nbm_store::SCHEMA_V3_HASH);
+    let (_d2, v4) = fresh();
+    assert_eq!(admin(&v4).schema_hash().unwrap(), migrated);
+    assert_eq!(migrated, nbm_store::SCHEMA_V4_HASH);
     drop(s);
     open_store(&v1, &realm(), OpenMode::Admin).unwrap();
 }
@@ -147,13 +150,18 @@ fn v2_store_migrates_to_v3_keeping_its_rows() {
     s.write_tx(|tx| {
         tx.execute(
             "INSERT INTO ceremonies VALUES (?1, 'authenticate', ?2, ?3, NULL, NULL, x'', 99)",
-            rusqlite::params![[1u8; 32].as_slice(), [2u8; 32].as_slice(), [3u8; 32].as_slice()],
+            rusqlite::params![
+                [1u8; 32].as_slice(),
+                [2u8; 32].as_slice(),
+                [3u8; 32].as_slice()
+            ],
         )
         .unwrap();
         Ok(())
     })
     .unwrap();
-    let o = migrate(&mut s).unwrap();
+    let real = nbm_store::compiled_migrations();
+    let o = migrate_with(&mut s, real, 3, None).unwrap();
     assert_eq!((o.from, o.to), (2, 3));
     assert_eq!(s.schema_hash().unwrap(), nbm_store::SCHEMA_V3_HASH);
     drop(s);
@@ -161,9 +169,77 @@ fn v2_store_migrates_to_v3_keeping_its_rows() {
     let mut s = admin(&path);
     assert_eq!(s.write_tx(meta::get).unwrap().store_schema, 3);
     let n: i64 = s
-        .write_tx(|tx| Ok(tx.query_row("SELECT COUNT(*) FROM ceremonies", [], |r| r.get(0)).unwrap()))
+        .write_tx(|tx| {
+            Ok(tx
+                .query_row("SELECT COUNT(*) FROM ceremonies", [], |r| r.get(0))
+                .unwrap())
+        })
         .unwrap();
     assert_eq!(n, 1);
+}
+
+/// A user's passkey rows: `(id, credential_id)`.
+fn credential_rows(s: &mut nbm_store::Store) -> Vec<(i64, Vec<u8>)> {
+    s.write_tx(|tx| {
+        let mut st = tx
+            .prepare("SELECT id, credential_id FROM credentials ORDER BY id")
+            .unwrap();
+        Ok(st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap())
+    })
+    .unwrap()
+}
+
+fn add_credential(s: &mut nbm_store::Store, id: Option<i64>, cred: u8) {
+    s.write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO credentials (id, user_id, credential_id, passkey, name, \
+             backup_eligible, backup_state, counter, created_at, flagged_counter_regression) \
+             VALUES (?1, 'usr_01jf0000000000000000000001', ?2, x'00', 'k', 0, 0, 0, 1, 0)",
+            rusqlite::params![id, vec![cred]],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn v3_store_migrates_to_v4_keeping_its_passkeys_and_never_reuses_a_row_id() {
+    let (_d, path) = fresh_at(3);
+    let mut s = admin(&path);
+    s.write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO users VALUES ('usr_01jf0000000000000000000001', ?1, 'A', 'active', 0, 1, 1)",
+            [[9u8; 16].as_slice()],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    add_credential(&mut s, Some(3), 1);
+    add_credential(&mut s, Some(7), 2);
+    let before = credential_rows(&mut s);
+    let o = migrate(&mut s).unwrap();
+    assert_eq!((o.from, o.to), (3, 4));
+    assert_eq!(s.schema_hash().unwrap(), nbm_store::SCHEMA_V4_HASH);
+    assert_eq!(credential_rows(&mut s), before);
+    // The highest row is removed; the next passkey still gets a row id never used before.
+    s.write_tx(|tx| {
+        tx.execute("DELETE FROM credentials WHERE id = 7", [])
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    add_credential(&mut s, None, 3);
+    let ids: Vec<i64> = credential_rows(&mut s)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(ids, [3, 8]);
 }
 
 fn real_v2_fault(_tx: &rusqlite::Transaction) -> Result<(), StoreError> {
@@ -187,11 +263,11 @@ fn newer_store_than_binary_fails_closed() {
     let (_d, path) = fresh();
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 4)
+        .pragma_update(None, "user_version", 5)
         .unwrap();
     assert!(matches!(
         open_store(&path, &realm(), OpenMode::Admin),
-        Err(StoreError::TooNew(4))
+        Err(StoreError::TooNew(5))
     ));
 }
 
@@ -263,7 +339,7 @@ fn populated_v1_store_migrates_and_serves_v2_queries() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(migrate(&mut s).unwrap().to, 3);
+    assert_eq!(migrate(&mut s).unwrap().to, nbm_store::STORE_SCHEMA);
     s.write_tx(|tx| {
         let e = NewEnrolment {
             invite_id: InviteId::parse("inv_01jf0000000000000000000002").unwrap(),

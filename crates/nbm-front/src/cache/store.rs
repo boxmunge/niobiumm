@@ -631,6 +631,26 @@ impl RealmStore {
         self.finish(r)
     }
 
+    /// Runs `check` in a read transaction and, only when it answers `None`, `f` in a
+    /// `BEGIN IMMEDIATE` one, in one turn of the realm's queue: a request `check` answers
+    /// never takes the write lock. `Err` carries `check`'s answer.
+    ///
+    /// # Errors
+    /// As `write`.
+    pub async fn write_unless<C: Send + 'static, T: Send + 'static>(
+        &self,
+        check: impl FnOnce(&Transaction) -> Result<Option<C>, StoreError> + Send + 'static,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<Result<T, C>, NbmError> {
+        let r = self
+            .with_store(move |s| match s.read_tx(check)? {
+                Some(c) => Ok(Err(c)),
+                None => s.write_tx(f).map(Ok),
+            })
+            .await;
+        self.finish(r)
+    }
+
     /// As `write`, but hands the store's own error back unlogged.
     pub(crate) async fn write_raw<T: Send + 'static>(
         &self,

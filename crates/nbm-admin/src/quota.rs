@@ -1,20 +1,23 @@
-//! The per-realm journal quota. A realm journal past [`JOURNAL_QUOTA_BYTES`] is marked with
+//! The per-realm journal quota: the realm's `journal_quota_mib` limit (1 GiB unless the owner
+//! sets it with `realm.apply`). A realm journal past it is marked with
 //! `witness/<realm_id>.journal-full`, and while that marker exists `front` refuses changes
 //! that grant access. Nothing is ever refused on the revoking side: `admin` keeps journaling
 //! every staged row and every op of the realm, so `member.disable` and the other revocations
-//! work whatever the journal's size. Health warns from [`JOURNAL_WARN_BYTES`] on.
+//! work whatever the journal's size. Health warns from three quarters of the quota on.
 use crate::paths::Paths;
+use nbm_store::limits::Effective;
+use nbm_store::read_config;
 use nbm_store::witness::{witness_journal_full_path, WITNESS_MODE};
 use nbm_types::fsutil::atomic_write;
-use nbm_types::RealmId;
+use nbm_types::{NbmError, RealmId};
 use std::io;
 use std::path::Path;
 
-/// The size past which a realm journal stops accepting changes that grant access.
-pub const JOURNAL_QUOTA_BYTES: u64 = 1 << 30;
-
-/// The size from which health warns that the quota is near.
-pub const JOURNAL_WARN_BYTES: u64 = JOURNAL_QUOTA_BYTES / 4 * 3;
+/// The realm's quota in bytes.
+#[must_use]
+pub fn quota_bytes(limits: &Effective) -> u64 {
+    u64::from(limits.journal_quota_mib) << 20
+}
 
 /// How a journal of `bytes` stands against `quota`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,14 +68,33 @@ pub fn set_marker(witness_dir: &Path, id: &RealmId, bytes: u64, quota: u64) -> i
     Ok(over)
 }
 
-/// After a flush: brings the realm's marker up to date and logs loudly when it is over.
+/// The realm's quota, from its configuration.
+///
+/// # Errors
+/// The configuration can't be read.
+pub fn realm_quota(paths: &Paths, id: &RealmId) -> Result<u64, NbmError> {
+    read_config(&paths.config(id), id).map(|c| quota_bytes(&c.realm.effective_limits()))
+}
+
+/// After a flush or a `realm.apply`: brings the realm's marker up to date and logs loudly when
+/// it is over.
 pub(crate) fn after_flush(paths: &Paths, id: &RealmId) {
+    let quota = match realm_quota(paths, id) {
+        Ok(q) => q,
+        Err(e) => {
+            eprintln!(
+                "admin: the journal quota of {id} could not be read: {}; its marker is left as it is",
+                e.message
+            );
+            return;
+        }
+    };
     let marked = journal_bytes(paths, id)
-        .and_then(|bytes| set_marker(&paths.witness_dir(), id, bytes, JOURNAL_QUOTA_BYTES));
+        .and_then(|bytes| set_marker(&paths.witness_dir(), id, bytes, quota));
     match marked {
         Ok(false) => {}
         Ok(true) => eprintln!(
-            "admin: the journal of {id} is over its {JOURNAL_QUOTA_BYTES}-byte quota; front refuses changes that grant access until it is under"
+            "admin: the journal of {id} is over its {quota}-byte quota; front refuses changes that grant access until it is under or the quota is raised"
         ),
         Err(e) => eprintln!(
             "admin: the journal quota marker of {id} could not be updated: {e}; front's guard may be stale"
@@ -95,7 +117,17 @@ mod tests {
         assert_eq!(standing(74, 100), Standing::Under);
         assert_eq!(standing(75, 100), Standing::Near);
         assert_eq!(standing(100, 100), Standing::Over);
-        assert_eq!(JOURNAL_WARN_BYTES, JOURNAL_QUOTA_BYTES / 4 * 3);
+    }
+
+    #[test]
+    fn the_quota_follows_the_realm_limit() {
+        let default = nbm_store::limits::Limits::default().effective();
+        assert_eq!(quota_bytes(&default), 1 << 30);
+        let set = nbm_store::limits::Limits {
+            journal_quota_mib: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(quota_bytes(&set.effective()), 2 << 30);
     }
 
     #[test]

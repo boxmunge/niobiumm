@@ -26,6 +26,7 @@ mod secret;
 pub mod server;
 pub mod shared_dir;
 pub mod shutdown_flush;
+pub mod space;
 pub mod state;
 mod stray_stores;
 pub mod tick;

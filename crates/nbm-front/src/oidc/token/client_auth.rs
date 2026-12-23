@@ -162,8 +162,8 @@ async fn check_buckets(
     Ok(())
 }
 
-/// Steps 1–2 at `/token`, the cheap checks: the failure buckets, then a registered client's
-/// `/token` request volume. The secret is only compared in memory, to exempt a caller that
+/// Steps 1–2 at `/token` and `/revoke`, the cheap checks: the failure buckets, then a
+/// registered client's request volume (one count for both routes). The secret is only compared in memory, to exempt a caller that
 /// holds it from the per-client failure bucket.
 ///
 /// # Errors
@@ -323,9 +323,9 @@ pub async fn verify<'a>(
     }
 }
 
-/// The failure buckets of [`throttle`], then [`verify`], for a back channel other than
-/// `/token`: its calls never count towards the `/token` request volume. (`/enrol` bounds its
-/// own successes with the realm's `enrolments_per_client_per_10min`.)
+/// The failure buckets of [`throttle`], then [`verify`], for `/enrol`: its calls never count
+/// towards the request volume of `/token` and `/revoke`; it bounds its own successes with the
+/// realm's `enrolments_per_client_per_10min`.
 ///
 /// # Errors
 /// As those two.

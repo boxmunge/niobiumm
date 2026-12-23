@@ -107,9 +107,14 @@ fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Ve
             "No active realm admin has a passkey, so nobody can administer this realm from its admin page.",
         ));
     }
+    let quota = f
+        .config
+        .as_ref()
+        .map(|c| crate::quota::quota_bytes(&c.realm.effective_limits()));
     if let Some(q) = f
         .journal_bytes
-        .and_then(|b| quota_warning(b, crate::quota::JOURNAL_QUOTA_BYTES))
+        .zip(quota)
+        .and_then(|(b, q)| quota_warning(b, q))
     {
         w.push(q);
     }
@@ -132,11 +137,11 @@ fn quota_warning(bytes: u64, quota: u64) -> Option<Value> {
         Standing::Under => None,
         Standing::Near => Some(warning(
             "journal_near_quota",
-            format!("The realm journal holds {bytes} bytes of its {quota}-byte quota. Past the quota, changes that grant access are paused."),
+            format!("The realm journal holds {bytes} bytes of its {quota}-byte quota. Past the quota, changes that grant access are paused. Raise journal_quota_mib with realm.apply if the growth is expected."),
         )),
         Standing::Over => Some(warning(
             "journal_over_quota",
-            format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work."),
+            format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work. Raise journal_quota_mib with realm.apply; grants resume at once."),
         )),
     }
 }
@@ -188,6 +193,23 @@ fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
     out
 }
 
+/// `journal_space_low` while the journal or witness filesystem is under the floor, or when its
+/// free space can't be measured (admin then pauses grants as if it were low).
+fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> Option<Value> {
+    const REMEDY: &str = "Free space on that filesystem or grow it; grants resume within seconds once it is above the floor.";
+    let message = match free {
+        Ok(free) if free >= floor => return None,
+        Ok(free) => format!(
+            "{free} bytes are free for the journal, under the {floor}-byte floor: changes that grant access are paused in every realm; changes that remove access still work{}. {REMEDY}",
+            if reserve_held { "" } else { " (the space reserve has been released for them)" }
+        ),
+        Err(e) => format!(
+            "Free space for the journal could not be measured ({e}): changes that grant access are paused in every realm until it can be. Check that the journal and witness directories are mounted and readable by admin."
+        ),
+    };
+    Some(warning("journal_space_low", message))
+}
+
 pub async fn health(ctx: &Ctx) -> Value {
     let (signer, throttled) = signer_status(ctx).await;
     let found = inspect_all(ctx).await;
@@ -226,7 +248,13 @@ pub async fn health(ctx: &Ctx) -> Value {
                 .append(true)
                 .open(paths.instance_journal())
                 .is_ok();
-            (writable, unknown_stores(&paths, &known))
+            let mut warnings = unknown_stores(&paths, &known);
+            warnings.extend(space_warning(
+                crate::space::free(&paths),
+                crate::space::reserve_path(&paths).exists(),
+                crate::space::FLOOR_BYTES,
+            ));
+            (writable, warnings)
         })
         .await;
     json!({
@@ -239,6 +267,19 @@ pub async fn health(ctx: &Ctx) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn space_warning_under_the_floor_or_unmeasured() {
+        assert!(space_warning(Ok(100), true, 100).is_none());
+        let low = space_warning(Ok(99), false, 100).unwrap();
+        assert_eq!(low["code"], "journal_space_low");
+        assert!(low["message"]
+            .as_str()
+            .unwrap()
+            .contains("reserve has been released"));
+        let unknown = space_warning(Err(std::io::Error::other("x")), true, 100).unwrap();
+        assert_eq!(unknown["code"], "journal_space_low");
+    }
 
     #[test]
     fn quota_warnings_name_the_band() {

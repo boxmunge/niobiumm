@@ -5,7 +5,7 @@ use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use nbm_store::witness::journal_full;
+use nbm_store::witness::{journal_full, space_low};
 use nbm_store::{outbox, StoreError};
 use nbm_types::{
     canonical_json, ClientId, ErrorCode, InviteId, NbmError, RealmId, RoleName, Ulid, UserId,
@@ -273,14 +273,17 @@ impl Staged {
 pub const GRANT_BACKLOG_CAP: usize = 2048;
 
 /// Refuses, inside the transaction, a change that grants access while the realm's outbox
-/// holds `GRANT_BACKLOG_CAP` rows or more, or while `admin` has marked its journal full.
+/// holds `GRANT_BACKLOG_CAP` rows or more, while `admin` has marked its journal full, or while
+/// `admin` has marked the journal's filesystem low on space.
 /// The whole change rolls back.
 fn refuse_grant_while_held(
     tx: &Transaction,
     witness_dir: &Path,
     realm_id: &RealmId,
 ) -> Result<(), StoreError> {
-    let why = if journal_full(witness_dir, realm_id).map_err(StoreError::Witness)? {
+    let why = if space_low(witness_dir).map_err(StoreError::Witness)? {
+        "the journal's filesystem is low on free space"
+    } else if journal_full(witness_dir, realm_id).map_err(StoreError::Witness)? {
         "the realm's journal is over its quota"
     } else if outbox::at_least(tx, GRANT_BACKLOG_CAP)? {
         "too many changes are waiting to be journaled"

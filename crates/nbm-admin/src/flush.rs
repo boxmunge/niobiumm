@@ -93,6 +93,7 @@ pub(crate) fn drain_blocking(
     id: RealmId,
     clock: &dyn Clock,
 ) -> Result<Head, NbmError> {
+    crate::space::before_commit(paths);
     let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {

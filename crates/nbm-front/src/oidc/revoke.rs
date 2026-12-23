@@ -1,5 +1,6 @@
 //! `POST /r/<realm>/revoke` (RFC 7009; contract §4.7). The client authenticates as at `/token`
-//! (the failure buckets are shared). A refresh token revokes its whole family; an access token
+//! (the failure buckets are shared), and its requests count towards the same per-client
+//! request volume. A refresh token revokes its whole family; an access token
 //! goes on the deny list by `jti` until its own `exp`. Anything else answers `200` with
 //! nothing written and nothing said: an unknown, malformed, expired or foreign-client token
 //! is indistinguishable from a revoked one. `token_type_hint` is accepted and ignored: both
@@ -14,7 +15,7 @@ use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
 use crate::stage::{staged_write_with, ClaimedActor, FrontEvent, RevokeReason, Staged};
-use axum::extract::{Path, Request};
+use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use axum::routing::post;
@@ -100,16 +101,20 @@ fn apply(
 }
 
 async fn revoke(
+    State(state): State<AppState>,
     Path((_realm,)): Path<(String,)>,
     realm: RealmCtx,
     ip: ClientIp,
     rid: RequestId,
     req: Request,
 ) -> Response {
-    run(&realm, &ip, &rid, req).await.unwrap_or_else(|r| r)
+    run(&state, &realm, &ip, &rid, req)
+        .await
+        .unwrap_or_else(|r| r)
 }
 
 async fn run(
+    state: &AppState,
     realm: &RealmCtx,
     ip: &ClientIp,
     rid: &RequestId,
@@ -117,7 +122,8 @@ async fn run(
 ) -> Result<Response, Response> {
     let (headers, form) = read_form(req).await?;
     let p = client_auth::presented(&headers, &form).map_err(|_| invalid_client(realm, ROUTE))?;
-    let client = client_auth::authenticate(realm, ip, ROUTE, &p).await?;
+    client_auth::throttle(state, realm, ip, ROUTE, &p).await?;
+    let client = client_auth::verify(realm, ip, ROUTE, &p).await?;
     let text = form.get("token").ok_or_else(|| invalid_request(MISSING))?;
     let origin = Origin::new(realm, ip, rid);
     let cid = client.client_id;

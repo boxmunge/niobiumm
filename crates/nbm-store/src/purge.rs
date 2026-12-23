@@ -23,10 +23,15 @@ pub struct Purged {
     pub enrolments: usize,
 }
 
+/// A session is dead once it has been ended, or has passed its idle or absolute expiry, more
+/// than a day ago (`?1`). Nothing sets `ended_at` on a session that simply expires.
+const DEAD_SESSION: &str =
+    "(ended_at < ?1 OR idle_expires_at < ?1 OR absolute_expires_at < ?1)";
+
 /// Deletes, as of `now`: codes, ceremonies and denied-token entries past their expiry; rate
-/// buckets whose window has ended; sessions ended more than a day ago that no family still
-/// names unless it is revoked or absolutely expired, and the gate sessions of every
-/// session ended that long ago; refresh families revoked, idle-expired or absolutely expired
+/// buckets whose window has ended; sessions ended or expired more than a day ago that no
+/// family still names unless it is revoked or absolutely expired, and the gate sessions of
+/// every session dead that long; refresh families revoked, idle-expired or absolutely expired
 /// more than a day ago, with their tokens; and app-enrolment invites expired or consumed more
 /// than a day ago.
 ///
@@ -36,9 +41,12 @@ pub fn purge_expired(tx: &Transaction, now: i64) -> Result<Purged, StoreError> {
     let cut = now.saturating_sub(GRACE_SECS);
     let run = |sql: &str, at: i64| tx.execute(sql, [at]).map_err(|e| StoreError::sqlite(tx, e));
     // Dependants go first: their parents' rows decide which of them are dead.
+    // A gate session of a dead session is never live again, whatever families remain.
     let gate_sessions = run(
-        "DELETE FROM gate_sessions WHERE session_hash IN \
-         (SELECT session_hash FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?1)",
+        &format!(
+            "DELETE FROM gate_sessions WHERE session_hash IN \
+             (SELECT session_hash FROM sessions WHERE {DEAD_SESSION})"
+        ),
         cut,
     )?;
     let refresh_tokens = run(
@@ -58,10 +66,12 @@ pub fn purge_expired(tx: &Transaction, now: i64) -> Result<Purged, StoreError> {
         // session's sid, `auth_time` and `amr` for the ID tokens it refreshes.
         sessions: tx
             .execute(
-                "DELETE FROM sessions WHERE ended_at IS NOT NULL AND ended_at < ?1 \
-                 AND NOT EXISTS (SELECT 1 FROM families f \
-                   WHERE f.session_hash = sessions.session_hash AND f.revoked_at IS NULL \
-                   AND ?2 < f.absolute_expires_at)",
+                &format!(
+                    "DELETE FROM sessions WHERE {DEAD_SESSION} \
+                     AND NOT EXISTS (SELECT 1 FROM families f \
+                       WHERE f.session_hash = sessions.session_hash AND f.revoked_at IS NULL \
+                       AND ?2 < f.absolute_expires_at)"
+                ),
                 [cut, now],
             )
             .map_err(|e| StoreError::sqlite(tx, e))?,

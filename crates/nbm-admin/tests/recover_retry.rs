@@ -164,6 +164,16 @@ async fn incomplete_creation_clean_up_is_retried() {
 /// guard runs before anything is written (no config, no journal line).
 #[tokio::test]
 async fn store_behind_witness_refuses_before_writing() {
+    refuses_before_writing("UPDATE meta SET journal_head_seq = journal_head_seq - 1").await;
+}
+
+/// So is a store head ahead of the witness that the interrupted operation didn't write.
+#[tokio::test]
+async fn store_head_neither_witness_nor_intent_refuses_before_writing() {
+    refuses_before_writing("UPDATE meta SET journal_head_seq = journal_head_seq + 1000").await;
+}
+
+async fn refuses_before_writing(forge: &str) {
     let _g = SERIAL.lock().await;
     let l = live().await;
     let id = l.create_shop().await["realm_id"]
@@ -182,11 +192,7 @@ async fn store_behind_witness_refuses_before_writing() {
     let before = Env::new();
     copy_root(&copy, &before);
     let c = rusqlite::Connection::open(copy.store_path(&id)).unwrap();
-    c.execute(
-        "UPDATE meta SET journal_head_seq = journal_head_seq - 1",
-        [],
-    )
-    .unwrap();
+    c.execute(forge, []).unwrap();
     drop(c);
     let b = restart(copy).await;
     assert_eq!(

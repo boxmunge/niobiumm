@@ -57,6 +57,8 @@ pub enum Check {
     GenerationMismatch,
     HeadUnreadable,
     HeadBehind,
+    /// Ahead of the witness head with no journal commit open, or at its seq with another hash.
+    HeadNotWitnessed,
 }
 
 impl Check {
@@ -74,6 +76,7 @@ impl Check {
             Self::GenerationMismatch => "generation_mismatch",
             Self::HeadUnreadable => "head_unreadable",
             Self::HeadBehind => "head_behind",
+            Self::HeadNotWitnessed => "head_not_witnessed",
         }
     }
 
@@ -149,6 +152,9 @@ pub struct Inputs<'a> {
     pub store: Option<Result<Meta, StoreError>>,
     pub gen: Result<Option<[u8; 32]>, WitnessError>,
     pub head: Result<Option<Head>, WitnessError>,
+    /// `witness/<realm_id>.intent` exists: a journal commit may have moved the store's head
+    /// past the witness head and not yet written the witness.
+    pub intent_open: bool,
 }
 
 fn fail(check: Check, detail: impl Into<String>) -> Failure {
@@ -228,20 +234,32 @@ pub fn check(inputs: Inputs<'_>) -> Result<Opened, Failure> {
         }
         Ok(Some(_)) => {}
     }
-    let head_seq = match inputs.head {
+    let witness = match inputs.head {
         Err(e) => {
             return Err(Failure {
                 transient: witness_is_transient(&e),
                 ..fail(Check::HeadUnreadable, e.to_string())
             })
         }
-        Ok(h) => h.map_or(0, |h| h.seq),
+        Ok(h) => h,
     };
+    let head_seq = witness.map_or(0, |h| h.seq);
     if meta.journal_head.seq < head_seq {
         return Err(fail(
             Check::HeadBehind,
             format!(
                 "the store's journal head seq {} is behind the witness head seq {head_seq}",
+                meta.journal_head.seq
+            ),
+        ));
+    }
+    // A head the witness never recorded: only an open commit moves the store past it.
+    let same = witness.map_or(meta.journal_head.seq == 0, |w| meta.journal_head == w);
+    if !same && !(inputs.intent_open && meta.journal_head.seq > head_seq) {
+        return Err(fail(
+            Check::HeadNotWitnessed,
+            format!(
+                "the store's journal head seq {} is not the witness head (seq {head_seq}) and no journal commit is open",
                 meta.journal_head.seq
             ),
         ));

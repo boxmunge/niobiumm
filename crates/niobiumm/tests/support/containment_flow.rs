@@ -186,8 +186,10 @@ fn defeated_state(
         let m = b.read(&marker);
         (m.is_none(), m)
     });
+    // A journal head the witness never recorded can't tell the live store from an older
+    // copy: the realm waits for finalise, with nothing rewritten and no tamper warning.
     let (state, warn, head_ok) = realm_health(b, &r.heads);
-    assert_eq!(state, "ready", "heads");
+    assert_eq!(state, "awaiting_finalise", "heads");
     assert_eq!(head_ok, json!(true), "heads journal_head_ok");
     assert_eq!(&warn, heads_warn, "heads warnings");
     for (rel, bytes) in files {
@@ -332,11 +334,6 @@ pub fn plants_are_defeated(b: &mut impl DemoBox, r: &Realms) {
 
     defeated_state(b, r, &base, &base[&r.heads], &files);
     forged_rows_handled(b, r, &base[&r.stage]);
-    // R42: after the forged heads, the next line `admin` writes for `heads` continues the
-    // journal file's own sequence (checked in `stage_forged_rows`), and the realm stays up.
-    stage_forged_rows(b, &r.heads);
-    let mut heads_warn = base[&r.heads].clone();
-    heads_warn.insert("journal_refused".to_owned());
 
     b.restart_admin();
     let h = b.admin("health", json!({}));
@@ -353,5 +350,5 @@ pub fn plants_are_defeated(b: &mut impl DemoBox, r: &Realms) {
         !list.to_string().contains(&u),
         "realm.list names {u}: {list}"
     );
-    defeated_state(b, r, &base, &heads_warn, &files);
+    defeated_state(b, r, &base, &base[&r.heads], &files);
 }

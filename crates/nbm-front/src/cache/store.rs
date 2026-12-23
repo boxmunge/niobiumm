@@ -15,7 +15,9 @@
 use super::restore::{self, Check, Inputs, NotReadyState, Opened};
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
-use nbm_store::witness::{read_gen, read_head, witness_gen_path, witness_head_path, WitnessError};
+use nbm_store::witness::{
+    read_gen, read_head, witness_gen_path, witness_head_path, witness_intent_path, WitnessError,
+};
 use nbm_store::{meta, open_store, Meta, OpenMode, Pool, Store, StoreError, STORE_SCHEMA};
 use nbm_types::paths::Paths;
 use nbm_types::{ErrorCode, NbmError, RealmId};
@@ -268,11 +270,13 @@ impl Inner {
             Err(k) => Err(unstampable(witness_head_path(&dir, id), k)),
             Ok(_) => read_head(&dir, id),
         };
+        let intent_open = witness_intent_path(&dir, id).symlink_metadata().is_ok();
         let verdict = restore::check(Inputs {
             realm_id: id,
             store,
             gen,
             head,
+            intent_open,
         });
         if let Err(f) = &verdict {
             if f.transient {

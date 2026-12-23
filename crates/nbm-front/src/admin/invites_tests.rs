@@ -139,6 +139,7 @@ async fn page_invite_roles_validated() {
     });
     cfg.realm.revision = 2;
     write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    front.sql("UPDATE config_copy SET revision = 2");
     let mut b = signed_in_as(&front, &user(1), true, 0).await;
     for roles in [json!(["gone"]), json!(["staff", "staff"]), json!(["nope"])] {
         let (status, v, _) = act(

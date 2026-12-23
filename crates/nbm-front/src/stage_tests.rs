@@ -158,6 +158,10 @@ fn env(rt: &tokio::runtime::Runtime) -> Env {
     fs::create_dir_all(paths.outbox_pending_dir()).unwrap();
     let id = realm(REALM_A);
     create_store(&paths.store(&id), &id, GEN).unwrap();
+    crate::http::test_env::sync_config_copy(
+        &paths.store(&id),
+        &sample_config(REALM_A, "shop", "auth.example.com", &[]),
+    );
     write_gen(&paths.witness_dir(), &id, GEN).unwrap();
     let (logger, cap) = Logger::capture();
     let stores = RealmStores::new(

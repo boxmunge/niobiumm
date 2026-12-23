@@ -352,12 +352,15 @@ pub async fn staged_write_with<T: Send + 'static>(
     let claimed_at = realm.clock.now();
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
     let (logger, slug) = (realm.logger.clone(), realm.slug.clone());
+    let revision = realm.config.realm.revision;
     realm
         .store
         .write_staged(
             move |tx| {
                 let (out, events) = f(tx)?;
                 if events.iter().any(|e| e.event.grants_access()) {
+                    // What it grants was decided from the request's configuration.
+                    nbm_store::config_copy::require(tx, revision)?;
                     refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
                 }
                 for event in &events {

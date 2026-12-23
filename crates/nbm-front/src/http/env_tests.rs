@@ -47,6 +47,7 @@ impl Env {
         let config = sample_config(REALM_A, "shop", AUTH, &[GATE]);
         write_config(&paths.config_dir(), &config).unwrap();
         create_store(&paths.store(&id), &id, GEN).unwrap();
+        sync_config_copy(&paths.store(&id), &config);
         write_gen(&paths.witness_dir(), &id, GEN).unwrap();
         let env = Self {
             _root: root,
@@ -90,6 +91,16 @@ impl Env {
 }
 
 /// A proxied request: token, one `X-Forwarded-For`, `https`, and `host`.
+/// Sets the store's `config_copy` revision to `cfg`'s, as admin's commit of `cfg` would.
+pub fn sync_config_copy(store: &std::path::Path, cfg: &RealmConfig) {
+    let c = rusqlite::Connection::open(store).unwrap();
+    c.execute(
+        "UPDATE config_copy SET revision = ?1",
+        [i64::try_from(cfg.realm.revision).unwrap()],
+    )
+    .unwrap();
+}
+
 pub fn proxied(method: &str, uri: &str, host: &str) -> axum::http::request::Builder {
     Request::builder()
         .method(method)

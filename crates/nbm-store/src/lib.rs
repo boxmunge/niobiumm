@@ -12,6 +12,7 @@ pub mod audit;
 pub mod ceremonies;
 pub mod codes;
 pub mod config;
+pub mod config_copy;
 pub mod credentials;
 pub mod deny;
 pub mod enrol;

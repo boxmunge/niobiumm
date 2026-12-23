@@ -249,6 +249,7 @@ async fn roles_change_only_active_roles() {
     cfg.roles.push(role("extra", RoleState::Active));
     cfg.realm.revision = 2;
     write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    front.sql("UPDATE config_copy SET revision = 2");
     let mut b = signed_in_as(&front, &user(1), true, 0).await;
     let u = user(2);
     seed(&front, &u, "Una", false, 1);

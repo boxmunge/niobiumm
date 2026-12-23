@@ -17,7 +17,7 @@ use nbm_store::ceremonies::TakenRow;
 use nbm_store::credentials::{self, NewCredential};
 use nbm_store::enrolments::{self, Outcome};
 use nbm_store::members::{self, UserState};
-use nbm_store::{enrol, StoreError};
+use nbm_store::{enrol, RoleState, StoreError};
 use nbm_types::{ClientId, InviteId, NbmError, RealmSlug, RoleName, UserId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -38,11 +38,12 @@ pub enum Redeems {
 }
 
 /// What a consumed invite or enrolment grants: the user it was for (a reinvite), its roles
-/// and whether it makes a realm admin.
+/// and whether it makes a realm admin. `made_at` is when an invite was made.
 struct Grant {
     for_user: Option<UserId>,
     roles: Vec<RoleName>,
     realm_admin: bool,
+    made_at: Option<i64>,
 }
 
 /// Consumes what `p` redeems for `user`; `None` when it is not live, or not the enrolment and
@@ -59,6 +60,7 @@ fn consume(
             for_user: i.for_user_id,
             roles: i.roles,
             realm_admin: i.realm_admin,
+            made_at: Some(i.created_at),
         }),
         Redeems::Enrolment {
             invite,
@@ -78,6 +80,7 @@ fn consume(
                         .filter(|r| grantable.contains(r))
                         .collect(),
                     realm_admin: false,
+                    made_at: None,
                 })
         }
     })
@@ -89,7 +92,8 @@ pub struct Plan {
     webauthn: Webauthn,
     credential: RegisterPublicKeyCredential,
     name: String,
-    configured: Vec<RoleName>,
+    /// The realm's active roles and when each was created.
+    active: Vec<(RoleName, u64)>,
     /// The session this finish opens.
     pub fresh: Fresh,
     origin: Origin,
@@ -125,7 +129,13 @@ pub async fn plan(
         webauthn,
         credential: asked.credential,
         name: asked.name,
-        configured: realm.config.roles.iter().map(|r| r.name.clone()).collect(),
+        active: realm
+            .config
+            .roles
+            .iter()
+            .filter(|r| r.state == RoleState::Active)
+            .map(|r| (r.name.clone(), r.created_at))
+            .collect(),
         fresh,
         origin: Origin::new(realm, ip, rid),
         logger: realm.logger.clone(),
@@ -226,17 +236,23 @@ pub fn run(
         user_id: user,
         credential_id,
     });
-    let (roles, skipped): (Vec<_>, Vec<_>) = invite
-        .roles
-        .iter()
-        .cloned()
-        .partition(|r| p.configured.contains(r));
+    // A role is granted only while active, and an invite only grants a role that existed
+    // when the invite was made (not a later role that reuses a purged role's name).
+    let grantable = |r: &RoleName| {
+        p.active.iter().any(|(name, created)| {
+            name == r
+                && invite
+                    .made_at
+                    .is_none_or(|made| i64::try_from(*created).is_ok_and(|c| c <= made))
+        })
+    };
+    let (roles, skipped): (Vec<_>, Vec<_>) = invite.roles.iter().cloned().partition(grantable);
     if !skipped.is_empty() {
         p.logger.emit(
             Line::new(
                 Level::Warn,
                 "invite_role_skipped",
-                "an invite named roles that are no longer configured; they were skipped",
+                "an invite named roles that are not active, or not the roles it was made for; they were skipped",
             )
             .realm(&p.slug),
         );
@@ -286,3 +302,7 @@ pub fn run(
         audit,
     }))
 }
+
+#[cfg(test)]
+#[path = "redeem_tests.rs"]
+mod tests;

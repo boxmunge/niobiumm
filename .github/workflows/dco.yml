@@ -8,19 +8,31 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  # The gate runs the base branch's copy of the rule, from a checkout of the base commit, and
+  # runs no code from the pull request: the head's commits are fetched as data only.
   dco:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0 # the base and the head
-      - run: sh scripts/tests/test-check-dco.sh
-      # The gate is the base branch's copy, so a pull request is judged by the rule it targets.
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
       - run: |
-          git show "$BASE:scripts/check-dco.sh" > scripts/check-dco.sh
+          git fetch --no-tags origin "$HEAD"
           sh scripts/check-dco.sh "$BASE" "$HEAD" "$PR_LOGIN" "$PR_TYPE"
         env:
+          GIT_NO_REPLACE_OBJECTS: '1'
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
           PR_LOGIN: ${{ github.event.pull_request.user.login }}
           PR_TYPE: ${{ github.event.pull_request.user.type }}
+  # The pull request's own copy of the rule and its test, in a job apart from the gate.
+  dco-script-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: sh scripts/tests/test-check-dco.sh

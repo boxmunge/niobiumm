@@ -6,7 +6,7 @@
 //! and `snapshot.taken` records the generation and that head; its seq is the copy's
 //! `taken_seq`. In `awaiting_finalise` the copy attests nothing and nothing is journaled;
 //! that is only for a store that really was put back (its generation is not the witness's).
-use super::apply::not_ready;
+use super::apply::{not_ready, refuse_state};
 use super::read::resolve;
 use super::realm_op::{intent_conflict, no_open_intent};
 use crate::ctx::Ctx;
@@ -107,7 +107,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         Some(Flush::NotReady(RealmState::AwaitingFinalise)) => {
             Ok(ctx.pool.run(move || awaiting_copy(&job)).await)
         }
-        Some(Flush::NotReady(state)) => Err(not_ready(state.as_str())),
+        Some(Flush::NotReady(state)) => Err(refuse_state(state)),
         Some(Flush::Refused) => Err(integrity(slug)),
         Some(Flush::IntentOpen) => Err(intent_conflict(slug)),
         Some(Flush::Done) => Err(NbmError::new(

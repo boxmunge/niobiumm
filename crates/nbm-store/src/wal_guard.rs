@@ -22,11 +22,12 @@ use std::path::Path;
 /// a definite answer (a generation, or a `meta` row whose generation isn't 32 bytes) is
 /// returned as such. Any other failure is read again, with a short growing pause, until the
 /// read settles or [`MAIN_FILE_SETTLE`] has passed (a checkpoint rewrites the pages for
-/// moments), and only then returned as a read error, never as `Tampered`.
+/// moments), and only then returned as an `Io` read error (never `Tampered`, and never a
+/// SQLite verdict such as "malformed" that a caller could take for a finding).
 ///
 /// # Errors
-/// `Tampered` when `meta`'s generation isn't 32 bytes; `Sqlite` or `Io` when the main file
-/// could not be read.
+/// `Tampered` when `meta`'s generation isn't 32 bytes; `Io` when the main file could not be
+/// read steadily.
 pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     let since = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(1);
@@ -40,7 +41,17 @@ pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32],
                     .saturating_mul(2)
                     .min(std::time::Duration::from_millis(50));
             }
-            r => return r,
+            Err(StoreError::Tampered(why)) => return Err(StoreError::Tampered(why)),
+            Err(e) => {
+                return Err(StoreError::io(
+                    path,
+                    std::io::Error::other(format!(
+                        "its main file could not be read steadily for {} ms ({e}); it is read again on the next check",
+                        MAIN_FILE_SETTLE.as_millis()
+                    )),
+                ))
+            }
+            Ok(g) => return Ok(g),
         }
     }
 }

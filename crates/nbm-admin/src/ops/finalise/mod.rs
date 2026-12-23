@@ -161,6 +161,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
                 "Nothing to finalise: put a snapshot back first, then run restore.finalise.",
             ))
         }
+        RealmState::Starting => return Err(super::apply::refuse_state(RealmState::Starting)),
         state => return Err(not_ready(&slug, state.as_str())),
     }
     // A snapshot taken by an earlier version is put in WAL mode before any check reads it.

@@ -110,9 +110,10 @@ fn an_unreadable_main_file_is_a_read_error_not_a_mismatch() {
     let d = tempfile::tempdir().unwrap();
     let path = new_store(d.path(), [1; 32]);
     tear_pages(&path);
+    // A read error, not a SQLite verdict: front would take "malformed" for a finding.
     let e = main_file_generation(&path, &id()).unwrap_err();
     assert!(
-        matches!(e, StoreError::Sqlite { .. } | StoreError::Io { .. }),
+        matches!(&e, StoreError::Io { source, .. } if source.kind() == std::io::ErrorKind::Other),
         "{e}"
     );
     fs::write(sidecar(&path, "-wal"), b"frames").unwrap();

@@ -1,6 +1,6 @@
 //! What the configuration ops after `realm.apply` share: resolving and locking the realm,
 //! reading its ready configuration, and the open-intent guard.
-use super::apply::not_ready;
+use super::apply::{not_ready, refuse_state};
 use super::read::resolve;
 use crate::ctx::Ctx;
 use crate::paths::Paths;
@@ -93,7 +93,7 @@ pub(crate) fn ready(
     let found = inspect(paths, id, false, now);
     match (found.state, found.config.clone()) {
         (RealmState::Ready, Some(cfg)) => Ok((cfg, found)),
-        (state, _) => Err(not_ready(state.as_str())),
+        (state, _) => Err(refuse_state(state)),
     }
 }
 

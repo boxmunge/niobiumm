@@ -401,3 +401,27 @@ fn store_read_fault_is_not_cached() {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(e.state(&rt).is_ready());
 }
+
+/// A main file that can't be read steadily beside a `-wal` with frames (a read torn by a
+/// checkpoint, for as long as it lasts) is a read fault: refused for a retry and not cached,
+/// never taken for a restore.
+#[test]
+fn unsteady_main_file_beside_frames_is_not_cached() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    let whole = fs::read(&path).unwrap();
+    let mut torn = whole.clone();
+    torn.iter_mut().skip(4096).for_each(|b| *b = 0xA5);
+    fs::write(&path, &torn).unwrap();
+    let wal = e.paths.stores_dir().join(format!("{}.sqlite-wal", e.id));
+    fs::write(&wal, b"frames").unwrap();
+    let Err(err) = rt.block_on(e.stores.get(&e.id)) else {
+        panic!("an unsteady read was answered with a realm state")
+    };
+    assert_eq!(err.code, nbm_types::ErrorCode::Internal);
+    assert!(e.failures().is_empty());
+    fs::remove_file(&wal).unwrap();
+    fs::write(&path, &whole).unwrap();
+    assert!(e.state(&rt).is_ready());
+}

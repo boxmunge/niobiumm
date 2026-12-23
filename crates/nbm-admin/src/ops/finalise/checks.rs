@@ -157,7 +157,7 @@ pub(super) fn store_error(slug: &str) -> impl Fn(StoreError) -> NbmError + '_ {
 /// Check 2's store half: the defensive open, `PRAGMA integrity_check` and the audit tail.
 pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta, NbmError> {
     let to_nbm = store_error(slug);
-    crate::state::own_wal(paths, id).map_err(|e| match e {
+    crate::wal_verdict::own_wal(paths, id, true).map_err(|e| match e {
         StoreError::Tampered(m) => refuse(
             ErrorCode::Conflict,
             "/args/realm",

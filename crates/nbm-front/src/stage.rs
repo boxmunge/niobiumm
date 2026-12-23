@@ -3,6 +3,8 @@
 //! [`staged_write`] is the only way `front` stages one.
 use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use nbm_store::{outbox, StoreError};
 use nbm_types::{canonical_json, ClientId, ErrorCode, InviteId, NbmError, RoleName, Ulid, UserId};
 use rusqlite::Transaction;
@@ -18,13 +20,14 @@ pub struct CredentialId(String);
 
 impl CredentialId {
     /// # Errors
-    /// `invalid_value` unless `s` is 1 to 1364 base64url characters with a length that is not
-    /// 1 mod 4.
+    /// `invalid_value` unless `s` is the canonical base64url, without padding, of 1 to 1023
+    /// bytes.
     pub fn parse(s: &str) -> Result<Self, NbmError> {
+        // Canonical only: admin refuses a staged id that doesn't decode back to its bytes.
         let ok = (1..=MAX_CREDENTIAL_ID_CHARS).contains(&s.len())
-            && s.len() % 4 != 1
-            && s.bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+            && URL_SAFE_NO_PAD
+                .decode(s)
+                .is_ok_and(|b| (1..=1023).contains(&b.len()));
         if !ok {
             return Err(NbmError::invalid(
                 "A credential id must be 1 to 1364 base64url characters without padding",

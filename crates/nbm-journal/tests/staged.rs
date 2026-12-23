@@ -140,6 +140,37 @@ fn staged_missing_or_malformed_subject_field_refused() {
 }
 
 #[test]
+fn staged_credential_id_must_decode_canonically() {
+    // "AB" and "AAB" pass the alphabet and length rule but carry non-zero trailing bits.
+    for event in ["credential.added", "credential.removed"] {
+        for id in ["AB", "AAB", "AAAAAB"] {
+            let row = staged(event, json!({"user_id": UID, "credential_id": id}));
+            assert_eq!(
+                parse(&row).unwrap_err(),
+                Refusal::BadSubject,
+                "{event} {id}"
+            );
+        }
+        for id in ["AA", "AAA", "AQL_"] {
+            let row = staged(event, json!({"user_id": UID, "credential_id": id}));
+            assert!(parse(&row).is_ok(), "{event} {id}");
+        }
+    }
+    // 1023 bytes (1364 characters) is the longest credential id; 1024 (1366) is refused.
+    let long = |bytes: usize| "A".repeat(if bytes == 1023 { 1364 } else { 1366 });
+    let ok = staged(
+        "credential.added",
+        json!({"user_id": UID, "credential_id": long(1023)}),
+    );
+    assert!(parse(&ok).is_ok());
+    let over = staged(
+        "credential.added",
+        json!({"user_id": UID, "credential_id": long(1024)}),
+    );
+    assert_eq!(parse(&over).unwrap_err(), Refusal::BadSubject);
+}
+
+#[test]
 fn staged_envelope_must_be_exact() {
     // A forged seq, time or origin at the top level is not "claimed": it is refused.
     let mut forged = role_assigned();

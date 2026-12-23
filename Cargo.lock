@@ -1521,6 +1521,7 @@ dependencies = [
 name = "nbm-journal"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "nbm-store",
  "nbm-testkit",
  "nbm-types",

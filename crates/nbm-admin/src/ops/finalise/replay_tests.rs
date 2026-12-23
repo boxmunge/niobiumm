@@ -232,6 +232,34 @@ fn replays_reductions_after_start() {
 }
 
 #[test]
+fn undecodable_front_credential_id_is_skipped_and_later_entries_replay() {
+    let mut j = j();
+    let start = j.prev;
+    // "AB" passes the journal's alphabet and length rule but is not canonical base64url.
+    let odd = json!({"user_id": U1, "credential_id": "AB"});
+    j.front(Event::CredentialRemoved, odd.clone());
+    j.front(Event::CredentialAdded, odd);
+    j.admin(Event::UserDisabled, user(U1));
+    let r = j.replay(start, None);
+    assert_eq!((r.counts.skipped, r.counts.replayed), (2, 1));
+    assert_eq!(r.counts.users_disabled, 1);
+    assert_eq!(j.count("SELECT COUNT(*) FROM credentials"), 3);
+}
+
+#[test]
+fn undecodable_admin_credential_id_fails_closed() {
+    let mut j = j();
+    let start = j.prev;
+    let odd = json!({"user_id": U1, "credential_id": "AB"});
+    j.admin(Event::CredentialRemoved, odd);
+    let plan = Plan {
+        start: Some(start),
+        until: None,
+    };
+    assert!(j.run(&plan).is_err());
+}
+
+#[test]
 fn entries_at_or_before_start_not_replayed() {
     let mut j = j();
     j.admin(Event::UserDisabled, user(U1));

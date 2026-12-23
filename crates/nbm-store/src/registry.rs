@@ -129,6 +129,23 @@ impl Registry {
         }
         Ok(reg)
     }
+
+    /// Sets the state of realm `id`'s entry. Returns whether the registry lists it.
+    pub fn set_state(&mut self, id: &RealmId, state: RegistryState) -> bool {
+        let mut found = false;
+        for e in self.slugs.values_mut().filter(|e| &e.realm_id == id) {
+            e.state = state;
+            found = true;
+        }
+        found
+    }
+
+    /// Sets the state of every entry.
+    pub fn set_all(&mut self, state: RegistryState) {
+        for e in self.slugs.values_mut() {
+            e.state = state;
+        }
+    }
 }
 
 /// Writes `<dir>/registry.json` atomically as canonical JSON, mode 0640.

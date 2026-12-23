@@ -528,3 +528,19 @@ async fn with_field_fails_loudly_on_a_body_it_cannot_shape() {
         .iter()
         .any(|l| l["event"] == "enrol_refusal_unshaped"));
 }
+
+/// An enrolment is created only under the configuration revision the request was checked
+/// against: once the store holds a newer one (a rotation committed meanwhile), the request
+/// is refused and creates nothing.
+#[tokio::test]
+async fn enrol_refused_when_the_configuration_moved_on_during_the_request() {
+    let front = Front::new();
+    with_roles(&front);
+    let (id, secret) = enrolling(&front, "shop-app", &["member"], false);
+    let app = router::build(front.state.clone());
+    let rev = front.config().realm.revision;
+    front.sql(&format!("UPDATE config_copy SET revision = {}", rev + 1));
+    let (status, v, _) = call(&app, &post(&id, &secret, json!({})), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    assert_eq!(front.query_i64("SELECT COUNT(*) FROM invites"), 0);
+}

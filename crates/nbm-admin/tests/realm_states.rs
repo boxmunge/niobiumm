@@ -159,6 +159,59 @@ async fn a_newer_journal_line_is_journal_too_new() {
     assert!(!admin.ctx.realms.all().1);
 }
 
+fn registry_state(env: &Env, slug: &str) -> Value {
+    let reg: Value =
+        serde_json::from_slice(&std::fs::read(env.lib("config/registry.json")).unwrap()).unwrap();
+    reg["slugs"][slug]["state"].clone()
+}
+
+/// Front learns a realm's state from the registry only: a realm journal too new for this
+/// binary is written there as `journal_too_new`, so front serves the realm as maintenance.
+#[tokio::test]
+async fn a_newer_journal_line_reaches_the_registry() {
+    let (env, _s) = two_realms().await;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.journal_path(SHOP))
+        .unwrap();
+    f.write_all(b"{\"jv\":2,\"future\":true}\n").unwrap();
+    drop(f);
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(registry_state(&env, "shop"), "journal_too_new");
+    assert_eq!(registry_state(&env, "blog"), "ready");
+    // The tick's registry check keeps it.
+    nbm_admin::tick::run_tick_once(&admin.ctx).await;
+    assert_eq!(registry_state(&env, "shop"), "journal_too_new");
+}
+
+/// With the instance journal too new, every realm in the existing registry is marked
+/// `journal_too_new`.
+#[tokio::test]
+async fn a_newer_instance_journal_marks_every_registry_entry() {
+    let (env, _s) = two_realms().await;
+    let mut slugs = Registry::default();
+    for (id, slug) in [(SHOP, "shop"), (BLOG, "blog")] {
+        slugs.slugs.insert(
+            RealmSlug::parse(slug).unwrap(),
+            RegistryEntry {
+                realm_id: rid(id),
+                auth_host: Host::parse("auth.example.com").unwrap(),
+                state: RegistryState::Ready,
+            },
+        );
+    }
+    write_registry(&env.lib("config"), &slugs).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(env.lib("journal/instance.jsonl"))
+        .unwrap();
+    f.write_all(b"{\"jv\":2}\n").unwrap();
+    drop(f);
+    let _admin = env.start_admin(LONG).await;
+    assert_eq!(registry_state(&env, "shop"), "journal_too_new");
+    assert_eq!(registry_state(&env, "blog"), "journal_too_new");
+}
+
 #[tokio::test]
 async fn a_newer_instance_journal_makes_every_realm_journal_too_new() {
     let (env, _s) = two_realms().await;

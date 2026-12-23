@@ -7,7 +7,8 @@ use nbm_journal::witness::{read_gen, read_head, witness_intent_path};
 use nbm_journal::{JournalError, JournalFile, Summary};
 use nbm_store::stats::{realm_stats, RealmStats};
 use nbm_store::{
-    meta, open_store, read_config, Head, Meta, OpenMode, RealmConfig, StoreError, STORE_SCHEMA,
+    meta, open_store, read_config, Head, Meta, OpenMode, RealmConfig, RegistryState, StoreError,
+    STORE_SCHEMA,
 };
 use nbm_types::RealmId;
 use serde::Serialize;
@@ -234,6 +235,16 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
         out.state = RealmState::AwaitingFinalise;
     }
     out
+}
+
+/// The state the registry gives a realm that has a configuration file, which is how front
+/// learns it: `journal_too_new` when the realm journal holds a line newer than this binary
+/// reads, otherwise `ready`. (Front refuses a store that is too new, or restored, itself.)
+pub(crate) fn registry_state(paths: &Paths, id: &RealmId) -> RegistryState {
+    match JournalFile::summarise(&paths.realm_journal(id)) {
+        Err(JournalError::TooNew { .. }) => RegistryState::JournalTooNew,
+        _ => RegistryState::Ready,
+    }
 }
 
 /// The state of one realm, read on the store pool.

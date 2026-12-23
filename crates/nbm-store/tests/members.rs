@@ -333,3 +333,31 @@ fn leftover_children_of_already_ended_parents_are_removed() {
         })
         .unwrap();
 }
+
+#[test]
+fn stored_display_names_are_checked_against_the_text_rule() {
+    for bad in ["\u{1}\u{1}", "", &"x".repeat(100_000), "\u{202E}abc"] {
+        let sql = member_sql(A, "Ann", false, 0, 1)
+            + &format!("UPDATE users SET display_name = '{bad}';");
+        let (_d, store) = seeded(&sql);
+        let listed = store.read_tx(list_members).unwrap_err();
+        assert!(matches!(listed, StoreError::Tampered(_)), "{listed}");
+        let facts = store.read_tx(|tx| user_facts(tx, &uid(A))).unwrap_err();
+        assert!(matches!(facts, StoreError::Tampered(_)), "{facts}");
+        let fam = store
+            .read_tx(|tx| nbm_store::families::display_name(tx, &uid(A)))
+            .unwrap_err();
+        assert!(matches!(fam, StoreError::Tampered(_)), "{fam}");
+    }
+}
+
+#[test]
+fn listing_size_counts_members_and_pending_member_invites() {
+    let sql = [
+        member_sql(A, "Ann", false, 0, 1),
+        member_sql(B, "Bob", false, 0, 2),
+    ]
+    .concat();
+    let (_d, store) = seeded(&sql);
+    assert_eq!(store.read_tx(|tx| listing_size(tx, 100)).unwrap(), 2);
+}

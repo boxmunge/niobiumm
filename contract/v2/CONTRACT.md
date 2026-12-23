@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.3. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.4. Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -71,6 +71,16 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing. While the realm's journal is held (free space low, over quota, or a full outbox), revoking a live access token revokes its whole refresh family instead, which RFC 7009 allows. `front` also drops a request body that, after a 2-second grace, arrives slower than 1 KiB/s on average.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 - §6.1: `restore.finalise` may take up to 30 seconds, as `export.snapshot` may, and the client timeout for it is 45 seconds. `restore.finalise` holds the instance configuration lock for its whole run, so `realm.apply`, `realm.tombstone`, realm creation and the finalise of other realms queue behind it; reads and other realms' member ops do not.
+
+## Changes in 2.4
+
+- §6.5: a shortened session lifetime (`spec.session`) applies to sessions that already exist. In the apply's commit, each open session's idle expiry moves in to its last use plus `idle_seconds`, and its absolute expiry to its creation plus `absolute_seconds`. A longer lifetime never extends an existing session.
+- §6.5: a role that an apply creates starts with no assignments, even when a role of the same name was purged earlier.
+- §6.11: redeeming an invite grants only the roles it names that are active at redemption and that existed when the invite was made.
+- §4.10 and every `front` change that grants access: the change is decided under one configuration revision and refused (`503`, retry) when the realm's configuration changed while the request was in flight.
+- §6.12: `member.list` answers for at most 10,000 members and pending invites together; past that it refuses with `cap_exceeded`. It refuses, rather than returns, a stored display name that breaks the text rule.
+- §9.4: a realm whose journal is `journal_too_new` is served as maintenance by `front`, as `awaiting_finalise` is; with the instance journal too new, every realm is.
+- §6.9: a tombstoned realm stops being served before its keys are dropped. When the signer step fails, the error says the realm is no longer served, and `admin` repeats the clean-up on its next tick as well as at start-up.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

@@ -333,6 +333,7 @@ async fn other_realm_admin(front: &Front) -> (String, nbm_types::RealmId) {
     let cfg = sample_config(REALM_B, "other", AUTH, &[]);
     write_config(&paths.config_dir(), &cfg).unwrap();
     create_store(&paths.store(&id), &id, GEN).unwrap();
+    crate::http::test_env::sync_config_copy(&paths.store(&id), &cfg);
     write_gen(&paths.witness_dir(), &id, GEN).unwrap();
     let reg = Registry::build(&[front.env.config.clone(), cfg], &[]).unwrap();
     write_registry(&paths.config_dir(), &reg).unwrap();

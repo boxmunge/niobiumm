@@ -1,7 +1,7 @@
 //! Refresh-token families: the first token of a family, and the lookups a token response
 //! needs. Only SHA-256 hashes of refresh tokens are stored.
 use crate::error::StoreError;
-use crate::members::{sql, tampered};
+use crate::members::{self, sql, tampered};
 use nbm_types::{ClientId, RoleName, Ulid, UserId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
@@ -111,13 +111,20 @@ pub fn token_roles(
 /// The user's display name, `None` for an unknown user.
 ///
 /// # Errors
-/// `Sqlite` on failure.
+/// `Sqlite` on failure; `Tampered` when the stored name breaks the text rule.
 pub fn display_name(tx: &Transaction, user: &UserId) -> Result<Option<String>, StoreError> {
-    tx.query_row(
-        "SELECT display_name FROM users WHERE user_id = ?1",
-        [user.to_string()],
-        |r| r.get(0),
-    )
-    .optional()
-    .map_err(|e| sql(tx, e))
+    let id = user.to_string();
+    let name: Option<String> = tx
+        .query_row(
+            &format!(
+                "SELECT {} FROM users WHERE user_id = ?1",
+                members::DISPLAY_NAME_SQL
+            ),
+            [&id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| sql(tx, e))?;
+    name.map(|n| members::checked_display_name("users", &id, n))
+        .transpose()
 }

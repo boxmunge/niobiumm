@@ -308,9 +308,12 @@ async fn create(
         u64::from(limits.live_enrolments_per_realm),
     );
     let own_share = share(live, enrolling.len());
+    // The client, its secret and its enrolment roles were checked against this revision.
+    let revision = realm.config.realm.revision;
     let written = realm
         .store
         .write(move |tx| {
+            nbm_store::config_copy::require(tx, revision)?;
             // The 600 seconds ending now: an enrolment made at `t` counts until `t + 599`,
             // so `Retry-After: oldest + 600 - now` is exactly when the oldest leaves.
             let since = now.saturating_sub(WINDOW).saturating_add(1);

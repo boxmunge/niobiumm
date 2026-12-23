@@ -9,12 +9,15 @@ use crate::envelope::{parse_args, Request};
 use crate::fault_point;
 use crate::paths::Paths;
 use crate::timefmt::rfc3339;
-use nbm_journal::{remove_intent, witness_gen_path, witness_head_path, Actor, ZERO_HASH};
+use nbm_journal::{
+    remove_intent, witness_gen_path, witness_head_path, Actor, RealmEntry, ZERO_HASH,
+};
 use nbm_proto::SignerRequest;
 use nbm_store::{assets, open_store, Head, OpenMode};
 use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,7 +81,11 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         return Err(e);
     }
     fault_point!("tombstone.commit");
-    // The keys go first: nothing in the shared data directory can hold them back.
+    let mut realms = held.realms.clone();
+    realms.remove(&id);
+    let (p, r) = (paths.clone(), realms.clone());
+    ctx.pool.run(move || cut_off(&p, &id, &r, now)).await;
+    // The keys go next: nothing in the shared data directory can hold them back.
     ctx.signer
         .call(SignerRequest::RealmDrop { realm_id: id })
         .await
@@ -87,10 +94,10 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                 ErrorCode::Internal,
                 None,
                 format!(
-                    "The realm was tombstoned, but the signer could not drop its keys: {}",
+                    "The realm was tombstoned and is no longer served, but the signer could not drop its keys: {}",
                     e.message
                 ),
-                "Restart admin: start-up recovery repeats the clean-up.",
+                "Admin retries the clean-up on its next tick, and on start-up.",
             )
         })?;
     fault_point!("tombstone.signer");
@@ -112,10 +119,33 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                 "Restart admin: start-up recovery repeats the clean-up.",
             )
         })?;
-    let mut realms = held.realms.clone();
-    realms.remove(&id);
     crate::registry::rebuild_logged(&paths, &realms);
     Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?}))
+}
+
+/// Stops front serving a tombstoned realm before any step that can fail on something
+/// outside admin (the signer): the registry is rebuilt from the live realms `others`, the
+/// configuration file goes (front answers `503` for a realm it still lists without one) and
+/// every session ends. Each step is tried and a failure logged; the clean-up after the
+/// signer step repeats them.
+pub(crate) fn cut_off(
+    paths: &Paths,
+    id: &RealmId,
+    others: &BTreeMap<RealmId, RealmEntry>,
+    now: i64,
+) {
+    crate::registry::rebuild_logged(paths, others);
+    match std::fs::remove_file(paths.config(id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("admin: {}: {e}", paths.config(id).display());
+        }
+        _ => {}
+    }
+    if paths.store(id).exists() {
+        if let Err(e) = end_everything(paths, id, now) {
+            eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
+        }
+    }
 }
 
 /// Ends every session, family and gate session, then deletes the store, configuration,

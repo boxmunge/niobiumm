@@ -148,6 +148,26 @@ pub(crate) fn user_id(table: &str, id: &str, s: &str) -> Result<UserId, StoreErr
     UserId::parse(s).map_err(|_| tampered(table, id, "a user id does not parse"))
 }
 
+/// The longest stored display name read back, in characters: far over the 64 the text rule
+/// allows, so a stored name in any normalisation form fits, and a longer one is refused
+/// without being held in memory.
+pub(crate) const DISPLAY_NAME_READ: usize = 256;
+
+/// The SQL that reads `users.display_name` bounded: its first [`DISPLAY_NAME_READ`] + 1
+/// characters. Pair it with [`checked_display_name`].
+pub(crate) const DISPLAY_NAME_SQL: &str = "substr(display_name, 1, 257)";
+
+/// A stored display name, checked against the text rule every write path applies.
+pub(crate) fn checked_display_name(table: &str, id: &str, s: String) -> Result<String, StoreError> {
+    if s.chars().count() <= DISPLAY_NAME_READ
+        && nbm_types::text_rule(&s, 1, 64, "/display_name").is_ok()
+    {
+        Ok(s)
+    } else {
+        Err(tampered(table, id, "a display name breaks the text rule"))
+    }
+}
+
 fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
     RoleName::parse(s).map_err(|_| tampered(table, id, "a role name does not parse"))
 }
@@ -167,8 +187,10 @@ pub fn user_facts(tx: &Transaction, user: &UserId) -> Result<Option<UserFacts>, 
     let id = user.to_string();
     let raw = tx
         .query_row(
-            "SELECT display_name, state, realm_admin, \
-             (SELECT COUNT(*) FROM credentials WHERE user_id = ?1) FROM users WHERE user_id = ?1",
+            &format!(
+                "SELECT {DISPLAY_NAME_SQL}, state, realm_admin, \
+                 (SELECT COUNT(*) FROM credentials WHERE user_id = ?1) FROM users WHERE user_id = ?1"
+            ),
             [&id],
             |r| {
                 Ok((
@@ -183,7 +205,7 @@ pub fn user_facts(tx: &Transaction, user: &UserId) -> Result<Option<UserFacts>, 
         .map_err(|e| sql(tx, e))?;
     raw.map(|(display_name, st, admin, passkeys)| {
         Ok(UserFacts {
-            display_name,
+            display_name: checked_display_name("users", &id, display_name)?,
             state: state("users", &id, &st)?,
             realm_admin: flag("users", &id, admin)?,
             passkeys: count("users", &id, passkeys)?,
@@ -240,12 +262,12 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
         roles.entry(uid).or_default().push(parsed);
     }
     let mut stmt = tx
-        .prepare(
-            "SELECT u.user_id, u.display_name, u.state, u.realm_admin, u.created_at, \
+        .prepare(&format!(
+            "SELECT u.user_id, {DISPLAY_NAME_SQL}, u.state, u.realm_admin, u.created_at, \
              (SELECT COUNT(*) FROM credentials c WHERE c.user_id = u.user_id), \
              (SELECT MAX(c.last_used_at) FROM credentials c WHERE c.user_id = u.user_id) \
-             FROM users u ORDER BY u.created_at, u.user_id",
-        )
+             FROM users u ORDER BY u.created_at, u.user_id"
+        ))
         .map_err(|e| sql(tx, e))?;
     let rows = stmt
         .query_map([], |r| {
@@ -266,7 +288,7 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
             row.map_err(|e| sql(tx, e))?;
         out.push(MemberRow {
             user_id: user_id("users", &id, &id)?,
-            display_name,
+            display_name: checked_display_name("users", &id, display_name)?,
             state: state("users", &id, &st)?,
             realm_admin: flag("users", &id, admin)?,
             passkeys: count("users", &id, passkeys)?,
@@ -276,6 +298,23 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
         });
     }
     Ok(out)
+}
+
+/// How many rows [`list_members`] and [`pending_invites`] at `now` would return together.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if a count is out of range.
+pub fn listing_size(tx: &Transaction, now: i64) -> Result<u64, StoreError> {
+    let n: i64 = tx
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM invites \
+             WHERE consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?1 \
+             AND client_id IS NULL)",
+            [now],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql(tx, e))?;
+    count("users", "*", n)
 }
 
 /// Invites neither consumed, voided nor expired at `now`, oldest first.

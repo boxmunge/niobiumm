@@ -12,15 +12,26 @@ pub struct LiveInvite {
     pub name_hint: Option<String>,
     pub roles: Vec<RoleName>,
     pub realm_admin: bool,
+    /// When the invite was made.
+    pub created_at: i64,
 }
 
-type Raw = (String, Option<String>, Option<String>, String, i64);
+type Raw = (String, Option<String>, Option<String>, String, i64, i64);
 
 fn raw(r: &rusqlite::Row) -> rusqlite::Result<Raw> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
 }
 
-fn parse((id, for_user, name_hint, roles, admin): Raw) -> Result<LiveInvite, StoreError> {
+fn parse(
+    (id, for_user, name_hint, roles, admin, created_at): Raw,
+) -> Result<LiveInvite, StoreError> {
     Ok(LiveInvite {
         invite_id: InviteId::parse(&id)
             .map_err(|_| tampered("invites", &id, "the invite id does not parse"))?,
@@ -28,6 +39,7 @@ fn parse((id, for_user, name_hint, roles, admin): Raw) -> Result<LiveInvite, Sto
         name_hint,
         roles: invite_roles(&id, &roles)?,
         realm_admin: flag("invites", &id, admin)?,
+        created_at,
     })
 }
 
@@ -41,7 +53,7 @@ pub fn live_invite(
     now: i64,
 ) -> Result<Option<LiveInvite>, StoreError> {
     tx.query_row(
-        "SELECT invite_id, for_user_id, name_hint, roles, realm_admin FROM invites \
+        "SELECT invite_id, for_user_id, name_hint, roles, realm_admin, created_at FROM invites \
          WHERE token_hash = ?1 AND consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?2 \
          AND client_id IS NULL",
         params![token_hash.as_slice(), now],
@@ -66,7 +78,8 @@ pub fn consume(
     tx.query_row(
         "UPDATE invites SET consumed_at = ?3, consumed_by_user = ?2 \
          WHERE invite_id = ?1 AND consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?3 \
-         AND client_id IS NULL RETURNING invite_id, for_user_id, name_hint, roles, realm_admin",
+         AND client_id IS NULL RETURNING invite_id, for_user_id, name_hint, roles, realm_admin, \
+         created_at",
         params![invite_id.to_string(), by.to_string(), now],
         raw,
     )

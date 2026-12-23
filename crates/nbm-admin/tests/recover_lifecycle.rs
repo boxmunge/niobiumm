@@ -239,6 +239,55 @@ async fn tombstone_drop_failure_is_retried_at_start_up() {
     assert_tombstoned(&b, &id).await;
 }
 
+/// A tombstone whose signer step fails still stops the realm being served: the registry no
+/// longer lists it, its configuration is gone and its sessions are ended. Once the signer is
+/// back, the tick finishes the clean-up without a restart.
+#[tokio::test]
+async fn tombstone_stops_serving_before_the_signer_step_and_the_tick_finishes_it() {
+    let _g = SERIAL.lock().await;
+    let env = Env::new();
+    let (_signer, rt) = env.start_killable_signer().await;
+    let admin = env.start_admin(Duration::from_secs(30)).await;
+    let r = admin.call("realm.apply", shop_args()).await;
+    let id = ok("realm.apply", &r)["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c = rusqlite::Connection::open(env.store_path(&id)).unwrap();
+    c.execute_batch(
+        "INSERT INTO users VALUES ('01jf0000000000000000000005', x'00112233445566778899aabbccddeeff', 'u', 'active', 0, 1, 1);
+         INSERT INTO sessions (session_hash, public_sid, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, auth_time, amr)
+         VALUES (zeroblob(32), '01jf0000000000000000000006', '01jf0000000000000000000005', 1, 1, 9999999999, 9999999999, 1, '[]');",
+    )
+    .unwrap();
+    drop(c);
+    rt.shutdown_background();
+    let r = admin.call("realm.tombstone", tombstone_args()).await;
+    assert_eq!(refused(&r).0, "internal");
+    let reg = std::fs::read_to_string(env.lib("config/registry.json")).unwrap();
+    assert!(!reg.contains(&id), "{reg}");
+    assert!(!env.lib(&format!("config/{id}.json")).exists());
+    let c = rusqlite::Connection::open(env.store_path(&id)).unwrap();
+    let open: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(open, 0);
+    drop(c);
+    assert!(env.lib(&format!("witness/{id}.intent")).exists());
+    let _back = env.start_signer().await;
+    let report = nbm_admin::tick::run_tick_once(&admin.ctx).await;
+    assert!(
+        !env.lib(&format!("witness/{id}.intent")).exists(),
+        "{report:?}"
+    );
+    assert!(!env.lib(&format!("keys/{id}")).exists());
+    assert!(!env.store_path(&id).exists());
+}
+
 fn health_realm(h: &Value, slug: &str) -> Value {
     h["result"]["realms"]
         .as_array()

@@ -7,22 +7,45 @@ use crate::recover::RecoveryReport;
 use nbm_types::{ErrorCode, NbmError};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+/// How long start-up work that failed while admin serves waits before it runs again.
+#[cfg(not(feature = "test-hooks"))]
+const RETRY_EVERY: Duration = crate::tick::RECOVERY_RETRY_EVERY;
+#[cfg(feature = "test-hooks")]
+const RETRY_EVERY: Duration = Duration::from_millis(100);
 
 /// On while start-up work runs with the socket already bound. It is set before the first
 /// connection is accepted and only ever cleared, so an op admitted while it is off never
-/// sees it on.
+/// sees it on. While the work is being retried after a failure, the failure is kept too.
 #[derive(Debug, Default)]
-pub struct Starting(AtomicBool);
+pub struct Starting {
+    on: AtomicBool,
+    failed: Mutex<Option<String>>,
+}
 
 impl Starting {
     #[must_use]
     pub fn is_on(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.on.load(Ordering::Acquire)
     }
 
     pub(crate) fn set(&self, on: bool) {
-        self.0.store(on, Ordering::Release);
+        self.on.store(on, Ordering::Release);
+    }
+
+    fn set_failed(&self, why: Option<String>) {
+        *self.failed.lock().unwrap_or_else(PoisonError::into_inner) = why;
+    }
+
+    /// Why the last run of the start-up work failed, while it is being retried.
+    #[must_use]
+    pub(crate) fn failed(&self) -> Option<String> {
+        self.failed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -48,13 +71,19 @@ pub(crate) fn refusal() -> NbmError {
     )
 }
 
-/// The `admin_starting` instance warning of `health`.
+/// The `admin_starting` instance warning of `health`; `failed` is why the last run of the
+/// work failed, while it is being retried.
 #[must_use]
-pub(crate) fn warning() -> serde_json::Value {
-    serde_json::json!({
-        "code": "admin_starting",
-        "message": "admin is serving while it finishes its start-up work on the stores; every realm reports `starting` until it is done.",
-    })
+pub(crate) fn warning(failed: Option<&str>) -> serde_json::Value {
+    let message = match failed {
+        None => "admin is serving while it finishes its start-up work on the stores; every realm reports `starting` until it is done.".to_owned(),
+        Some(why) => format!(
+            "admin is serving, but its start-up work on the stores failed and is retried every {} s; every realm reports `starting` until it succeeds. The last failure: {}",
+            RETRY_EVERY.as_secs(),
+            nbm_types::logtext::one_line(why, 400)
+        ),
+    };
+    serde_json::json!({"code": "admin_starting", "message": message})
 }
 
 fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
@@ -103,14 +132,25 @@ pub(crate) fn begin(paths: &Paths) -> Result<bool, NbmError> {
 }
 
 /// Runs the start-up work in the background with the socket bound: every realm reports
-/// `starting`, and ops that need the stores are refused with `admin_starting`, until it ends.
+/// `starting`, and ops that need the stores are refused with `admin_starting`, until it
+/// succeeds. A failed run keeps the note and is retried every [`RETRY_EVERY`], and `health`
+/// says why it failed. (A panic ends the process in a release build, which leaves the note,
+/// so the next start serves first.)
 pub(crate) fn spawn_in_background(ctx: &Arc<Ctx>) {
     ctx.starting.set(true);
     let ctx = Arc::clone(ctx);
     tokio::spawn(async move {
-        if let Err(e) = work(&ctx).await {
-            eprintln!("admin: start-up recovery failed: {} ({})", e.message, e.fix);
+        while let Err(e) = work(&ctx).await {
+            eprintln!(
+                "admin: start-up work on the stores failed; it runs again in {} s: {} ({})",
+                RETRY_EVERY.as_secs(),
+                e.message,
+                e.fix
+            );
+            ctx.starting.set_failed(Some(e.message));
+            tokio::time::sleep(RETRY_EVERY).await;
         }
+        ctx.starting.set_failed(None);
         clear_note(&ctx.paths);
         ctx.starting.set(false);
         eprintln!("admin: start-up work on the stores is done");
@@ -126,11 +166,27 @@ async fn test_hold(paths: &Paths) {
     }
 }
 
+/// Test hook: start-up work fails while `run/niobiumm/admin/test-fail-start-up` exists.
+#[cfg(feature = "test-hooks")]
+fn test_fail(paths: &Paths) -> Result<(), NbmError> {
+    if paths.admin_dir().join("test-fail-start-up").exists() {
+        return Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            "test-hooks: start-up work fails while test-fail-start-up exists",
+            "Remove test-fail-start-up.",
+        ));
+    }
+    Ok(())
+}
+
 /// Migrates every store, finishes every interrupted operation, rebuilds the registry and
 /// flushes every realm.
 pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
     #[cfg(feature = "test-hooks")]
     test_hold(&ctx.paths).await;
+    #[cfg(feature = "test-hooks")]
+    test_fail(&ctx.paths)?;
     crate::migrate_stores::migrate_all(ctx).await;
     let recovery = crate::recover::recover_all(ctx).await?;
     // A crash after an op's last commit step but before its registry rebuild leaves no

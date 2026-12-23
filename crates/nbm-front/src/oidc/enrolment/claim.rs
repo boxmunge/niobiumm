@@ -226,7 +226,9 @@ async fn onward(
         Ok(None) => return uniform(),
         Err(e) => return unavailable(e),
     }
-    if b.pending.needs_ceremony(b.open.created_at, s.auth_time) {
+    if b.pending
+        .needs_ceremony(b.open.created_at, s.auth_time, realm.clock.now())
+    {
         return api::ok(&json!({"next": format!("/r/{}/sign-in", realm.slug)}));
     }
     let Some(grantable) = grantable(&realm.config, client) else {

@@ -417,3 +417,27 @@ async fn confirm_after_replaced_txn_says_replaced() {
     assert_eq!(status, StatusCode::FOUND);
     assert!(value(&redirect(&h, BLOG_CB), "code").is_some());
 }
+
+/// `max_age` is judged again when the transaction completes: a session that aged past it
+/// while the request waited gets the confirm ceremony first, then the code.
+#[tokio::test]
+async fn continue_rechecks_max_age_against_a_session_that_aged_past_it() {
+    let mut r = realm().await;
+    let mut b = signed_in(&r.front, &mut r.auth).await;
+    // A transaction sealed while no session was live (another tab, before the sign-in).
+    let mut other = r.front.browser();
+    authorize(&mut other, &with(r.shop_q(), "max_age", Some("60"))).await;
+    b.jar.insert(AUTHZ.into(), other.jar[AUTHZ].clone());
+    r.front.clock.advance(120);
+    let (status, _, h) = b.get(CONTINUE).await;
+    assert_bounced(status, &h);
+    assert_eq!(r.count("codes"), 0);
+    let html = page(&mut b).await;
+    assert!(html.contains("data-mode=\"confirm\""), "{html}");
+    let next = attr(&html, "data-next-url");
+    let (status, v, _) = ceremony(&mut b, &mut r.auth, &html).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, _, h) = b.get(&next).await;
+    assert_eq!(status, StatusCode::FOUND);
+    assert!(value(&redirect(&h, SHOP_CB), "code").is_some());
+}

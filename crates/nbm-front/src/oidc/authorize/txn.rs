@@ -78,11 +78,23 @@ impl Pending {
     }
 
     /// Whether a session authenticated at `auth_time` is too old for this request, begun at
-    /// `created_at`: with `fresh`, a ceremony newer than both the transaction and the
-    /// authentication it refused is needed.
+    /// `created_at`, when it completes at `now`: with `fresh`, a ceremony newer than both the
+    /// transaction and the authentication it refused is needed; and `max_age` is judged
+    /// again at completion, so a session that aged past it while the request waited needs
+    /// one too.
     #[must_use]
-    pub fn needs_ceremony(&self, created_at: i64, auth_time: i64) -> bool {
-        self.fresh && auth_time < created_at.max(self.min_auth.unwrap_or(i64::MIN))
+    pub fn needs_ceremony(&self, created_at: i64, auth_time: i64, now: i64) -> bool {
+        (self.fresh && auth_time < created_at.max(self.min_auth.unwrap_or(i64::MIN)))
+            || self.past_max_age(auth_time, now)
+    }
+
+    /// Whether a session authenticated at `auth_time` is more than `max_age` seconds old at
+    /// `now`.
+    #[must_use]
+    pub fn past_max_age(&self, auth_time: i64, now: i64) -> bool {
+        self.max_age.is_some_and(|max| {
+            u64::try_from(now.saturating_sub(auth_time)).is_ok_and(|age| age > max)
+        })
     }
 
     // Strings, bools and integers under string keys always serialise.

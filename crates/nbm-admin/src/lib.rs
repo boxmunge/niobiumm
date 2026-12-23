@@ -19,6 +19,7 @@ pub mod locks;
 mod migrate_stores;
 mod ops;
 pub mod paths;
+pub mod quota;
 pub mod recover;
 mod registry;
 mod secret;

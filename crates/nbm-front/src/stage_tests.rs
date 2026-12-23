@@ -399,3 +399,68 @@ fn revoke_reasons_match_store_constants() {
         "credential_removed"
     );
 }
+
+#[test]
+fn grants_access_matches_the_journal_list() {
+    for event in every_event() {
+        let journal = nbm_journal::Event::parse(event.name()).unwrap();
+        assert_eq!(
+            event.grants_access(),
+            journal.access_granting(),
+            "{}",
+            event.name()
+        );
+    }
+}
+
+fn revocation() -> Vec<Staged> {
+    vec![Staged {
+        event: FrontEvent::SignoutEverywhere {
+            user_id: ulid(USER),
+        },
+        actor: ClaimedActor::System,
+    }]
+}
+
+fn mark_journal_full(e: &Env) {
+    let path =
+        nbm_store::witness::witness_journal_full_path(&e.paths.witness_dir(), &e.ctx.realm_id);
+    fs::write(path, b"").unwrap();
+}
+
+#[test]
+fn a_full_journal_pauses_grants_and_still_stages_revocations() {
+    let rt = rt();
+    let e = env(&rt);
+    mark_journal_full(&e);
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RealmNotReady);
+    assert!(err.message.contains("quota"), "{}", err.message);
+    assert_eq!(e.users(&rt), 0, "the change rolled back with its events");
+    assert!(e.rows(&rt).is_empty());
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
+        .unwrap();
+    assert_eq!(e.rows(&rt).len(), 1);
+}
+
+#[test]
+fn a_large_backlog_pauses_grants_and_still_stages_revocations() {
+    let rt = rt();
+    let e = env(&rt);
+    rt.block_on(e.ctx.store.write(|tx| {
+        for _ in 0..GRANT_BACKLOG_CAP {
+            outbox::stage(tx, b"{}")?;
+        }
+        Ok(())
+    }))
+    .unwrap();
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap_err();
+    assert!(err.message.contains("waiting"), "{}", err.message);
+    assert_eq!(e.users(&rt), 0);
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
+        .unwrap();
+}

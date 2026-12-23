@@ -98,6 +98,27 @@ pub fn witness_intent_path(witness_dir: &Path, realm_id: &RealmId) -> PathBuf {
     witness_dir.join(format!("{realm_id}.intent"))
 }
 
+/// `witness/<realm_id>.journal-full`: present while the realm's journal is over its quota.
+/// `admin` creates and removes it after each flush; while it exists `front` refuses changes
+/// that grant access, and still stages every change that removes it.
+#[must_use]
+pub fn witness_journal_full_path(witness_dir: &Path, realm_id: &RealmId) -> PathBuf {
+    witness_dir.join(format!("{realm_id}.journal-full"))
+}
+
+/// Whether the realm's journal-full marker exists.
+///
+/// # Errors
+/// Any I/O failure other than the file being absent.
+pub fn journal_full(witness_dir: &Path, realm_id: &RealmId) -> Result<bool, WitnessError> {
+    let path = witness_journal_full_path(witness_dir, realm_id);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(WitnessError::Io { path, source }),
+    }
+}
+
 /// The `op` of a plain outbox flush's intent. Rolling one forward only moves the journal head
 /// and deletes staged rows, so it never races a member change.
 pub const FLUSH_INTENT_OP: &str = "flush";

@@ -45,6 +45,12 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 - The rename: the project is now niobiumm, and every name derived from the old project name uses `niobiumm` (long form) or `nbm` (short form). That covers the image label prefix `niobiumm.` and the entrypoint `/niobiumm` (§2.1); the mount and socket directories `/var/lib/niobiumm/…`, `/run/niobiumm/…` and `/etc/niobiumm/` (§2.3; file and socket names are unchanged); the token prefixes `nbmcs_`, `nbmrt_`, `nbmac_`, `nbmiv_` and `nbmen_` (§1), which keep their length; the cookie prefix `__Host-nbm-` (§7); the discovery member `nbm_enrolment_endpoint` (§4.2); and the schema `$id` base `https://niobiumm.example/contract/v2/`. A schema's `$id` is the only change to any file in `schemas/`. A control plane renames and changes nothing else.
 - §2.5 (new): the per-role resource budget (fixed thread counts, minimum and recommended `pids_limit`, recommended `mem_limit`), published as `resource-budget.json`, with its schema `resource-budget.schema.json` beside it (outside `schemas/`).
 
+## Changes in 2.3
+
+Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.contract` image label and `health.contract` stay `2`.
+
+- §2.3, §6.16: a realm journal has a quota. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
+
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
 Everything a control plane needs in order to run, provision, back up, restore and health-check the IdP is in this document. Nothing outside it may be relied on.
@@ -134,7 +140,7 @@ Paths are inside the containers. The control plane chooses the host paths and se
 | `/var/lib/niobiumm/data` | rw | | rw | `realms/<realm_id>.sqlite` (with `-wal` and `-shm`), one file per realm: members, passkeys, role assignments, invites, sessions, tokens, audit. Also `outbox-pending/<realm_id>`, the empty marker files `front` touches to ask `admin` to flush the journal. | **Only** through `export.snapshot`. A raw copy of a live file is not a backup. |
 | `/var/lib/niobiumm/config` | ro | | rw | `registry.json` (the derived slug and gate-host index) and `<realm_id>.json`: the realm's configuration. It holds the realm settings (the brand included), roles, clients, secret hashes, redirect URIs, gate routes and public keys. Also `assets/<realm_id>/<sha256>`, the brand image files stored by `asset.put` (§6.22). Only `admin` writes any of it. | **Never.** The configuration is derived: `restore.finalise` rebuilds it from the journal's `realm.applied` entries (§9.3). Brand images are not in the journal; the control plane keeps their source files and puts them again after a rebuild (§6.22). |
 | `/var/lib/niobiumm/journal` | | | rw | `instance.jsonl`, plus `<realm_id>.jsonl` per realm. `admin` is the only writer. | Its own off-box stream, through `journal.export`. Never restored together with realm data. |
-| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one) | **Never.** |
+| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one), and `<realm_id>.journal-full` (empty, present while the realm journal is over its quota, §6.16) | **Never.** |
 | `/var/lib/niobiumm/keys` | | rw | | Private signing keys | **Never.** A restore always replaces keys (§9). |
 | `/var/lib/niobiumm/export` | | | rw | Output of `export.snapshot`, `journal.export` and `audit.export` | The control plane collects files from here and deletes them. |
 | `/run/niobiumm/signer` | ro | rw | ro | `signer.sock` (mode 0660, group 64100; signer is a member through supplementary group 64100). `front` and `admin` mount it read-only, so they can connect but can't replace the socket. `admin` also checks, with `SO_PEERCRED`, that the socket it connected to belongs to uid 64102. | n/a |
@@ -903,6 +909,8 @@ Journaled as a detection-only `keys.rotated` entry.
   - `signer_throttled`;
   - `no_signable_admin`: the realm has no active realm admin with a passkey (§6.6);
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
+  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (1 GiB);
+  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work.
 
   The list may be empty. Unknown codes are a contract change.
 - The top-level `warnings` list carries instance-level conditions with the same shape. Today that is only `unknown_store`, which names the file but belongs to no realm. It may be empty.

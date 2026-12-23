@@ -107,6 +107,12 @@ fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Ve
             "No active realm admin has a passkey, so nobody can administer this realm from its admin page.",
         ));
     }
+    if let Some(q) = f
+        .journal_bytes
+        .and_then(|b| quota_warning(b, crate::quota::JOURNAL_QUOTA_BYTES))
+    {
+        w.push(q);
+    }
     if !f.missing_assets.is_empty() {
         w.push(warning(
             "brand_asset_missing",
@@ -117,6 +123,22 @@ fn realm_warnings(id: &RealmId, f: &Inspection, throttled: bool, now: i64) -> Ve
         ));
     }
     w
+}
+
+/// `journal_near_quota` from three quarters of the quota, `journal_over_quota` past it.
+fn quota_warning(bytes: u64, quota: u64) -> Option<Value> {
+    use crate::quota::{standing, Standing};
+    match standing(bytes, quota) {
+        Standing::Under => None,
+        Standing::Near => Some(warning(
+            "journal_near_quota",
+            format!("The realm journal holds {bytes} bytes of its {quota}-byte quota. Past the quota, changes that grant access are paused."),
+        )),
+        Standing::Over => Some(warning(
+            "journal_over_quota",
+            format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work."),
+        )),
+    }
 }
 
 /// The migration that has not run: the one to the version after the store's own.
@@ -219,4 +241,22 @@ pub async fn health(ctx: &Ctx) -> Value {
         "signer": signer, "journal_writable": journal_writable,
         "warnings": unknown, "realms": realms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_warnings_name_the_band() {
+        assert!(quota_warning(10, 100).is_none());
+        assert_eq!(
+            quota_warning(80, 100).map(|w| w["code"].clone()),
+            Some(json!("journal_near_quota"))
+        );
+        assert_eq!(
+            quota_warning(100, 100).map(|w| w["code"].clone()),
+            Some(json!("journal_over_quota"))
+        );
+    }
 }

@@ -3,10 +3,14 @@
 //! [`staged_write`] is the only way `front` stages one.
 use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
+use nbm_store::witness::journal_full;
 use nbm_store::{outbox, StoreError};
-use nbm_types::{canonical_json, ClientId, ErrorCode, InviteId, NbmError, RoleName, Ulid, UserId};
+use nbm_types::{
+    canonical_json, ClientId, ErrorCode, InviteId, NbmError, RealmId, RoleName, Ulid, UserId,
+};
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
+use std::path::Path;
 
 /// WebAuthn credential ids are 1-1023 bytes; base64url without padding is at most 1364
 /// characters, and a length of 1 mod 4 never occurs.
@@ -169,6 +173,21 @@ impl FrontEvent {
         }
     }
 
+    /// Whether the event records a change that grants access (spec §4.2). Only these are
+    /// ever refused for the journal's sake; a change that removes access is always staged.
+    #[must_use]
+    pub fn grants_access(&self) -> bool {
+        use FrontEvent::*;
+        matches!(
+            self,
+            UserCreated { .. }
+                | UserEnabled { .. }
+                | CredentialAdded { .. }
+                | RoleAssigned { .. }
+                | RealmAdminGranted { .. }
+        )
+    }
+
     fn subject(&self) -> Value {
         use FrontEvent::*;
         match self {
@@ -246,6 +265,33 @@ impl Staged {
     }
 }
 
+/// The most rows the outbox may hold before a change that grants access is refused: `admin`
+/// journals the backlog first. Far above what any single request stages.
+pub const GRANT_BACKLOG_CAP: usize = 2048;
+
+/// Refuses, inside the transaction, a change that grants access while the realm's outbox
+/// holds `GRANT_BACKLOG_CAP` rows or more, or while `admin` has marked its journal full.
+/// The whole change rolls back.
+fn refuse_grant_while_held(
+    tx: &Transaction,
+    witness_dir: &Path,
+    realm_id: &RealmId,
+) -> Result<(), StoreError> {
+    let why = if journal_full(witness_dir, realm_id).map_err(StoreError::Witness)? {
+        "the realm's journal is over its quota"
+    } else if outbox::at_least(tx, GRANT_BACKLOG_CAP)? {
+        "too many changes are waiting to be journaled"
+    } else {
+        return Ok(());
+    };
+    Err(StoreError::Refused(NbmError::new(
+        ErrorCode::RealmNotReady,
+        None,
+        format!("realm {realm_id}: changes that grant access are paused: {why}"),
+        "Retry later. Changes that remove access still go through; health shows the realm's journal warnings.",
+    )))
+}
+
 /// Runs `f` and stages `events` in one `BEGIN IMMEDIATE` transaction on the realm's store,
 /// then touches `data/outbox-pending/<realm_id>` so `admin` flushes soon.
 ///
@@ -283,10 +329,14 @@ pub async fn staged_write_with<T: Send + 'static>(
     f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
 ) -> Result<T, NbmError> {
     let claimed_at = realm.clock.now();
+    let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
     let (out, staged) = realm
         .store
         .write(move |tx| {
             let (out, events) = f(tx)?;
+            if events.iter().any(|e| e.event.grants_access()) {
+                refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
+            }
             for event in &events {
                 outbox::stage(tx, &event.to_row(claimed_at))?;
             }

@@ -50,6 +50,8 @@ pub struct Inspection {
     pub journal_head_ok: Option<bool>,
     pub intent_open: bool,
     pub missing_assets: Vec<String>,
+    /// The realm journal's size in bytes; `None` when it can't be read.
+    pub journal_bytes: Option<u64>,
 }
 
 fn witnessed(witness: Option<Head>, read: &JournalRead) -> Option<bool> {
@@ -142,6 +144,7 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
         journal_head_ok: None,
         intent_open: false,
         missing_assets: Vec::new(),
+        journal_bytes: None,
     };
     if instance_too_new {
         out.state = RealmState::JournalTooNew;
@@ -157,6 +160,7 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
     }
     out.journal_head_ok = witnessed(w, &read);
     out.journal = read.ok().map(|(s, _)| s);
+    out.journal_bytes = crate::quota::journal_bytes(paths, id).ok();
     out.intent_open = witness_intent_path(&witness_dir, id).exists();
     out.config = read_config(&paths.config(id), id).ok();
     if let Some(cfg) = &out.config {

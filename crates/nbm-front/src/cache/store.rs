@@ -445,6 +445,11 @@ impl RealmStore {
             .join(self.id.to_string())
     }
 
+    /// The witness directory `admin` writes and `front` reads.
+    pub(crate) fn witness_dir(&self) -> std::path::PathBuf {
+        self.inner.paths.witness_dir()
+    }
+
     /// Creates the empty marker if it is absent (mode 0660), on the store pool. An existing
     /// marker is left as it is: `admin` deletes it before flushing, so one that exists still
     /// announces the rows staged since.

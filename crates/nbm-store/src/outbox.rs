@@ -16,6 +16,22 @@ pub fn stage(tx: &Transaction, event_json: &[u8]) -> Result<i64, StoreError> {
     Ok(tx.last_insert_rowid())
 }
 
+/// Whether at least `n` events are staged. Reads at most `n` rows.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub fn at_least(tx: &Transaction, n: usize) -> Result<bool, StoreError> {
+    let n = i64::try_from(n).unwrap_or(i64::MAX);
+    let found: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM journal_outbox LIMIT ?1)",
+            params![n],
+            |r| r.get(0),
+        )
+        .map_err(|e| StoreError::sqlite(tx, e))?;
+    Ok(found >= n)
+}
+
 /// Reads up to `limit` staged events in staging order.
 ///
 /// # Errors

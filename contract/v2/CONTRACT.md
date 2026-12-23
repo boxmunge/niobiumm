@@ -6,6 +6,8 @@ Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It chang
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
 
+Contract 2.3: additive restore refinements (see "Changes in 2.3"). It changes no schema; the image label and `health.contract` stay `2`.
+
 ## Changes from contract 1
 
 This directory is a complete copy of contract 1 with these changes applied. Everything not listed here is unchanged.
@@ -44,6 +46,16 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 
 - The rename: the project is now niobiumm, and every name derived from the old project name uses `niobiumm` (long form) or `nbm` (short form). That covers the image label prefix `niobiumm.` and the entrypoint `/niobiumm` (§2.1); the mount and socket directories `/var/lib/niobiumm/…`, `/run/niobiumm/…` and `/etc/niobiumm/` (§2.3; file and socket names are unchanged); the token prefixes `nbmcs_`, `nbmrt_`, `nbmac_`, `nbmiv_` and `nbmen_` (§1), which keep their length; the cookie prefix `__Host-nbm-` (§7); the discovery member `nbm_enrolment_endpoint` (§4.2); and the schema `$id` base `https://niobiumm.example/contract/v2/`. A schema's `$id` is the only change to any file in `schemas/`. A control plane renames and changes nothing else.
 - §2.5 (new): the per-role resource budget (fixed thread counts, minimum and recommended `pids_limit`, recommended `mem_limit`), published as `resource-budget.json`, with its schema `resource-budget.schema.json` beside it (outside `schemas/`).
+
+## Changes in 2.3
+
+Contract 2.3 is additive. It changes no schema, and the image label and `health.contract` stay `2`.
+
+- §6.20, §9.3 check 3: `restore.finalise` refuses with `conflict` a snapshot whose attested head is after `replay_until_seq` (field `/args/replay_until_seq`), and a snapshot whose attested head is after the cut of an earlier `journal.rejected` but before that entry (field `/args/realm`). Such a snapshot already holds what was written after the cut. Restore an older snapshot, or one taken after that finalise.
+- §6.20, §9.3 check 3: changes staged in the replaced store that may not have reached the journal are a gap. Without `accept_journal_gap`, finalise refuses with `conflict` at `/args/accept_journal_gap`; with it, the result says `journal: "gap"` and the journal is not re-anchored.
+- §9.2: before stopping the containers, the control plane calls `journal.export` (which flushes) and checks that `health.realms[].journal_pending` is 0 for the realm, so nothing staged is left behind with the replaced store.
+- §9.3 step 4: an interrupted operation other than a finalise, a tombstone or a realm creation, left open on a realm awaiting finalise, no longer blocks `restore.finalise`. Finalise appends the operation's recorded journal lines when they still chain onto the journal, so step 7 replays them, and keeps its record beside the intent as `<realm_id>.intent.superseded-<UTC stamp>`.
+- §9.3 steps 7 and 11: with `replay_until_seq`, finalise always appends `journal.rejected`, with an empty `rejected` list when nothing was rejected, and splits a long list over several `journal.rejected` entries with the same `after_seq`. A replay already reads every `journal.rejected`, so readers see no difference.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

@@ -305,10 +305,16 @@ fn oversized_outbox_row_errors_for_admin() {
     assert!(matches!(r, Err(StoreError::Sqlite { .. })), "{r:?}");
 }
 
-/// Every file in the store's directory, with its bytes.
+/// Every file in the store's directory, with its bytes, but admin's empty placeholder
+/// journal (which an Admin open makes beside the store).
 fn dir_bytes(dir: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
+        .filter(|e| {
+            let e = e.as_ref().unwrap();
+            !(e.file_name().to_string_lossy().ends_with("-journal")
+                && e.metadata().unwrap().len() == 0)
+        })
         .map(|e| {
             let e = e.unwrap();
             (e.file_name(), std::fs::read(e.path()).unwrap())
@@ -353,16 +359,18 @@ fn place_journal(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn rollback_journal_beside_the_store_is_refused_in_both_modes() {
-    for mode in [OpenMode::Admin, OpenMode::Front] {
-        let (_d, path) = fresh();
-        let before = std::fs::read(&path).unwrap();
-        let journal = place_journal(&path);
-        let r = open_store(&path, &realm(), mode);
-        assert!(matches!(r, Err(StoreError::Tampered(_))), "{mode:?}: {r:?}");
-        assert!(journal.exists(), "{mode:?}: the journal was played back");
-        assert_eq!(std::fs::read(&path).unwrap(), before, "{mode:?}");
-    }
+fn rollback_journal_beside_the_store_is_never_played_back() {
+    // Front refuses it; admin replaces it with its own empty placeholder, unread.
+    let (_d, path) = fresh();
+    let before = std::fs::read(&path).unwrap();
+    let journal = place_journal(&path);
+    let r = open_store(&path, &realm(), OpenMode::Front);
+    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
+    assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+    drop(open_store(&path, &realm(), OpenMode::Admin).unwrap());
+    assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    drop(open_store(&path, &realm(), OpenMode::Front).unwrap());
 }
 
 #[test]

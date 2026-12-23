@@ -7,7 +7,7 @@
 //! (`admin_conn`) before it reads the file.
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
-use crate::hot_journal::{refuse_journal, refuse_wal_beside_rollback, ReadGuard};
+use crate::hot_journal::{ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::meta::{self, Meta};
 use crate::open::{check_regular, classify, refuse_leftover_sidecars, verify};
 use crate::place::{check_private_parent, check_store_place};
@@ -41,7 +41,7 @@ fn read_only(path: &Path) -> Result<Connection, StoreError> {
 /// Takes the guard on a store with no journal beside it; `None` when it is in WAL mode.
 fn guard_unless_wal(path: &Path) -> Result<Option<ReadGuard>, StoreError> {
     check_store_place(path)?;
-    refuse_journal(path)?;
+    ensure_placeholder(path)?;
     refuse_wal_beside_rollback(path)?;
     check_regular(path)?;
     let guard = ReadGuard::take(path).map_err(|e| classify(path, e))?;

@@ -489,10 +489,7 @@ impl JournalFile {
             Err(e) => {
                 // A write that left the file exactly as it was (a full disk refuses the first
                 // byte) changes nothing; anything else needs `reconcile_tail`.
-                let untouched = self
-                    .file
-                    .metadata()
-                    .is_ok_and(|m| m.len() == self.v.end());
+                let untouched = self.file.metadata().is_ok_and(|m| m.len() == self.v.end());
                 if !untouched {
                     self.poisoned = true;
                     tail::forget(&self.path);

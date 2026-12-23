@@ -117,7 +117,7 @@ impl SignerHandle {
 }
 
 enum Table {
-    Open(InstanceJournal),
+    Open(Box<InstanceJournal>),
     /// `instance.jsonl` was written by a newer version; the realm set comes from the
     /// registry and every realm is `journal_too_new` (contract §9.1).
     TooNew(BTreeMap<RealmId, RealmEntry>),
@@ -206,7 +206,7 @@ impl RealmTable {
             InstanceJournal::create(&path)
         };
         let table = match opened {
-            Ok(j) => Table::Open(j),
+            Ok(j) => Table::Open(Box::new(j)),
             Err(JournalError::TooNew { .. }) => {
                 let reg = nbm_store::read_registry(&paths.config_dir())?;
                 Table::TooNew(

@@ -174,12 +174,32 @@ pub(crate) mod tests {
         let mut head = jf.head();
         let mut lines = Vec::new();
         let created = json!({"slug": "shop", "auth_host": "auth.example.com"});
-        let first = JournalLine::seal(head, 1, Origin::Admin, &rid, Event::RealmCreated, created, actor.clone(), json!({})).unwrap();
+        let first = JournalLine::seal(
+            head,
+            1,
+            Origin::Admin,
+            &rid,
+            Event::RealmCreated,
+            created,
+            actor.clone(),
+            json!({}),
+        )
+        .unwrap();
         head = first.head();
         lines.push(first);
         for _ in 0..n {
             let subject = json!({"active_kid": "k".repeat(43)});
-            let l = JournalLine::seal(head, 2, Origin::Admin, &rid, Event::KeysRotated, subject, actor.clone(), json!({})).unwrap();
+            let l = JournalLine::seal(
+                head,
+                2,
+                Origin::Admin,
+                &rid,
+                Event::KeysRotated,
+                subject,
+                actor.clone(),
+                json!({}),
+            )
+            .unwrap();
             head = l.head();
             lines.push(l);
         }
@@ -206,8 +226,17 @@ pub(crate) mod tests {
         let (_d, path) = journal(3);
         let mut jf = JournalFile::open(&path).unwrap();
         let rid = *jf.realm_id().unwrap();
-        let l = JournalLine::seal(jf.head(), 9, Origin::Admin, &rid, Event::JournalRefused,
-            json!({"count": 1, "reasons": {"bad_json": 1}}), json!({"kind": "system"}), json!({})).unwrap();
+        let l = JournalLine::seal(
+            jf.head(),
+            9,
+            Origin::Admin,
+            &rid,
+            Event::JournalRefused,
+            json!({"count": 1, "reasons": {"bad_json": 1}}),
+            json!({"kind": "system"}),
+            json!({}),
+        )
+        .unwrap();
         jf.append(&[l]).unwrap();
         drop(jf);
         let before = read();
@@ -249,7 +278,12 @@ pub(crate) mod tests {
         let (_d, path) = journal(5);
         drop(JournalFile::open(&path).unwrap());
         let len = std::fs::metadata(&path).unwrap().len();
-        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len - 3).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(len - 3)
+            .unwrap();
         let jf = JournalFile::open(&path).unwrap();
         assert!(jf.torn_tail().is_some());
         assert_eq!(jf.head().seq, 5);

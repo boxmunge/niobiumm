@@ -16,7 +16,10 @@ use std::cell::Cell;
 const ROWS_PER_COMMIT: usize = 256;
 
 fn stage_many(store: &mut Store, rows: &[Value]) {
-    let bytes: Vec<Vec<u8>> = rows.iter().map(|v| serde_json::to_vec(v).unwrap()).collect();
+    let bytes: Vec<Vec<u8>> = rows
+        .iter()
+        .map(|v| serde_json::to_vec(v).unwrap())
+        .collect();
     store
         .write_tx(|tx| {
             for b in &bytes {
@@ -69,7 +72,7 @@ fn op_with_hook<'a>(hook: &'a dyn Fn() -> Result<(), nbm_types::NbmError>) -> Op
 #[test]
 fn batch_bounds_are_small() {
     assert_eq!(OUTBOX_BATCH, ROWS_PER_COMMIT);
-    assert!(OUTBOX_BATCH_BYTES <= 256 * 1024);
+    assert_eq!(OUTBOX_BATCH_BYTES, 256 * 1024);
 }
 
 #[test]
@@ -79,7 +82,7 @@ fn a_flush_journals_an_outbox_larger_than_one_batch() {
     let n = 3 * ROWS_PER_COMMIT + 5;
     stage_many(&mut store, &(0..n).map(role).collect::<Vec<_>>());
     let head = flush(&env, &mut jf, &mut store, NOW);
-    assert_eq!(head.seq, 2 + n as u64);
+    assert_eq!(head.seq, 2 + u64::try_from(n).unwrap());
     assert_eq!(outbox_len(&mut store), 0);
     let lines = read_lines(&env.journal);
     for (i, l) in lines[2..].iter().enumerate() {
@@ -97,14 +100,23 @@ fn an_op_commit_holds_one_batch_and_follows_every_earlier_row() {
     let seen = Cell::new(0_usize);
     let hook = || {
         let i = read_intent(&env.witness, &env.rid).unwrap().unwrap();
-        assert!(i.staging_ids.len() <= ROWS_PER_COMMIT, "{}", i.staging_ids.len());
+        assert!(
+            i.staging_ids.len() <= ROWS_PER_COMMIT,
+            "{}",
+            i.staging_ids.len()
+        );
         seen.set(i.staging_ids.len());
         Ok(())
     };
     let clock = FixedClock(NOW);
-    let head = commit(&mut ctx(&env, &mut jf, &clock), &mut store, Some(op_with_hook(&hook))).unwrap();
+    let head = commit(
+        &mut ctx(&env, &mut jf, &clock),
+        &mut store,
+        Some(op_with_hook(&hook)),
+    )
+    .unwrap();
     assert!(seen.get() > 0);
-    assert_eq!(head.seq, 2 + n as u64 + 1);
+    assert_eq!(head.seq, 3 + u64::try_from(n).unwrap());
     let lines = read_lines(&env.journal);
     assert_eq!(lines.last().unwrap()["event"], "keys.rotated");
     for (i, l) in lines[2..lines.len() - 1].iter().enumerate() {
@@ -127,7 +139,12 @@ fn a_commit_holds_at_most_the_byte_budget_of_staged_rows() {
         Ok(())
     };
     let clock = FixedClock(NOW);
-    let head = commit(&mut ctx(&env, &mut jf, &clock), &mut store, Some(op_with_hook(&hook))).unwrap();
+    let head = commit(
+        &mut ctx(&env, &mut jf, &clock),
+        &mut store,
+        Some(op_with_hook(&hook)),
+    )
+    .unwrap();
     assert_eq!(head.seq, 2 + 200 + 1);
 }
 
@@ -176,8 +193,12 @@ fn an_op_with_its_own_open_intent_and_a_large_outbox_is_refused_untouched() {
     write_intent(&env.witness, &env.rid, &open).unwrap();
     let hook = || Ok(());
     let clock = FixedClock(NOW);
-    let err = commit(&mut ctx(&env, &mut jf, &clock), &mut store, Some(op_with_hook(&hook)))
-        .unwrap_err();
+    let err = commit(
+        &mut ctx(&env, &mut jf, &clock),
+        &mut store,
+        Some(op_with_hook(&hook)),
+    )
+    .unwrap_err();
     assert!(err.message.contains("staged events"), "{}", err.message);
     assert_eq!(jf.head().seq, 2);
     assert_eq!(read_intent(&env.witness, &env.rid).unwrap(), Some(open));

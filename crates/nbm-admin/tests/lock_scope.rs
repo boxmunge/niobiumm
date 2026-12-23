@@ -18,14 +18,23 @@ async fn a_member_op_on_one_realm_does_not_wait_for_another_realms_lock() {
     let queued = {
         let ctx = Arc::clone(&ctx);
         tokio::spawn(async move {
-            call(&ctx, "member.disable", json!({"realm": "shop", "user_id": USER})).await
+            call(
+                &ctx,
+                "member.disable",
+                json!({"realm": "shop", "user_id": USER}),
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!queued.is_finished());
     let other = tokio::time::timeout(
         Duration::from_secs(10),
-        call(&ctx, "member.disable", json!({"realm": "blog", "user_id": USER})),
+        call(
+            &ctx,
+            "member.disable",
+            json!({"realm": "blog", "user_id": USER}),
+        ),
     )
     .await;
     assert!(other.is_ok(), "the op on blog waited for shop's lock");

@@ -1,10 +1,10 @@
 //! The journal flush (spec §4.3): a journal commit with no op, under the realm's lock. It
 //! runs for a marker, on every tick and at start-up.
 use crate::ctx::Ctx;
+use crate::paths::Paths;
 use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
 use nbm_journal::{commit, Actor, CommitCtx, JournalError, JournalFile};
-use crate::paths::Paths;
 use nbm_store::{open_store, Head, OpenMode};
 use nbm_types::{Clock, NbmError, RealmId};
 

@@ -541,7 +541,10 @@ fn refuse_drain_over_own_intent(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
 
 /// What one commit did.
 enum Once {
-    Done { head: Head, more: bool },
+    Done {
+        head: Head,
+        more: bool,
+    },
     /// An op found more staged rows than one commit takes; nothing was written.
     Backlog,
 }

@@ -36,10 +36,7 @@ pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>,
 ///
 /// # Errors
 /// As [`hold`].
-pub(crate) async fn hold_config<'a>(
-    ctx: &'a Ctx,
-    slug: &RealmSlug,
-) -> Result<Held<'a>, NbmError> {
+pub(crate) async fn hold_config<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>, NbmError> {
     let config = ctx.config_lock.lock().await;
     let (id, _, too_new) = resolve(ctx, slug)?;
     held(ctx, Some(config), id, too_new, slug.as_str()).await

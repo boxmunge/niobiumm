@@ -15,7 +15,23 @@ use std::path::Path;
 /// The realm's quota in bytes.
 #[must_use]
 pub fn quota_bytes(limits: &Effective) -> u64 {
-    u64::from(limits.journal_quota_mib) << 20
+    u64::from(limits.journal_quota_mib).saturating_mul(mib())
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn mib() -> u64 {
+    1 << 20
+}
+
+/// Test hook: `NBM_TEST_QUOTA_UNIT_BYTES` is the size of one quota "MiB", so a test can pass
+/// the smallest settable quota with a small journal. A value that doesn't parse panics.
+#[cfg(feature = "test-hooks")]
+#[allow(clippy::expect_used)]
+fn mib() -> u64 {
+    std::env::var("NBM_TEST_QUOTA_UNIT_BYTES").map_or(1 << 20, |v| {
+        v.parse()
+            .expect("NBM_TEST_QUOTA_UNIT_BYTES must be a number of bytes")
+    })
 }
 
 /// How a journal of `bytes` stands against `quota`.

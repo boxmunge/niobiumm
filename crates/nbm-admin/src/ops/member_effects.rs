@@ -1,7 +1,8 @@
 //! What `member.disable`, `member.enable` and `member.reinvite` do inside their commit
-//! transaction: the guards, the store changes and one journal line per revocation. The
-//! guards read in the same transaction as the change, so `front` can't slip a change in
-//! between the check and the commit.
+//! transaction: the guards and the store changes. The op's one `user.*` line stands for
+//! every holding it ends, with the counts in its `details`, so the commit's size never
+//! depends on how much the member holds. The guards read in the same transaction as the
+//! change, so `front` can't slip a change in between the check and the commit.
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nbm_journal::{Event, JournalLine};
@@ -18,8 +19,9 @@ use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// The follow-up commit recovery runs after rolling a `member.disable` forward: it ends
-/// whatever the member gained between the crash and the roll-forward.
+/// The open intent an earlier version left after rolling a `member.disable` forward, for
+/// ending whatever the member gained between the crash and the roll-forward. Recovery now
+/// ends that inside the roll-forward itself, and still finishes such an intent.
 pub(crate) const DISABLE_SWEEP: &str = "member.disable_sweep";
 /// The same after a `member.reinvite`.
 pub(crate) const REINVITE_SWEEP: &str = "member.reinvite_sweep";
@@ -34,10 +36,9 @@ pub(crate) fn end_reason(op: &str) -> Option<&'static str> {
     }
 }
 
-/// The journal lines of every holding ended, and how many of each kind.
-#[derive(Debug, Default)]
+/// How many holdings of each kind were ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ended {
-    pub lines: Vec<(Event, Value, Value)>,
     pub sessions_ended: u64,
     pub families_revoked: u64,
     pub invites_voided: u64,
@@ -88,48 +89,41 @@ impl Holdings {
         }
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Ends these holdings with `reason`. Returns one line per revocation: `session.ended`
-    /// (sid order), `family.revoked` (gid order), then `invite.voided` (invite_id order).
+    /// Ends these holdings with `reason` and counts them.
     ///
     /// # Errors
     /// `Sqlite` on failure.
     pub(crate) fn end(
         &self,
         tx: &Transaction,
-        user: &UserId,
         reason: &'static str,
         now: i64,
     ) -> Result<Ended, StoreError> {
         self.0.end(tx, reason, now)?;
-        Ended::of(&self.0, user, reason)
+        Ended::of(&self.0)
     }
 }
 
 impl Ended {
-    /// The lines and counts for holdings just ended with `reason`.
-    fn of(ids: &HoldingIds, user: &UserId, reason: &str) -> Result<Self, StoreError> {
-        let mut lines = Vec::new();
-        for sid in &ids.sids {
-            let subject = json!({"user_id": user.to_string(), "sid": sid.to_string()});
-            lines.push((Event::SessionEnded, subject, json!({})));
-        }
-        for gid in &ids.gids {
-            let subject = json!({"gid": gid.to_string(), "reason": reason});
-            lines.push((Event::FamilyRevoked, subject, json!({})));
-        }
-        for id in &ids.invites {
-            let subject = json!({"invite_id": id.to_string()});
-            lines.push((Event::InviteVoided, subject, json!({})));
-        }
+    /// The counts of holdings just ended.
+    fn of(ids: &HoldingIds) -> Result<Self, StoreError> {
         Ok(Self {
-            lines,
             sessions_ended: len(ids.sids.len())?,
             families_revoked: len(ids.gids.len())?,
             invites_voided: len(ids.invites.len())?,
+        })
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The counts as the `details` of the op's `user.*` line and of its audit record.
+    pub(crate) fn details(&self) -> Value {
+        json!({
+            "sessions_ended": self.sessions_ended,
+            "families_revoked": self.families_revoked,
+            "invites_voided": self.invites_voided,
         })
     }
 }
@@ -193,7 +187,7 @@ fn refused(tx: &Transaction, user: &UserId, r: Refusal) -> Result<StoreError, St
 /// the realm's last active admin; otherwise a store failure.
 pub(crate) fn disable(tx: &Transaction, user: &UserId, now: i64) -> Result<Ended, StoreError> {
     match member_admin::disable(tx, user, now)? {
-        Ok(d) => Ended::of(&d.ended, user, REASON_DISABLED),
+        Ok(d) => Ended::of(&d.ended),
         Err(r) => Err(refused(tx, user, r)?),
     }
 }
@@ -274,7 +268,7 @@ pub(crate) fn reinvite(
     clear_user_access(tx, user)?;
     let held = HoldingIds::live(tx, user)?;
     held.end(tx, REASON_REINVITED, now)?;
-    let ended = Ended::of(&held, user, REASON_REINVITED)?;
+    let ended = Ended::of(&held)?;
     insert_invite(tx, &rows.invite)?;
     Ok((ended, removed))
 }

@@ -22,6 +22,7 @@ pub mod history;
 pub mod instance;
 pub mod intent;
 pub mod line;
+mod outbox_batch;
 pub mod staged;
 mod subject;
 mod tail;

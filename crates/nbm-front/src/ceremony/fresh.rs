@@ -13,6 +13,15 @@ use nbm_store::StoreError;
 use nbm_types::{NbmError, Ulid, UserId};
 use rusqlite::Transaction;
 
+/// The most live sessions one member holds. Opening one more ends the oldest (reason
+/// `superseded`), so what a member holds, and what ending it all costs, stays bounded
+/// however often they sign in.
+pub const MAX_LIVE_SESSIONS_PER_MEMBER: usize = 64;
+
+/// The most older sessions one sign-in ends, so its transaction stays small even for a
+/// member who held more than the limit before it applied; later sign-ins end the rest.
+const MAX_ENDED_PER_OPEN: i64 = 16;
+
 fn seconds(v: u64) -> Result<i64, NbmError> {
     i64::try_from(v).map_err(|_| rp::internal("a session lifetime does not fit a timestamp".into()))
 }
@@ -53,9 +62,10 @@ impl Fresh {
         })
     }
 
-    /// Ends the presented session (reason `superseded`), then opens this one for `user`.
-    /// Returns the `session.ended` events and audit records of what it ended. Each event is
-    /// about the ended session's own user alone, who is also its claimed actor.
+    /// Ends the presented session and, past [`MAX_LIVE_SESSIONS_PER_MEMBER`], `user`'s oldest
+    /// live sessions (reason `superseded`), then opens this one for `user`. Returns the
+    /// `session.ended` events and audit records of what it ended. Each event is about the
+    /// ended session's own user alone, who is also its claimed actor.
     ///
     /// # Errors
     /// A store error.
@@ -69,19 +79,26 @@ impl Fresh {
     ) -> Result<(Vec<Staged>, Vec<AuditEntry>), StoreError> {
         let now = origin.at;
         let (mut events, mut audit) = (Vec::new(), Vec::new());
-        if let Some((previous, hash)) = &self.superseded {
+        let mut supersede = |owner: UserId, hash: &[u8; 32]| -> Result<(), StoreError> {
             let reason = EndReason::Superseded;
             let ended = sessions::end(tx, EndScope::Session(hash), reason, now)?;
             for sid in ended.sids {
-                audit.push(origin.session_ended(*previous, &sid, reason));
+                audit.push(origin.session_ended(owner, &sid, reason));
                 events.push(Staged {
                     event: FrontEvent::SessionEnded {
-                        user_id: *previous,
+                        user_id: owner,
                         sid,
                     },
-                    actor: ClaimedActor::User(*previous),
+                    actor: ClaimedActor::User(owner),
                 });
             }
+            Ok(())
+        };
+        if let Some((previous, hash)) = &self.superseded {
+            supersede(*previous, hash)?;
+        }
+        for hash in oldest_past_limit(tx, &user, now)? {
+            supersede(user, &hash)?;
         }
         sessions::create(
             tx,
@@ -99,3 +116,44 @@ impl Fresh {
         Ok((events, audit))
     }
 }
+
+/// The hashes of `user`'s oldest live sessions beyond the newest
+/// `MAX_LIVE_SESSIONS_PER_MEMBER - 1`, at most [`MAX_ENDED_PER_OPEN`] of them: the ones to
+/// end before one more opens.
+fn oldest_past_limit(
+    tx: &Transaction,
+    user: &UserId,
+    now: i64,
+) -> Result<Vec<[u8; 32]>, StoreError> {
+    let sq = |e| StoreError::Sqlite {
+        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
+        source: e,
+    };
+    let keep = i64::try_from(MAX_LIVE_SESSIONS_PER_MEMBER.saturating_sub(1))
+        .map_err(|_| StoreError::Tampered("session limit".into()))?;
+    let mut stmt = tx
+        .prepare(
+            "SELECT session_hash FROM sessions WHERE user_id = ?1 AND ended_at IS NULL \
+             AND ?2 < idle_expires_at AND ?2 < absolute_expires_at \
+             ORDER BY created_at DESC, public_sid DESC LIMIT ?3 OFFSET ?4",
+        )
+        .map_err(sq)?;
+    let rows = stmt
+        .query_map(
+            rusqlite::params![user.to_string(), now, MAX_ENDED_PER_OPEN, keep],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .map_err(sq)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sq)?;
+    rows.into_iter()
+        .map(|h| {
+            <[u8; 32]>::try_from(h.as_slice())
+                .map_err(|_| StoreError::Tampered("a session hash is not 32 bytes".into()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+#[path = "fresh_tests.rs"]
+mod tests;

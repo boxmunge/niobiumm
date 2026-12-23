@@ -12,10 +12,10 @@
 //!   file may already be written, and nothing records that it wasn't, so discarding it could
 //!   leave a configuration no journal line describes. Rolling forward an op whose reply was
 //!   lost is what the control plane already assumes (spec §10).
-//! - A rolled-forward `member.disable` or `member.reinvite` is followed by a sweep: one
-//!   ordinary journaled commit (actor `system`, no guards) that ends what the member gained
-//!   between the crash and the roll-forward (see `sweep`). Its open intent, without lines,
-//!   is resumed rather than discarded.
+//! - A rolled-forward `member.disable` or `member.reinvite` also ends, in the same store
+//!   transaction and without journal lines, what the member gained between the crash and
+//!   the roll-forward (see `sweep`). An open sweep intent an earlier version left (no
+//!   lines) is finished the same way rather than discarded.
 //! - An intent without lines stopped before its first visible effect and is discarded: the
 //!   keys the signer made for it are deleted with `key.keep_only` and the kids of the
 //!   configuration in force.
@@ -33,10 +33,12 @@
 //! the target configuration and the recorded admin lines, in idempotent forms:
 //! `config_copy` is rewritten from the target; `role.purged` deletes that role's
 //! assignments; `family.revoked` (recorded by an apply that removes clients, a rotation
-//! that revokes families, or a member op) revokes that family. A member op's lines redo its
+//! that revokes families, or a member op) revokes that family; enrolments the op ended are
+//! voided again. A member op's lines redo its
 //! member changes: `user.disabled` and `user.enabled` set the state, `user.disabled` and
-//! `user.reinvited` clear the member's access, `session.ended` ends that session with the
-//! op's reason and `invite.voided` voids that invite. Rows the lines can't carry come from
+//! `user.reinvited` clear the member's access and the sweep ends what they held, and
+//! (in an earlier version's intent) `session.ended` ends that session with the op's reason
+//! and `invite.voided` voids that invite. Rows the lines can't carry come from
 //! the intent's `rows` (hashes only): `member.reinvite` deletes the passkeys it recorded (ids
 //! only) and inserts its new bound invite. When its own store transaction never committed,
 //! the new invite was never usable, so every passkey the member holds is deleted, including
@@ -239,6 +241,12 @@ async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, 
         Err(e) => return Some(("unknown".into(), Err(Fail::Retry(e.into())))),
     };
     let op = rec.op.clone();
+    // Logged first, so a recovery that never finishes leaves the realm and op in the log.
+    eprintln!(
+        "admin: finishing the interrupted {op} of {id} (step {}, {} lines)",
+        rec.step,
+        rec.lines.len()
+    );
     let (realms, too_new) = ctx.realms.all();
     let tombstoned = ctx.realms.tombstoned(&id);
     let (false, Some(tombstoned)) = (too_new, tombstoned) else {

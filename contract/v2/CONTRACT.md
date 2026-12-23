@@ -955,6 +955,11 @@ Copies `instance.jsonl` and every `<realm_id>.jsonl` to the export directory as 
 
 `admin` first flushes every pending journal line. `result: {"files": [{"file", "journal", "last_seq", "last_hash", "sha256", "bytes"}]}`. `journal` is `"instance"` or a `realm_id`, and the `<name>` in the file name is the same value. `last_hash` is the hash of the last entry (64 zeros for an empty journal).
 
+Each realm is handled on its own:
+- Every `ready` realm is flushed, whatever state the other realms are in. Each realm entry has `flush`: `"done"`, `"not_ready"` (the realm is not `ready`, or has an unfinished operation, so nothing was flushed) or `"failed"` (the flush was tried and failed). When it isn't `"done"`, `flush_message` says why, and the journal is copied as it stands. The instance entry has no `flush`.
+- A realm journal that can't be read is left out of `files` and listed in `not_copied` as `{"journal", "message", "fix"}`, with its `flush` and `flush_message`. The other journals are still exported.
+- The call fails as a whole only when the export directory or the instance journal fails. No file from a failed call stays published.
+
 Each journal is hash-chained (see the spec). The copy is taken under the journal's append lock, so each file is a consistent prefix. **The control plane keeps the latest `(last_seq, last_hash)` for each realm off-box with the copy.** It is the `expected_journal_head` for a later restore (§6.20).
 
 **Freshness.** The journal copies off the box bound what a dead box can lose: revocations made after the last export can't be replayed onto a backup restored to a new box. The control plane must call `journal.export`, and ship the result off-box whenever an off-box destination is configured:

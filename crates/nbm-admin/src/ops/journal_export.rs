@@ -1,19 +1,25 @@
 //! `journal.export` (contract §6.18): every journal as a consistent prefix of
 //! complete lines, each published without ever overwriting a file.
 //!
-//! The staged events of each live realm are flushed first, so the copies hold them. A realm
-//! that cannot flush is logged and exported as it stands.
+//! Each realm is handled on its own. Every `ready` realm is flushed first, so its copy holds
+//! its staged events; a realm that isn't ready, or whose flush fails, is reported and its
+//! journal copied as it stands. A realm journal that can't be copied is reported in
+//! `not_copied`. Only the export directory and the instance journal fail the whole call.
 use super::NoArgs;
 use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
 use crate::export_file::{discard, not_taken, publish, stage};
-use crate::flush::{flush_classified, log_flush};
+use crate::flush::{flush_locked, log_flush, Flush};
+use crate::state::RealmState;
 use crate::timefmt::stamp;
 use nbm_journal::{export_journal, JournalError};
 use nbm_store::witness::hex32;
 use nbm_types::{ErrorCode, NbmError, RealmId};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+type Fields = Map<String, Value>;
 
 /// A `Corrupt` last line is the operator's to restore; anything else maps as usual.
 fn journal_err(e: JournalError) -> NbmError {
@@ -31,29 +37,92 @@ fn journal_err(e: JournalError) -> NbmError {
     }
 }
 
+/// One realm's flush as the result reports it: `flush`, plus `flush_message` unless `done`.
+fn flush_fields(out: &Result<Flush, NbmError>) -> Fields {
+    let (flush, message) = match out {
+        Ok(Flush::Done) => ("done", None),
+        Ok(Flush::NotReady(s)) => (
+            "not_ready",
+            Some(format!(
+                "The realm is {}; its staged events were not flushed.",
+                s.as_str()
+            )),
+        ),
+        Ok(Flush::Refused) => (
+            "not_ready",
+            Some("The store failed its integrity check; the realm is awaiting finalise.".into()),
+        ),
+        Ok(Flush::IntentOpen) => (
+            "not_ready",
+            Some(
+                "An interrupted operation is unfinished; its staged events were not flushed."
+                    .into(),
+            ),
+        ),
+        Err(e) => ("failed", Some(e.message.clone())),
+    };
+    let mut m = Fields::new();
+    m.insert("flush".into(), json!(flush));
+    if let Some(msg) = message {
+        m.insert("flush_message".into(), json!(msg));
+    }
+    m
+}
+
+/// Flushes every `ready` realm, each under its own lock, whatever the others' state.
+async fn flush_all(ctx: &Ctx) -> BTreeMap<RealmId, Fields> {
+    let (live, instance_too_new) = ctx.realms.all();
+    let mut outcomes = BTreeMap::new();
+    for id in live.into_keys() {
+        let out = if instance_too_new {
+            // Every realm is `journal_too_new` (contract §9.1), so none is flushed.
+            Ok(Flush::NotReady(RealmState::JournalTooNew))
+        } else {
+            let _realm = ctx.locks.lock(&id).await;
+            flush_locked(ctx, id).await
+        };
+        outcomes.insert(id, flush_fields(&out));
+        log_flush(id, out);
+    }
+    outcomes
+}
+
+/// A `not_copied` entry: the journal, why its copy failed, and its flush.
+fn not_copied_entry(journal: String, e: &NbmError, flush: Fields) -> Value {
+    let mut m = Fields::from_iter([
+        ("journal".to_owned(), json!(journal)),
+        ("message".to_owned(), json!(e.message)),
+        ("fix".to_owned(), json!(e.fix)),
+    ]);
+    m.extend(flush);
+    Value::Object(m)
+}
+
 pub async fn journal_export(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     parse_args::<NoArgs>(&req.args)?;
     let stamp = stamp(ctx.clock.now())?;
-    let (live, too_new) = ctx.realms.all();
-    if !too_new {
-        for id in live.keys() {
-            let _realm = ctx.locks.lock(id).await;
-            match flush_classified(ctx, *id).await {
-                // A journal the flush can't read is reported by its copy, as `conflict`.
-                Err(f) if !f.journal_unreadable => return Err(f.error),
-                done => log_flush(*id, done.map_err(|f| f.error)),
-            }
-        }
-    }
+    let mut flushed = flush_all(ctx).await;
     let mut jobs = vec![("instance".to_owned(), None)];
     let mut ids = realm_journals(ctx)?;
     ids.sort();
     jobs.extend(ids.into_iter().map(|id| (id.to_string(), Some(id))));
-    let (mut files, mut published) = (Vec::new(), Vec::<PathBuf>::new());
+    let (mut files, mut not_copied) = (Vec::new(), Vec::new());
+    let mut published = Vec::<PathBuf>::new();
     for (label, id) in jobs {
+        let flush = id.and_then(|id| flushed.remove(&id)).unwrap_or_default();
         match copy_one(ctx, &label, id, &stamp, &mut published).await {
-            Ok(entry) => files.push(entry),
-            Err(e) => {
+            Ok(mut entry) => {
+                entry.extend(flush);
+                files.push(Value::Object(entry));
+            }
+            Err(Failed::Realm(e)) => {
+                eprintln!(
+                    "admin: the journal of {label} was not copied: {}",
+                    e.message
+                );
+                not_copied.push(not_copied_entry(label, &e, flush));
+            }
+            Err(Failed::Export(e)) => {
                 for p in published {
                     if let Err(r) = std::fs::remove_file(&p) {
                         eprintln!("admin: could not remove {}: {r}", p.display());
@@ -63,7 +132,18 @@ pub async fn journal_export(ctx: &Ctx, req: &Request) -> Result<Value, NbmError>
             }
         }
     }
-    Ok(json!({ "files": files }))
+    // A realm in the realm table whose journal file is missing.
+    for (id, flush) in flushed {
+        let e = NbmError::new(
+            ErrorCode::Internal,
+            None,
+            format!("Realm {id} has no journal file."),
+            "Restore the realm's journal from the newest off-box copy.",
+        );
+        eprintln!("admin: the journal of {id} was not copied: {}", e.message);
+        not_copied.push(not_copied_entry(id.to_string(), &e, flush));
+    }
+    Ok(json!({ "files": files, "not_copied": not_copied }))
 }
 
 /// The realm journals on disk, tombstoned realms included; other names are skipped.
@@ -91,6 +171,13 @@ fn realm_journals(ctx: &Ctx) -> Result<Vec<RealmId>, NbmError> {
     Ok(ids)
 }
 
+/// Why one copy failed: its realm journal (reported; the export goes on), or the export
+/// directory or the instance journal (the whole call fails).
+enum Failed {
+    Realm(NbmError),
+    Export(NbmError),
+}
+
 /// Copies and publishes one journal under its realm's lock. Its path joins `published` once
 /// it is at its final name, even when a later step of the publish fails.
 async fn copy_one(
@@ -99,22 +186,23 @@ async fn copy_one(
     id: Option<RealmId>,
     stamp: &str,
     published: &mut Vec<PathBuf>,
-) -> Result<Value, NbmError> {
+) -> Result<Fields, Failed> {
     let _realm = match &id {
         Some(id) => Some(ctx.locks.lock(id).await),
         None => None,
     };
     let dir = ctx.paths.export_dir();
     let staged = stage(&dir, &format!("journal-{label}-{stamp}.jsonl"));
-    not_taken(&staged)?;
+    not_taken(&staged).map_err(Failed::Export)?;
     let (name, tmp) = (staged.name.clone(), staged.tmp.clone());
     let copied = match id {
         Some(id) => {
-            let src = ctx.paths.realm_journal(&id);
+            let (src, tmp) = (ctx.paths.realm_journal(&id), tmp.clone());
             ctx.pool.run(move || export_journal(&src, &tmp)).await
         }
         None => {
             let (table, src) = (ctx.realms.clone(), ctx.paths.instance_journal());
+            let tmp = tmp.clone();
             ctx.pool
                 .run(move || table.export_instance(&src, &tmp))
                 .await
@@ -124,18 +212,29 @@ async fn copy_one(
         Ok(done) => done,
         Err(e) => {
             ctx.pool.run(move || discard(&staged)).await;
-            return Err(journal_err(e));
+            // Writing the copy is the export directory's part; reading the journal is the realm's.
+            let export_side = matches!(&e, JournalError::Io { path, .. } if *path == tmp);
+            let e = journal_err(e);
+            return Err(if id.is_none() || export_side {
+                Failed::Export(e)
+            } else {
+                Failed::Realm(e)
+            });
         }
     };
     if let Err(f) = ctx.pool.run(move || publish(&staged)).await {
         if f.linked {
             published.push(dir.join(&name));
         }
-        return Err(f.error);
+        return Err(Failed::Export(f.error));
     }
     published.push(dir.join(&name));
-    Ok(json!({
-        "file": name, "journal": label, "last_seq": done.head.seq,
-        "last_hash": hex32(&done.head.hash), "sha256": hex32(&done.sha256), "bytes": done.bytes,
-    }))
+    Ok(Fields::from_iter([
+        ("file".to_owned(), json!(name)),
+        ("journal".to_owned(), json!(label)),
+        ("last_seq".to_owned(), json!(done.head.seq)),
+        ("last_hash".to_owned(), json!(hex32(&done.head.hash))),
+        ("sha256".to_owned(), json!(hex32(&done.sha256))),
+        ("bytes".to_owned(), json!(done.bytes)),
+    ]))
 }

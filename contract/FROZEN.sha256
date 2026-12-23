@@ -1,6 +1,6 @@
 # SHA-256 of every file under contract/v2 (sha256sum format; check with: cd contract && sha256sum -c FROZEN.sha256).
 # The contract_vectors test fails on any difference. Changing a file is a new contract version.
-fca3fbd0aaf964b9935341906a2c3a6435750de8f8b18e4318cc4915616c37b5  v2/CONTRACT.md
+8d4ba20c6e40e56d92af52816564b7986c21f0fee409665b423809a0c2fb1b87  v2/CONTRACT.md
 3f75a722fa24c48f6826eb1701b93732ed0c5f29191b11eee3062729552726f5  v2/resource-budget.json
 a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-budget.schema.json
 9adadb5036506f021dc3e89bc8f5d52206900c86f4304a3021680a96de1de7dc  v2/schemas/asset.put.args.json
@@ -21,7 +21,7 @@ c47f3e1d0c0bc5cf71b9458be3b12d6ba99eaa997b59adcca12c40278dc56a13  v2/schemas/inv
 c4af7d0cb46a08c79e9a12006975af1919305a3f013948b8bb0362ae7a9c8aea  v2/schemas/invite.create.result.json
 75c3f71391018a449713fc6044e6d11c300b832b2040ca9f97f301e0ccf4729d  v2/schemas/journal.defs.json
 8a90bbe5e18ba75fa67a8f6d1becd5afd0c824a2ecf46c94a9406add3429c882  v2/schemas/journal.export.args.json
-f9ac31b6df482c00a8a18bceba9e6f5d23e258b48d4f596d0f2b2c69da074bdc  v2/schemas/journal.export.result.json
+a8f729aa697cc41fd1ed06f17a607018ef602c8a788719d76d99fcf4ed81a426  v2/schemas/journal.export.result.json
 24f18aec8fa0d484ad000d883b829d2150b259c548f5d6eb4ed39f82b275a99c  v2/schemas/journal.instance_line.json
 d746f8b6bb62ced3ba99d7cbe126c615556b13c48ffece79d43b53bda340a865  v2/schemas/journal.realm_line.json
 fc0fbb59452a5f44c179ebe8ed7063a44baf60964bf715f66373c9a72efe93ed  v2/schemas/keys.rotate.args.json

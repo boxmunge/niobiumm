@@ -180,24 +180,6 @@ async fn journal_export_includes_tombstoned_realm() {
 }
 
 #[tokio::test]
-async fn journal_export_refuses_unreadable_last_line() {
-    let l = live().await;
-    let id = l.create_shop().await["realm_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let mut f = std::fs::OpenOptions::new()
-        .append(true)
-        .open(l.env.journal_path(&id))
-        .unwrap();
-    std::io::Write::write_all(&mut f, b"{}\n").unwrap();
-    let v = l.export_journals().await;
-    assert_eq!(refused(&v), ("conflict".into(), None));
-    assert!(v["error"]["message"].as_str().unwrap().contains(&id), "{v}");
-    assert_eq!(l.export_count(), 0);
-}
-
-#[tokio::test]
 async fn journal_export_lists_realms_in_id_order() {
     let l = live().await;
     let mut ids = vec![l.create_shop().await["realm_id"]
@@ -222,19 +204,140 @@ async fn journal_export_lists_realms_in_id_order() {
     );
 }
 
+fn not_copied<'a>(r: &'a Value, journal: &str) -> &'a Value {
+    r["not_copied"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["journal"] == journal)
+        .unwrap()
+}
+
 #[tokio::test]
-async fn journal_export_refuses_when_flush_fails_on_io() {
+async fn journal_export_reports_unreadable_last_line_and_copies_the_rest() {
     let l = live().await;
     let id = l.create_shop().await["realm_id"]
         .as_str()
         .unwrap()
         .to_owned();
+    let blog = l.create_blog().await;
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(l.env.journal_path(&id))
+        .unwrap();
+    std::io::Write::write_all(&mut f, b"{}\n").unwrap();
+    let r = ok("journal.export", &l.export_journals().await);
+    let bad = not_copied(&r, &id);
+    assert!(bad["message"].as_str().unwrap().contains(&id), "{r}");
+    assert_eq!(bad["flush"], "failed", "{r}");
+    assert!(bad["flush_message"].is_string(), "{r}");
+    assert_eq!(entry(&r, &blog)["flush"], "done");
+    assert_eq!(r["files"].as_array().unwrap().len(), 2);
+    assert_eq!(l.export_count(), 2);
+}
+
+#[tokio::test]
+async fn journal_export_reports_flush_io_failure_and_copies_the_rest() {
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blog = l.create_blog().await;
     stage_user_created(&l.env, &id);
     // The journal can't be opened for I/O reasons: not the damaged-journal case.
     let path = l.env.journal_path(&id);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let v = l.export_journals().await;
+    let r = ok("journal.export", &l.export_journals().await);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert_eq!(refused(&v).0, "internal", "{v}");
-    assert_eq!(l.export_count(), 0);
+    let bad = not_copied(&r, &id);
+    assert_eq!(bad["flush"], "failed", "{r}");
+    assert!(bad["fix"].is_string(), "{r}");
+    entry(&r, &blog);
+    assert_eq!(l.export_count(), 2);
+}
+
+#[tokio::test]
+async fn journal_export_flushes_a_ready_realm_beside_a_store_too_new_one() {
+    let l = live().await;
+    let shop = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blog = l.create_blog().await;
+    stage_user_created(&l.env, &blog);
+    let raw = rusqlite::Connection::open(l.env.store_path(&shop)).unwrap();
+    raw.pragma_update(None, "user_version", 99).unwrap();
+    drop(raw);
+    let r = ok("journal.export", &l.export_journals().await);
+    let s = entry(&r, &shop);
+    assert_eq!(s["flush"], "not_ready", "{r}");
+    assert!(s["flush_message"]
+        .as_str()
+        .unwrap()
+        .contains("store_too_new"));
+    let b = entry(&r, &blog);
+    assert_eq!(b["flush"], "done");
+    assert!(b.get("flush_message").is_none());
+    let bytes = std::fs::read(l.file(b)).unwrap();
+    assert!(String::from_utf8_lossy(&bytes).contains("user.created"));
+    assert_eq!(pending(&l.env, &blog), 0);
+    assert_eq!(r["not_copied"], json!([]));
+}
+
+#[tokio::test]
+async fn journal_export_reports_a_damaged_store_and_exports_the_others() {
+    let l = live().await;
+    let shop = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blog = l.create_blog().await;
+    stage_user_created(&l.env, &shop);
+    stage_user_created(&l.env, &blog);
+    // The shop store can no longer give up its staged rows.
+    let raw = rusqlite::Connection::open(l.env.store_path(&shop)).unwrap();
+    raw.execute_batch(
+        "CREATE TRIGGER keep BEFORE DELETE ON journal_outbox BEGIN SELECT RAISE(ABORT, 'damaged'); END;",
+    )
+    .unwrap();
+    drop(raw);
+    let r = ok("journal.export", &l.export_journals().await);
+    let s = entry(&r, &shop);
+    assert_eq!(s["flush"], "not_ready", "{r}");
+    assert!(s["flush_message"].as_str().unwrap().contains("integrity"));
+    assert_eq!(entry(&r, &blog)["flush"], "done");
+    assert_eq!(pending(&l.env, &blog), 0);
+    assert_eq!(r["files"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn journal_export_reports_a_store_it_cannot_write_and_exports_the_others() {
+    let l = live().await;
+    let shop = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let blog = l.create_blog().await;
+    stage_user_created(&l.env, &shop);
+    stage_user_created(&l.env, &blog);
+    let store = l.env.store_path(&shop);
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let r = ok("journal.export", &l.export_journals().await);
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let s = entry(&r, &shop);
+    assert_eq!(s["flush"], "failed", "{r}");
+    assert!(s["flush_message"].is_string(), "{r}");
+    assert_eq!(entry(&r, &blog)["flush"], "done");
+    assert_eq!(pending(&l.env, &blog), 0);
+    assert_eq!(pending(&l.env, &shop), 1);
+    assert_eq!(r["files"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn journal_export_instance_entry_has_no_flush() {
+    let l = live().await;
+    l.create_shop().await;
+    let r = ok("journal.export", &l.export_journals().await);
+    assert!(entry(&r, "instance").get("flush").is_none());
 }

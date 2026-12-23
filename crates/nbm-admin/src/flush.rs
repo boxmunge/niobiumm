@@ -4,7 +4,7 @@ use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
-use nbm_journal::{commit, Actor, CommitCtx, JournalError, JournalFile};
+use nbm_journal::{commit, Actor, CommitCtx, JournalFile};
 use nbm_store::{open_store, Head, OpenMode};
 use nbm_types::{Clock, NbmError, RealmId};
 
@@ -67,33 +67,6 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
 /// # Errors
 /// As [`flush_realm`].
 pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmError> {
-    flush_classified(ctx, id).await.map_err(|f| f.error)
-}
-
-/// A failed flush, with whether the realm's journal itself could not be opened or read.
-pub(crate) struct FlushFailure {
-    pub error: NbmError,
-    /// The journal is `Corrupt`, `TooNew`, `Torn` or `BadRecord`.
-    pub journal_unreadable: bool,
-}
-
-impl From<NbmError> for FlushFailure {
-    fn from(error: NbmError) -> Self {
-        Self {
-            error,
-            journal_unreadable: false,
-        }
-    }
-}
-
-impl From<nbm_store::StoreError> for FlushFailure {
-    fn from(e: nbm_store::StoreError) -> Self {
-        NbmError::from(e).into()
-    }
-}
-
-/// [`flush_locked`], keeping the journal-open failure's kind for the caller.
-pub(crate) async fn flush_classified(ctx: &Ctx, id: RealmId) -> Result<Flush, FlushFailure> {
     if let Some(done) = precheck(ctx, id).await? {
         return Ok(done);
     }
@@ -119,18 +92,9 @@ pub(crate) fn drain_blocking(
     paths: &Paths,
     id: RealmId,
     clock: &dyn Clock,
-) -> Result<Head, FlushFailure> {
+) -> Result<Head, NbmError> {
     let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
-    let mut journal = JournalFile::open(&paths.realm_journal(&id)).map_err(|e| FlushFailure {
-        journal_unreadable: matches!(
-            e,
-            JournalError::Corrupt { .. }
-                | JournalError::TooNew { .. }
-                | JournalError::Torn { .. }
-                | JournalError::BadRecord { .. }
-        ),
-        error: e.into(),
-    })?;
+    let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {
         journal: &mut journal,
         realm_id: &id,
@@ -138,7 +102,7 @@ pub(crate) fn drain_blocking(
         clock,
         actor: Actor::System,
     };
-    Ok(commit(&mut c, &mut store, None)?)
+    commit(&mut c, &mut store, None)
 }
 
 /// Flushes every known realm; a failure is logged and never stops the others. Returns how

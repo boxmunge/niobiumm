@@ -89,7 +89,7 @@ pub(crate) async fn run(
     let head = ctx
         .pool
         .run(move || -> Result<_, NbmError> {
-            let head = crate::flush::drain_blocking(&p, id, &*drain_clock).map_err(|f| f.error)?;
+            let head = crate::flush::drain_blocking(&p, id, &*drain_clock)?;
             let intent = OpenIntent {
                 op,
                 args: &a2,

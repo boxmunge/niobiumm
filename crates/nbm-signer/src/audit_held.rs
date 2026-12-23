@@ -8,11 +8,11 @@
 //! the last [`WRITE_GAP`] of repeats of keys the file already names, never a key. Writes go
 //! through a rename and are flushed to disk on every sweep.
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::{Duration, Instant};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use nbm_types::canonical_json;
 use serde::{Deserialize, Serialize};

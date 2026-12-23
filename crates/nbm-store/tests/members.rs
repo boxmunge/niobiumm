@@ -352,7 +352,10 @@ fn stored_display_names_are_read_and_shown_safely() {
         let (_d, store) = seeded(&sql);
         let listed = store.read_tx(list_members).unwrap();
         assert_eq!(listed[0].display_name, shown);
-        let facts = store.read_tx(|tx| user_facts(tx, &uid(A))).unwrap().unwrap();
+        let facts = store
+            .read_tx(|tx| user_facts(tx, &uid(A)))
+            .unwrap()
+            .unwrap();
         assert_eq!(facts.display_name, shown);
         let fam = store
             .read_tx(|tx| nbm_store::families::display_name(tx, &uid(A)))

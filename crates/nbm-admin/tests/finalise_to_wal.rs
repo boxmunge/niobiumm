@@ -437,7 +437,12 @@ async fn a_store_another_process_holds_open_is_not_folded() {
     use std::os::unix::fs::MetadataExt;
     let (stopped, _id, path) = store_behind_its_own_wal().await;
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "hold_store_open_helper", "--ignored", "--nocapture"])
+        .args([
+            "--exact",
+            "hold_store_open_helper",
+            "--ignored",
+            "--nocapture",
+        ])
         .env(HOLD_ENV, &path)
         .stdout(std::process::Stdio::piped())
         .spawn()

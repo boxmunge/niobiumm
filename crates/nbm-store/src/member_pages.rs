@@ -284,7 +284,9 @@ pub fn display_names<'a>(
     ids: impl IntoIterator<Item = &'a UserId>,
 ) -> Result<std::collections::BTreeMap<UserId, String>, StoreError> {
     let mut stmt = tx
-        .prepare(&format!("SELECT {DISPLAY_NAME_SQL} FROM users WHERE user_id = ?1"))
+        .prepare(&format!(
+            "SELECT {DISPLAY_NAME_SQL} FROM users WHERE user_id = ?1"
+        ))
         .map_err(|e| sql(tx, e))?;
     let mut out = std::collections::BTreeMap::new();
     for id in ids {

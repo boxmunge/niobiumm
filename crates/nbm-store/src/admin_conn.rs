@@ -205,19 +205,21 @@ mod tests {
             }
             let text = std::fs::read_to_string(&path).unwrap().to_lowercase();
             for (at, _) in text.match_indices("count(*) from ") {
-                let rest = &text[at + "count(*) from ".len()..];
+                let rest = text.get(at + "count(*) from ".len()..).unwrap();
                 let table_end = rest
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
                     .unwrap_or(rest.len());
                 // A `\` ends a line inside a Rust string; the SQL goes on after it.
-                let next = rest[table_end..]
+                let next = rest
+                    .get(table_end..)
+                    .unwrap()
                     .trim_start_matches(|c: char| c.is_whitespace() || c == '\\')
                     .chars()
                     .next();
                 assert!(
                     !matches!(next, Some('"' | ')' | ',')),
                     "{name}: a bare count of a whole table: {}",
-                    &rest[..table_end]
+                    rest.get(..table_end).unwrap()
                 );
             }
         }

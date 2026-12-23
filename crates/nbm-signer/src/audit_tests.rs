@@ -313,7 +313,9 @@ fn a_full_window_table_fits_its_memory_share() {
 
 fn held_inode(path: &std::path::Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata(path.with_extension("held.json")).unwrap().ino()
+    fs::metadata(path.with_extension("held.json"))
+        .unwrap()
+        .ino()
 }
 
 /// Repeats of a key the held file already names are written to it at most every

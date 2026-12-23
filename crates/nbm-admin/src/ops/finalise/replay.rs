@@ -10,7 +10,8 @@ use nbm_types::{ErrorCode, NbmError};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use super::arrivals;
+use std::collections::BTreeSet;
 
 /// Where the walk starts (`None`: an unknown start, nothing is walked) and the
 /// `replay_until_seq` cut.
@@ -100,9 +101,6 @@ struct Walk<'t> {
     counts: Counts,
     config: Option<Value>,
     roles: BTreeSet<String>,
-    /// `user.created` users, and passkeys added and not removed since (id -> user).
-    joined: BTreeSet<String>,
-    added: BTreeMap<Vec<u8>, String>,
 }
 
 impl Walk<'_> {
@@ -126,14 +124,14 @@ impl Walk<'_> {
             },
             UserReinvited => {
                 let user = user?;
-                self.added.retain(|_, owner| *owner != *user);
+                self.track(|tx| arrivals::reinvited(tx, user))?;
                 Effect::DeleteCredentials { user }
             }
             CredentialRemoved => {
                 let Some(id) = cred()? else {
                     return Ok(false);
                 };
-                self.added.remove(&id);
+                self.track(|tx| arrivals::removed(tx, &id))?;
                 let user = user?;
                 let e = Effect::DeleteCredential {
                     user,
@@ -172,14 +170,16 @@ impl Walk<'_> {
                 return Ok(true);
             }
             UserCreated => {
-                self.joined.insert(user?.to_owned());
+                let user = user?;
+                self.track(|tx| arrivals::joined(tx, user))?;
                 return Ok(true);
             }
             CredentialAdded => {
                 let Some(id) = cred()? else {
                     return Ok(false);
                 };
-                self.added.insert(id, user?.to_owned());
+                let user = user?;
+                self.track(|tx| arrivals::added(tx, &id, user))?;
                 return Ok(true);
             }
             // Detection-only and bookkeeping entries: listed, so a new event needs a decision.
@@ -189,6 +189,17 @@ impl Walk<'_> {
             RealmTombstoned => return Err(bad(l.seq, "not an event of a realm journal")),
         };
         self.apply(l, &effect)
+    }
+
+    /// Records an arrival for the counts; a journal-only walk (no `tx`) counts nothing.
+    fn track(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<(), nbm_store::StoreError>,
+    ) -> Result<(), NbmError> {
+        match self.tx {
+            Some(tx) => Ok(f(tx)?),
+            None => Ok(()),
+        }
     }
 
     fn apply(&self, l: &JournalLine, e: &Effect<'_>) -> Result<bool, NbmError> {
@@ -307,6 +318,7 @@ pub(crate) fn walk(
     let before = match tx {
         Some(tx) => {
             restore::mark_active(tx)?;
+            arrivals::begin(tx)?;
             Some(restore::credential_count(tx)?)
         }
         None => None,
@@ -316,8 +328,6 @@ pub(crate) fn walk(
         counts: Counts::default(),
         roles: names(start.seq, at_start.as_ref(), ROLES)?,
         config: at_start.clone(),
-        joined: BTreeSet::new(),
-        added: BTreeMap::new(),
     };
     let mut rejected_now = Vec::new();
     history.for_each(|_, l| {
@@ -345,10 +355,7 @@ pub(crate) fn walk(
         counts.passkeys_removed = creds
             .checked_sub(restore::credential_count(tx)?)
             .ok_or_else(|| bad(start.seq, "replay added a credential row"))?;
-        // Replay never adds users or credentials, so checking now equals checking at each entry.
-        counts.users_joined = missing(w.joined.iter(), |u| restore::user_exists(tx, u))?;
-        let creds = w.added.keys();
-        counts.passkeys_added = missing(creds, |c| restore::credential_exists(tx, c))?;
+        (counts.users_joined, counts.passkeys_added) = arrivals::counts(tx)?;
     }
     let apps = names(start.seq, at_start.as_ref(), APPS)?;
     let kept = names(start.seq, w.config.as_ref(), APPS)?;

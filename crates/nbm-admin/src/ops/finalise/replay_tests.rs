@@ -314,6 +314,32 @@ fn missing_subject_skipped_and_counted() {
     assert_eq!(r.counts, want);
 }
 
+/// The arrivals are counted in the store transaction's TEMP tables, a credential id by its
+/// SHA-256, so a long id costs a fixed-size row and nothing in admin's own memory.
+#[test]
+fn arrivals_are_tracked_in_the_store_by_id_hash() {
+    let mut j = j();
+    let start = j.prev;
+    let long = URL_SAFE_NO_PAD.encode([7u8; 1023]);
+    j.front(
+        Event::CredentialAdded,
+        json!({"user_id": U8, "credential_id": long}),
+    );
+    j.front(Event::UserCreated, user(U8));
+    let r = j.replay(start, None);
+    assert_eq!((r.counts.users_joined, r.counts.passkeys_added), (1, 1));
+    let held = j
+        .store
+        .read_tx(|tx| {
+            let q = "SELECT max(length(id_sha256)), (SELECT COUNT(*) FROM temp.replay_joined) \
+                     FROM temp.replay_added";
+            tx.query_row(q, [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+                .map_err(|e| StoreError::Tampered(e.to_string()))
+        })
+        .unwrap();
+    assert_eq!(held, (32, 1));
+}
+
 #[test]
 fn role_assigned_needs_role_in_working_config() {
     let mut j = j();

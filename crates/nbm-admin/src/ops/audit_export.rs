@@ -146,7 +146,7 @@ pub async fn audit_export(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     let tmp = staged.tmp.clone();
     let pass = ctx
         .pool
-        .run(move || write_pass(&paths, &id, &job_slug, after, &tmp))
+        .run_read(move || write_pass(&paths, &id, &job_slug, after, &tmp))
         .await;
     let range = match pass {
         Ok(Pass::Written(r)) => r,

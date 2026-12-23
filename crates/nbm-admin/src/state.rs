@@ -204,10 +204,21 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRea
     }
 }
 
-/// Reads everything about one realm and derives its state. `instance_too_new` makes every
-/// realm `journal_too_new` without touching its files.
+/// The most one inspection of a realm may spend on its store, every statement and lock wait
+/// together. An honest store of any supported size is read well within it; past it the store
+/// reads as unreadable for that inspection.
+pub const INSPECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Reads everything about one realm and derives its state, within [`INSPECT_BUDGET`].
+/// `instance_too_new` makes every realm `journal_too_new` without touching its files.
 #[must_use]
 pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) -> Inspection {
+    nbm_store::within(INSPECT_BUDGET, || {
+        inspect_unbounded(paths, id, instance_too_new, now)
+    })
+}
+
+fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) -> Inspection {
     let mut out = Inspection {
         state: RealmState::Ready,
         tampered: false,
@@ -317,6 +328,6 @@ pub async fn derive_state(ctx: &Ctx, realm_id: &RealmId) -> RealmState {
     let (paths, id, now) = (ctx.paths.clone(), *realm_id, ctx.clock.now());
     let too_new = ctx.realms.all().1;
     ctx.pool
-        .run(move || inspect(&paths, &id, too_new, now).state)
+        .run_read(move || inspect(&paths, &id, too_new, now).state)
         .await
 }

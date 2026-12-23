@@ -14,7 +14,7 @@ pub async fn inspect_realm(ctx: &Ctx, id: RealmId, instance_too_new: bool) -> In
     let paths = ctx.paths.clone();
     let now = ctx.clock.now();
     ctx.pool
-        .run(move || inspect(&paths, &id, instance_too_new, now))
+        .run_read(move || inspect(&paths, &id, instance_too_new, now))
         .await
 }
 

@@ -86,7 +86,10 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
         other => log_flush(id, other),
     }
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
-    let found = ctx.pool.run(move || inspect(&paths, &id, false, now)).await;
+    let found = ctx
+        .pool
+        .run_read(move || inspect(&paths, &id, false, now))
+        .await;
     if found.state != RealmState::Ready {
         return;
     }
@@ -103,8 +106,10 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
     let purge = ctx
         .pool
         .run(move || -> Result<Purged, NbmError> {
-            let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
-            Ok(store.write_tx(|tx| purge_expired(tx, now))?)
+            nbm_store::within(nbm_store::ADMIN_STATEMENT_LIMIT, || {
+                let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
+                Ok(store.write_tx(|tx| purge_expired(tx, now))?)
+            })
         })
         .await;
     if let Some(p) = fail(report, id, "purge", purge).filter(|p| *p != Purged::default()) {

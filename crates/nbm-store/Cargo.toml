@@ -32,5 +32,5 @@ tokio = { workspace = true, features = ["rt", "sync"] }
 [dev-dependencies]
 tempfile.workspace = true
 nbm-store = { path = ".", features = ["test-hooks"] }
-tokio = { workspace = true, features = ["rt", "sync", "macros"] }
+tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 nbm-testkit = { path = "../nbm-testkit" }

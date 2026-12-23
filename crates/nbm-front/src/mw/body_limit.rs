@@ -114,7 +114,8 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
         return next.run(Request::from_parts(parts, body)).await;
     }
     // Held until the response, so the bodies in memory never outnumber the places.
-    let place = tokio::time::timeout(places.wait, Arc::clone(&places.free).acquire_owned()).await;
+    let wait = crate::deadline::bounded(places.wait);
+    let place = tokio::time::timeout(wait, Arc::clone(&places.free).acquire_owned()).await;
     let Ok(Ok(_place)) = place else {
         return busy(&parts);
     };
@@ -141,7 +142,12 @@ fn body_deadline(start: Instant, received: usize) -> Instant {
         .saturating_mul(1000)
         / BODY_MIN_RATE;
     let paced = BODY_GRACE.saturating_add(Duration::from_millis(earned_ms));
-    start + paced.min(BODY_TIMEOUT)
+    let own = start + paced.min(BODY_TIMEOUT);
+    // A body still arriving when the request's deadline passes is refused with the rest.
+    match crate::deadline::current() {
+        Some(d) => own.min(Instant::from_std(d)),
+        None => own,
+    }
 }
 
 /// Reads `body` whole, up to [`MAX_BODY`], against [`body_deadline`]. A refusal carries its

@@ -49,12 +49,24 @@ pub async fn sign_both(
     claims_id: Value,
     claims_at: Value,
 ) -> Result<Minted, NbmError> {
-    let mut c = state.signer().connect().await?;
-    let id_token = sign(&mut c, realm, TokenKind::IdToken, claims_id).await?;
-    let access_token = sign(&mut c, realm, TokenKind::AccessToken, claims_at).await?;
-    Ok(Minted {
-        id_token,
-        access_token,
+    let both = async {
+        let mut c = state.signer().connect().await?;
+        let id_token = sign(&mut c, realm, TokenKind::IdToken, claims_id).await?;
+        let access_token = sign(&mut c, realm, TokenKind::AccessToken, claims_at).await?;
+        Ok(Minted {
+            id_token,
+            access_token,
+        })
+    };
+    // Both calls together end by the request's deadline, not one call timeout each.
+    let left = crate::deadline::bounded(crate::http::state::SIGNER_CALL_TIMEOUT.saturating_mul(2));
+    tokio::time::timeout(left, both).await.unwrap_or_else(|_| {
+        Err(NbmError::new(
+            ErrorCode::Internal,
+            None,
+            "the signer did not sign within the request's time",
+            "the signer is slow to answer; check its health and load",
+        ))
     })
 }
 
@@ -79,8 +91,13 @@ where
 {
     let (state, realm) = (state.clone(), realm.clone());
     let (on_error, late) = (cleanup.clone(), realm.clone());
+    // The signing keeps the request's deadline in its own task; the cleanup does not, so it
+    // always gets to undo the grant.
+    let deadline = crate::deadline::current();
     let work = async move {
-        match sign_both(&state, &realm, claims_id, claims_at).await {
+        let signed =
+            crate::deadline::carry(deadline, sign_both(&state, &realm, claims_id, claims_at));
+        match signed.await {
             Ok(m) => Ok(m),
             Err(e) => Err(on_error(realm, e).await),
         }

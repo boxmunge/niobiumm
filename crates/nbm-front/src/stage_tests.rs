@@ -795,3 +795,95 @@ fn a_store_ahead_of_the_configuration_file_is_refused_for_a_retry() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::RealmNotReady, "{}", err.message);
 }
+
+/// Holds the realm store's write lock from another connection for `hold`, or until the
+/// returned sender is dropped.
+fn hold_write_lock(
+    e: &Env,
+    hold: Duration,
+) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let path = e.paths.store(&e.ctx.realm_id);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let (held, is_held) = std::sync::mpsc::channel::<()>();
+    let t = std::thread::spawn(move || {
+        let c = rusqlite::Connection::open(path).unwrap();
+        c.execute_batch("BEGIN IMMEDIATE").unwrap();
+        held.send(()).unwrap();
+        let _ = stopped.recv_timeout(hold);
+        c.execute_batch("ROLLBACK").unwrap();
+    });
+    is_held.recv().unwrap();
+    (stop, t)
+}
+
+#[test]
+fn a_grant_whose_waits_pass_the_deadline_is_refused_uncommitted() {
+    let rt = rt();
+    let e = env(&rt);
+    // A running admin op for 4 seconds, then a write lock held for longer than the rest.
+    write_intent_op(&e, "realm.apply");
+    let path = intent_path(&e);
+    let clear = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(4));
+        fs::remove_file(path).unwrap();
+    });
+    let (stop, holder) = hold_write_lock(&e, Duration::from_secs(12));
+    let start = std::time::Instant::now();
+    let err = rt
+        .block_on(crate::deadline::within(staged_write(
+            &e.ctx,
+            insert_user,
+            two_events(),
+        )))
+        .unwrap_err();
+    let took = start.elapsed();
+    drop(stop);
+    holder.join().unwrap();
+    clear.join().unwrap();
+    assert_eq!(err.code, ErrorCode::RealmNotReady, "{}", err.message);
+    assert!(took < Duration::from_secs(9), "refused after {took:?}");
+    assert!(
+        took >= crate::deadline::REQUEST_DEADLINE - Duration::from_millis(500),
+        "refused after {took:?}"
+    );
+    assert_eq!(e.users(&rt), 0, "nothing was committed");
+    assert!(e.rows(&rt).is_empty());
+}
+
+#[test]
+fn a_grant_inside_the_deadline_is_unaffected() {
+    let rt = rt();
+    let e = env(&rt);
+    let start = std::time::Instant::now();
+    rt.block_on(crate::deadline::within(staged_write(
+        &e.ctx,
+        insert_user,
+        two_events(),
+    )))
+    .unwrap();
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(e.users(&rt), 1);
+}
+
+#[test]
+fn a_grant_committed_near_the_deadline_answers_at_once() {
+    let rt = rt();
+    let e = env(&rt);
+    let (_stop, holder) = hold_write_lock(&e, Duration::from_millis(6500));
+    let start = std::time::Instant::now();
+    let out = rt
+        .block_on(crate::deadline::within(staged_write(
+            &e.ctx,
+            insert_user,
+            two_events(),
+        )))
+        .unwrap();
+    let took = start.elapsed();
+    holder.join().unwrap();
+    assert_eq!(out, "inserted");
+    assert!(
+        took < Duration::from_millis(7500),
+        "answered after {took:?}"
+    );
+    assert_eq!(e.users(&rt), 1);
+}

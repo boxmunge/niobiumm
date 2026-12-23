@@ -31,6 +31,9 @@ pub struct Store {
 
 const STORE_MODE: u32 = 0o660;
 
+/// How long a statement waits for another connection's lock before it fails.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
+
 fn flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -41,8 +44,7 @@ fn apply_pragmas(conn: &Connection) -> Result<(), StoreError> {
     let err = |e| StoreError::sqlite(conn, e);
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(err)?;
-    conn.busy_timeout(std::time::Duration::from_millis(5000))
-        .map_err(err)?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(err)?;
     conn.pragma_update(None, "trusted_schema", false)
         .map_err(err)?;
     conn.pragma_update(None, "cell_size_check", true)
@@ -528,6 +530,56 @@ impl Store {
             out
         }
     }
+}
+
+impl Store {
+    /// As [`Store::write_tx`], for a request that must finish by `deadline`: the wait for the
+    /// write lock ends at `deadline`, and once the lock is held, a `deadline` already passed
+    /// refuses before `f` runs. Either way nothing is written and the caller may retry.
+    ///
+    /// # Errors
+    /// `Refused` (`realm_not_ready`) past the deadline; as [`Store::write_tx`].
+    pub fn write_tx_by<T>(
+        &mut self,
+        deadline: std::time::Instant,
+        f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(late());
+        }
+        self.conn
+            .busy_timeout(left)
+            .map_err(|e| StoreError::sqlite(&self.conn, e))?;
+        let out = self.write_tx(|tx| {
+            if std::time::Instant::now() >= deadline {
+                return Err(late());
+            }
+            f(tx)
+        });
+        let out = match out {
+            Err(StoreError::Sqlite { source, .. })
+                if source.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                Err(late())
+            }
+            other => other,
+        };
+        self.conn
+            .busy_timeout(BUSY_TIMEOUT)
+            .map_err(|e| StoreError::sqlite(&self.conn, e))?;
+        out
+    }
+}
+
+/// The refusal of a write whose request ran out of time before it could start.
+fn late() -> StoreError {
+    StoreError::Refused(nbm_types::NbmError::new(
+        nbm_types::ErrorCode::RealmNotReady,
+        None,
+        "the request ran out of time waiting for the realm's store; nothing was written",
+        "Retry the request.",
+    ))
 }
 
 impl std::fmt::Debug for Store {

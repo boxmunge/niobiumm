@@ -45,7 +45,23 @@ impl RealmStore {
             return Err(not_ready(&self.id, NotReadyState::AwaitingFinalise));
         };
         slot.touch();
-        let mut conn = slot.conn(&self.id).await?;
+        // Inside a request the wait for the connection ends by its deadline.
+        let mut conn = match crate::deadline::current() {
+            None => slot.conn(&self.id).await?,
+            Some(d) => tokio::time::timeout_at(d.into(), slot.conn(&self.id))
+                .await
+                .map_err(|_| {
+                    NbmError::new(
+                        ErrorCode::RealmNotReady,
+                        None,
+                        format!(
+                            "realm {}: the request ran out of time waiting for its store",
+                            self.id
+                        ),
+                        "Retry the request.",
+                    )
+                })??,
+        };
         let (inner, id) = (Arc::clone(&self.inner), self.id);
         self.inner
             .pool
@@ -114,10 +130,11 @@ impl RealmStore {
         check: impl FnOnce(&Transaction) -> Result<Option<C>, StoreError> + Send + 'static,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Result<T, C>, NbmError> {
+        let deadline = crate::deadline::current();
         let r = self
             .with_store(move |s| match s.read_tx(check)? {
                 Some(c) => Ok(Err(c)),
-                None => s.write_tx(f).map(Ok),
+                None => write_by(s, deadline, f).map(Ok),
             })
             .await;
         self.finish(r)
@@ -137,9 +154,10 @@ impl RealmStore {
         touch_failed: impl FnOnce(&Path, io::Error) + Send + 'static,
     ) -> Result<T, NbmError> {
         let marker = self.outbox_marker();
+        let deadline = crate::deadline::current();
         let r = self
             .with_store(move |s| {
-                let (out, staged) = s.write_tx(f)?;
+                let (out, staged) = write_by(s, deadline, f)?;
                 if staged {
                     if let Err(e) = create_marker(&marker) {
                         touch_failed(&marker, e);
@@ -156,7 +174,20 @@ impl RealmStore {
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Result<T, StoreError>, NbmError> {
-        self.with_store(move |s| s.write_tx(f)).await
+        let deadline = crate::deadline::current();
+        self.with_store(move |s| write_by(s, deadline, f)).await
+    }
+}
+
+/// A write transaction, bounded by the request's deadline when there is one.
+fn write_by<T>(
+    s: &mut Store,
+    deadline: Option<std::time::Instant>,
+    f: impl FnOnce(&Transaction) -> Result<T, StoreError>,
+) -> Result<T, StoreError> {
+    match deadline {
+        Some(d) => s.write_tx_by(d, f),
+        None => s.write_tx(f),
     }
 }
 

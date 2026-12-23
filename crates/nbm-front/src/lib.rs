@@ -18,6 +18,7 @@ pub mod ceremony;
 #[cfg(feature = "containment-demo")]
 pub mod containment;
 pub mod cookies;
+pub mod deadline;
 pub mod fault;
 #[cfg(fuzzing)]
 #[doc(hidden)]

@@ -35,11 +35,14 @@ pub const SIGNER_CONNECT_WINDOW: Duration = Duration::from_secs(2);
 /// The bound on one call to the signer from a request.
 pub const SIGNER_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
-// A request's connection and its two signing calls finish inside the handler's own time, so
-// a signer that is away is answered, and cleaned up after, by the request itself.
+// A request's connection and its signing calls also end by its deadline
+// (`crate::deadline`), which ends inside the handler's own time, so a signer that is away is
+// answered, and cleaned up after, by the request itself.
 const _: () = assert!(
-    SIGNER_CONNECT_WINDOW.as_secs() + 2 * SIGNER_CALL_TIMEOUT.as_secs()
-        < crate::http::serve::HANDLER_TIMEOUT.as_secs()
+    SIGNER_CONNECT_WINDOW.as_secs() < crate::deadline::REQUEST_DEADLINE.as_secs()
+        && SIGNER_CALL_TIMEOUT.as_secs() < crate::deadline::REQUEST_DEADLINE.as_secs()
+        && crate::deadline::REQUEST_DEADLINE.as_secs()
+            < crate::http::serve::HANDLER_TIMEOUT.as_secs()
 );
 
 /// Request connections to the signer open at once. The signer refuses front connections
@@ -77,7 +80,8 @@ impl SignerLink {
     /// another uid.
     pub async fn connect(&self) -> Result<SignerConn, NbmError> {
         let start = Instant::now();
-        let slot = match tokio::time::timeout(SIGNER_CONNECT_WINDOW, SIGNER_SLOT.acquire()).await {
+        let window = crate::deadline::bounded(SIGNER_CONNECT_WINDOW);
+        let slot = match tokio::time::timeout(window, SIGNER_SLOT.acquire()).await {
             Ok(Ok(p)) => p,
             Ok(Err(_)) | Err(_) => {
                 return Err(NbmError::new(
@@ -94,8 +98,8 @@ impl SignerLink {
         let client = SignerClient::connect_with_timeouts(
             &self.sock,
             self.uid,
-            SIGNER_CONNECT_WINDOW.saturating_sub(start.elapsed()),
-            SIGNER_CALL_TIMEOUT,
+            window.saturating_sub(start.elapsed()),
+            crate::deadline::bounded(SIGNER_CALL_TIMEOUT),
         )
         .await?;
         Ok(SignerConn {

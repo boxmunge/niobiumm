@@ -62,8 +62,13 @@ pub const BODY_MIN_RATE: u64 = 1024;
 /// The most requests with a body read or held at once; the rest wait up to
 /// [`IN_FLIGHT_WAIT`], then get `503`.
 pub const BODY_PLACES: usize = 128;
-/// How long a request may be served once admitted. Answered `503` with `Retry-After`.
-pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a request may be served once admitted. Answered `503` with `Retry-After`. Every
+/// wait before a request's commit point ends by its deadline (`crate::deadline`), so this is
+/// the deadline plus the time to hand over an answer: a backstop no bounded request reaches,
+/// under the proxy's own wait for an answer.
+pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(
+    crate::deadline::REQUEST_DEADLINE.as_secs() + crate::deadline::ANSWER_GRACE.as_secs(),
+);
 /// The bytes of answers waiting to be written, all clients together, at which new requests
 /// are refused with `503` (an answer already built is always sent).
 pub const RESPONSE_BYTES: usize = 2 * 1024 * 1024;

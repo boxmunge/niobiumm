@@ -6,18 +6,21 @@
 //! | op                | config file | signer steps                    | store effects |
 //! |-------------------|-------------|---------------------------------|---------------|
 //! | `realm.create`    | target      | activate active, keep unretired | `config_copy` |
-//! | `realm.apply`     | target      | none                            | `config_copy`; per `family.revoked`: revoke that family |
+//! | `realm.apply`     | target      | none                            | `config_copy`; per `family.revoked`: revoke that family; enrolments of clients without `enrolment` in the target voided |
 //! | `realm.prune`     | target      | none                            | `config_copy`; per `role.purged`: delete its assignments |
-//! | `client.rotate`   | target      | none                            | `config_copy`; per `family.revoked`: revoke that family |
+//! | `client.rotate`   | target      | none                            | `config_copy`; per `family.revoked`: revoke that family; with `revoke_previous`, the client's enrolments voided |
 //! | `keys.rotate`     | target      | activate active, keep unretired | `config_copy` |
 //! | `flush`           | none        | none                            | none (front's effects are already stored) |
-//! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it |
+//! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; every live holding ended |
 //! | `member.enable`   | none        | none                            | `user.enabled`: state active |
-//! | `member.reinvite` | none        | none                            | `user.reinvited`: access cleared; per `session.ended`, `family.revoked`, `invite.voided`: end, revoke, void it; then the passkeys deleted (those in `rows.credential_ids` once the op's store transaction committed, every one of the member's before) and `rows.invite` inserted |
+//! | `member.reinvite` | none        | none                            | `user.reinvited`: access cleared; then the passkeys deleted (those in `rows.credential_ids` once the op's store transaction committed, every one of the member's before), `rows.invite` inserted, and every holding of a removed passkey and every other bound invite ended |
 //! | `export.snapshot` | none        | none                            | none (`snapshot.taken` is detection-only) |
 //!
-//! After a `member.disable` or `member.reinvite` (and their sweeps' own `user.holdings_ended`
-//! audit), recovery runs the sweep follow-up commit (see `sweep`).
+//! A member op's holdings are ended set-wise in the roll-forward's own transaction (see
+//! `sweep`), whatever the member gained since the crash; `session.ended`, `family.revoked`
+//! and `invite.voided` lines an earlier version recorded are still applied one by one. Every
+//! op that writes a target configuration also voids the outstanding enrolments of each
+//! client without `enrolment` in it, so a roll-forward never leaves one redeemable.
 //!
 //! Line effects take their times from the recorded lines, not the recovery clock. Every
 //! roll-forward then sets `journal_head` to the last recorded line and deletes the recorded
@@ -27,6 +30,7 @@
 //! so a member whose state changed since (another admin demoted, say) doesn't stop the
 //! replay. A failure in the store transaction (including a row recovery can't apply) is
 //! retried like any other; only the rollback guard and a differing journal tail are tamper.
+use super::sweep::Sweep;
 use super::{internal, Fail, Outcome};
 use crate::ctx::Ctx;
 use crate::ops::commit_op::write_config_copy;
@@ -35,16 +39,16 @@ use crate::ops::member_effects::{
 };
 use crate::paths::Paths;
 use nbm_journal::{
-    read_head, remove_intent, witness_intent_path, write_head, write_intent, Event, IntentRecord,
-    JournalFile, JournalLine, Origin,
+    read_head, remove_intent, witness_intent_path, write_head, Event, IntentRecord, JournalFile,
+    JournalLine, Origin,
 };
 use nbm_proto::SignerRequest;
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::{
-    meta, open_store, outbox, read_config, write_config, Head, KeyState, OpenMode, RealmConfig,
-    StoreError,
+    enrolments, meta, open_store, outbox, read_config, write_config, Head, KeyState, OpenMode,
+    RealmConfig, StoreError,
 };
-use nbm_types::{NbmError, RealmId};
+use nbm_types::{ClientId, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::json;
 use std::sync::Arc;
@@ -192,13 +196,9 @@ pub(super) async fn roll_forward(
         redo_keys(ctx, cfg).await?;
     }
     let (paths, clock) = (ctx.paths.clone(), Arc::clone(&ctx.clock));
-    let next = ctx
-        .pool
+    ctx.pool
         .run(move || finish(&paths, &id, &rec, target.as_ref(), clock.now()))
         .await?;
-    if let Some(next) = next {
-        super::sweep::resume(ctx, id, next).await?;
-    }
     Ok(Outcome::RolledForward)
 }
 
@@ -275,38 +275,35 @@ pub(crate) fn witness_io(p: &std::path::Path, e: &std::io::Error) -> NbmError {
     )
 }
 
-/// Steps 3-6: the journal tail, the store transaction, the witness head, the intent. A
-/// member op's intent is replaced by its open sweep intent, which is returned.
+/// Steps 3-6: the journal tail, the store transaction, the witness head, the intent.
 fn finish(
     paths: &Paths,
     id: &RealmId,
     rec: &IntentRecord,
     target: Option<&RealmConfig>,
     now: i64,
-) -> Result<Option<IntentRecord>, Fail> {
+) -> Result<(), Fail> {
+    let sweep = Sweep::after(id, rec)?;
     let last = reconcile(paths, id, rec)?;
     let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
     let witness_dir = paths.witness_dir();
-    store.write_tx(|tx| store_effects(tx, id, rec, target, last, now))?;
+    store.write_tx(|tx| store_effects(tx, id, rec, target, sweep.as_ref(), last, now))?;
     write_head(&witness_dir, id, last).map_err(|e| witness_io(&witness_dir, &e))?;
     let intent_path = witness_intent_path(&witness_dir, id);
-    let next = super::sweep::pending(id, rec, last)?;
-    match &next {
-        Some(sweep) => {
-            write_intent(&witness_dir, id, sweep).map_err(|e| witness_io(&intent_path, &e))?
-        }
-        None => remove_intent(&witness_dir, id).map_err(|e| witness_io(&intent_path, &e))?,
-    }
-    Ok(next)
+    remove_intent(&witness_dir, id).map_err(|e| witness_io(&intent_path, &e))?;
+    Ok(())
 }
 
 /// Step 4: the op's effects (idempotent), the audit record if the original transaction
-/// never committed, the store head and the staging rows, all in one transaction.
+/// never committed, the store head and the staging rows, all in one transaction. A member
+/// op's sweep ends what is left; it is audited on its own only when the op's transaction
+/// had committed (otherwise the op's recovered audit record covers it).
 fn store_effects(
     tx: &Transaction,
     id: &RealmId,
     rec: &IntentRecord,
     target: Option<&RealmConfig>,
+    sweep: Option<&Sweep>,
     last: Head,
     now: i64,
 ) -> Result<(), StoreError> {
@@ -324,6 +321,10 @@ fn store_effects(
         line_effect(tx, &rec.op, line)?;
     }
     recover_rows(tx, &rec.op, rec.rows.as_ref(), &admin_lines, committed)?;
+    if let Some(sweep) = sweep {
+        sweep.run_in(tx, id, now, committed)?;
+    }
+    void_enrolments(tx, rec, target, &admin_lines, committed)?;
     if let Some(event) = audit_event(&rec.op).filter(|_| !committed) {
         let entry = AuditEntry {
             at: now,
@@ -339,6 +340,65 @@ fn store_effects(
     }
     meta::set_journal_head(tx, last)?;
     outbox::delete(tx, &rec.staging_ids)
+}
+
+/// Voids the enrolments the op ended (idempotent), at the time of its first line: those of
+/// every client without `enrolment` in the target configuration, and, unless the op's own
+/// transaction committed, those of a `client.rotate` with `revoke_previous` (once it has, an
+/// enrolment made since is the new secret's). The live ops void them in their own
+/// transaction, which an interruption rolls back.
+fn void_enrolments(
+    tx: &Transaction,
+    rec: &IntentRecord,
+    target: Option<&RealmConfig>,
+    admin_lines: &[JournalLine],
+    committed: bool,
+) -> Result<(), StoreError> {
+    let Some(now) = admin_lines.first().map(|l| l.at) else {
+        return Ok(());
+    };
+    if let Some(cfg) = target {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT client_id FROM invites WHERE client_id IS NOT NULL \
+                 AND consumed_at IS NULL AND voided_at IS NULL",
+            )
+            .map_err(|e| sq(tx, e))?;
+        let held = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| sq(tx, e))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| sq(tx, e))?;
+        drop(stmt);
+        for raw in held {
+            let client = ClientId::parse(&raw).map_err(|_| {
+                StoreError::Tampered(format!(
+                    "an enrolment names client {raw}, which does not parse"
+                ))
+            })?;
+            let enrolling = cfg
+                .clients
+                .iter()
+                .any(|c| c.client_id == client && c.enrolment.is_some());
+            if !enrolling {
+                enrolments::void_for_client(tx, &client, now)?;
+            }
+        }
+    }
+    let revoke_previous = rec.args_redacted.get("revoke_previous") == Some(&json!(true));
+    if rec.op == "client.rotate" && revoke_previous && !committed {
+        for line in admin_lines
+            .iter()
+            .filter(|l| l.event == Event::ClientSecretRotated)
+        {
+            let raw = subject_str(line, "client_id")?;
+            let client = ClientId::parse(raw).map_err(|_| {
+                StoreError::Tampered(format!("recorded client_id {raw} does not parse"))
+            })?;
+            enrolments::void_for_client(tx, &client, now)?;
+        }
+    }
+    Ok(())
 }
 
 /// The store effect an admin line stands for, if any, at the line's own time.

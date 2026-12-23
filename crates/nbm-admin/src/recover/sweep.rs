@@ -1,33 +1,31 @@
-//! The follow-up commit after a rolled-forward `member.disable` or `member.reinvite`.
+//! What a rolled-forward `member.disable` or `member.reinvite` must still end.
 //!
 //! Between the crash and the roll-forward, `front` may have given the member something new
 //! (a session, a family, a gate session), because the store didn't show the op yet. The
-//! roll-forward replays only what the intent recorded, so recovery then runs one ordinary
-//! journaled commit, as `system` and without guards, that ends whatever is still left (see
-//! `Holdings::left_after`): one journal line per revocation, and no commit at all when
-//! nothing is left.
+//! roll-forward ends whatever is still left (see `Holdings::left_after`) in its own store
+//! transaction, without guards and without journal lines: the op's recorded `user.*` line
+//! already stands for every holding the member loses, so what the roll-forward ends never
+//! depends on how much the member gained. A `system` audit record counts what it ended.
 //!
-//! The roll-forward swaps the op's intent for an open sweep intent (no lines) in one atomic
-//! write, so a sweep that fails is retried like any unfinished intent; a sweep interrupted
-//! after its lines rolls forward like any other op.
+//! An earlier version left an open sweep intent (no lines) for this instead; such an intent
+//! is finished the same way, in one store transaction, and then removed.
 use super::{internal, Fail};
 use crate::ctx::Ctx;
-use crate::ops::commit_op::{self, Commit, Requester, Steps};
 use crate::ops::member_effects::{
-    end_reason, subject_str, Holdings, ReinviteRows, DISABLE_SWEEP, REINVITE_SWEEP,
+    end_reason, subject_str, Ended, Holdings, ReinviteRows, DISABLE_SWEEP, REINVITE_SWEEP,
 };
 use crate::paths::Paths;
-use nbm_journal::{remove_intent, witness_intent_path, Event, IntentRecord, JournalFile, Origin};
-use nbm_store::{open_store, Head, OpenMode, StoreError};
+use nbm_journal::{remove_intent, witness_intent_path, Event, IntentRecord, Origin};
+use nbm_store::audit::{append, AuditEntry};
+use nbm_store::{open_store, OpenMode, StoreError};
 use nbm_types::{Clock, InviteId, RealmId, UserId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
-use std::cell::Cell;
 
 /// The audit event of a sweep that ended something.
 const AUDIT_EVENT: &str = "user.holdings_ended";
 
-/// Whether `op` is a sweep (so an open intent of it, without lines, is resumed).
+/// Whether `op` is a sweep left open by an earlier version (resumed, not discarded).
 pub(super) fn is_sweep(op: &str) -> bool {
     op == DISABLE_SWEEP || op == REINVITE_SWEEP
 }
@@ -39,137 +37,143 @@ fn bad(id: &RealmId, what: String) -> Fail {
     ))
 }
 
-/// The open sweep intent that must replace `rec`'s once it is rolled forward to `head`;
-/// `None` for an op that needs no sweep.
-pub(super) fn pending(
-    id: &RealmId,
-    rec: &IntentRecord,
-    head: Head,
-) -> Result<Option<IntentRecord>, Fail> {
-    let (op, event) = match rec.op.as_str() {
-        "member.disable" => (DISABLE_SWEEP, Event::UserDisabled),
-        "member.reinvite" => (REINVITE_SWEEP, Event::UserReinvited),
-        _ => return Ok(None),
-    };
-    let line = rec
-        .lines
-        .iter()
-        .find(|l| l.origin == Origin::Admin && l.event == event)
-        .ok_or_else(|| bad(id, format!("records no {} line", event.as_str())))?;
-    let user = subject_str(line, "user_id")?;
-    let keep = match op {
-        REINVITE_SWEEP => {
-            let rows: ReinviteRows = rec
-                .rows
-                .clone()
-                .ok_or_else(|| bad(id, "records no rows".into()))
-                .and_then(|r| {
-                    serde_json::from_value(r)
-                        .map_err(|e| bad(id, format!("records rows that do not parse: {e}")))
-                })?;
-            json!(rows.invite.invite_id.to_string())
+/// What one sweep ends: the sweep op (which picks the holdings and the reason), the member,
+/// the invite a reinvite keeps, and the time of the op's own line (none for an open sweep
+/// intent).
+pub(super) struct Sweep {
+    op: &'static str,
+    user: UserId,
+    keep: Option<InviteId>,
+    at: Option<i64>,
+}
+
+impl Sweep {
+    /// The sweep a rolled-forward `rec` needs; `None` for an op that needs none.
+    pub(super) fn after(id: &RealmId, rec: &IntentRecord) -> Result<Option<Self>, Fail> {
+        let (op, event) = match rec.op.as_str() {
+            "member.disable" => (DISABLE_SWEEP, Event::UserDisabled),
+            "member.reinvite" => (REINVITE_SWEEP, Event::UserReinvited),
+            _ => return Ok(None),
+        };
+        let line = rec
+            .lines
+            .iter()
+            .find(|l| l.origin == Origin::Admin && l.event == event)
+            .ok_or_else(|| bad(id, format!("records no {} line", event.as_str())))?;
+        let user = UserId::parse(subject_str(line, "user_id")?)
+            .map_err(|_| bad(id, format!("({}) names no member", rec.op)))?;
+        let keep = match op {
+            REINVITE_SWEEP => {
+                let rows: ReinviteRows = rec
+                    .rows
+                    .clone()
+                    .ok_or_else(|| bad(id, "records no rows".into()))
+                    .and_then(|r| {
+                        serde_json::from_value(r)
+                            .map_err(|e| bad(id, format!("records rows that do not parse: {e}")))
+                    })?;
+                Some(rows.invite.invite_id)
+            }
+            _ => None,
+        };
+        Ok(Some(Self {
+            op,
+            user,
+            keep,
+            at: Some(line.at),
+        }))
+    }
+
+    /// The sweep an open sweep intent names.
+    fn open(id: &RealmId, rec: &IntentRecord) -> Result<Self, Fail> {
+        let op = match rec.op.as_str() {
+            DISABLE_SWEEP => DISABLE_SWEEP,
+            REINVITE_SWEEP => REINVITE_SWEEP,
+            other => return Err(bad(id, format!("({other}) is not a sweep"))),
+        };
+        let a = &rec.args_redacted;
+        let user = a
+            .get("user_id")
+            .and_then(Value::as_str)
+            .and_then(|u| UserId::parse(u).ok())
+            .ok_or_else(|| bad(id, format!("({op}) names no member")))?;
+        let keep = match a.get("keep_invite") {
+            Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(
+                InviteId::parse(s).map_err(|_| bad(id, format!("({op}) keeps a bad invite")))?,
+            ),
+            _ => return Err(bad(id, format!("({op}) has no keep_invite"))),
+        };
+        Ok(Self {
+            op,
+            user,
+            keep,
+            at: None,
+        })
+    }
+
+    /// Ends what is left, in `tx`, and returns the counts.
+    ///
+    /// # Errors
+    /// A store failure.
+    fn end(&self, tx: &Transaction, now: i64) -> Result<Ended, StoreError> {
+        let reason = end_reason(self.op)
+            .ok_or_else(|| StoreError::Tampered(format!("{} has no end reason", self.op)))?;
+        Holdings::left_after(tx, self.op, &self.user, self.keep.as_ref())?.end(tx, reason, now)
+    }
+
+    /// Ends what is left, in `tx`. With `audit` (the op's own transaction had committed),
+    /// records a `system` audit entry when anything ended.
+    ///
+    /// # Errors
+    /// A store failure.
+    pub(super) fn run_in(
+        &self,
+        tx: &Transaction,
+        id: &RealmId,
+        now: i64,
+        audit: bool,
+    ) -> Result<(), StoreError> {
+        // An op whose own transaction never committed is redone at its line's time; what
+        // is left after one that committed was gained since, and ends now.
+        let now = match (audit, self.at) {
+            (false, Some(at)) => at,
+            _ => now,
+        };
+        let ended = self.end(tx, now)?;
+        if !audit || ended.is_empty() {
+            return Ok(());
         }
-        _ => Value::Null,
-    };
-    Ok(Some(IntentRecord {
-        op: op.into(),
-        args_redacted: json!({"user_id": user, "keep_invite": keep}),
-        target_config: None,
-        head_before: head,
-        lines: Vec::new(),
-        staging_ids: Vec::new(),
-        step: "sweep_pending".into(),
-        kids: Vec::new(),
-        rows: None,
-    }))
+        let mut details = ended.details();
+        details["user_id"] = json!(self.user.to_string());
+        details["reason"] = json!(end_reason(self.op));
+        let entry = AuditEntry {
+            at: now,
+            actor_kind: "system".into(),
+            actor_id: None,
+            event: AUDIT_EVENT.into(),
+            target: Some(id.to_string()),
+            source_ip: None,
+            request_id: None,
+            details,
+        };
+        append(tx, &entry).map(drop)
+    }
 }
 
-/// The member and the kept invite an open sweep intent names.
-fn target(id: &RealmId, rec: &IntentRecord) -> Result<(UserId, Option<InviteId>), Fail> {
-    let a = &rec.args_redacted;
-    let user = a
-        .get("user_id")
-        .and_then(Value::as_str)
-        .and_then(|u| UserId::parse(u).ok())
-        .ok_or_else(|| bad(id, format!("({}) names no member", rec.op)))?;
-    let keep = match a.get("keep_invite") {
-        Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(
-            InviteId::parse(s).map_err(|_| bad(id, format!("({}) keeps a bad invite", rec.op)))?,
-        ),
-        _ => return Err(bad(id, format!("({}) has no keep_invite", rec.op))),
-    };
-    Ok((user, keep))
-}
-
-/// Runs the sweep an open sweep intent records: removes the intent when nothing is left
-/// to end, otherwise commits the revocations (the commit removes the intent).
+/// Finishes an open sweep intent: ends what is left in one store transaction, then removes
+/// the intent.
 pub(super) fn run(
     paths: &Paths,
     clock: &dyn Clock,
     id: &RealmId,
     rec: &IntentRecord,
 ) -> Result<(), Fail> {
-    let op = rec.op.as_str();
-    let (user, keep) = target(id, rec)?;
-    let reason = end_reason(op).ok_or_else(|| bad(id, format!("({op}) has no end reason")))?;
-    let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
-    let left = store.read_tx(|tx| Holdings::left_after(tx, op, &user, keep.as_ref()))?;
-    drop(store);
-    if left.is_empty() {
-        return drop_intent(paths, id);
-    }
+    let sweep = Sweep::open(id, rec)?;
+    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
     let now = clock.now();
-    // `front` may end the holdings between the read above and the commit's transaction:
-    // then the hook aborts the transaction (no line, no audit) and the intent just goes.
-    let nothing_left = Cell::new(false);
-    let hook = |tx: &Transaction| -> Result<Vec<(Event, Value, Value)>, StoreError> {
-        let left = Holdings::left_after(tx, op, &user, keep.as_ref())?;
-        if left.is_empty() {
-            nothing_left.set(true);
-            return Err(StoreError::Refused(internal(
-                "nothing is left to end".into(),
-                "None needed.",
-            )));
-        }
-        Ok(left.end(tx, &user, reason, now)?.lines)
-    };
-    let none = |_: &Transaction, _: i64| -> Result<(), StoreError> { Ok(()) };
-    let mut journal = JournalFile::open(&paths.realm_journal(id))?;
-    let committed = commit_op::run(
-        Commit {
-            paths,
-            realm_id: *id,
-            clock,
-            who: &Requester::system(),
-            op,
-            args: &rec.args_redacted,
-            target: None,
-            intent_rows: None,
-            lines: Vec::new(),
-            effects: &none,
-            lines_from_effects: Some(&hook),
-            audit_event: AUDIT_EVENT,
-            audit_details: json!({"user_id": user.to_string(), "reason": reason}),
-            write_file: false,
-            kids: Vec::new(),
-            steps: Steps {
-                intent_fault: None,
-                config_fault: "",
-                signer: None,
-                signer_fault: "",
-            },
-        },
-        &mut journal,
-    );
-    match committed {
-        Err(_) if nothing_left.get() => drop_intent(paths, id),
-        other => Ok(other?),
-    }
-}
-
-/// Removes the open sweep intent of a sweep with nothing to end.
-fn drop_intent(paths: &Paths, id: &RealmId) -> Result<(), Fail> {
+    store.write_tx(|tx| sweep.run_in(tx, id, now, true))?;
+    drop(store);
     let dir = paths.witness_dir();
     remove_intent(&dir, id).map_err(|e| {
         Fail::Retry(internal(

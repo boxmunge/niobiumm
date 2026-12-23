@@ -342,7 +342,8 @@ fn hash(n: u8) -> String {
 }
 
 /// A session and family `front` gave U between the crash and the roll-forward are ended
-/// by the recovery's follow-up commit, one journal line each.
+/// in the roll-forward itself, with no journal line of their own: the op's `user.disabled`
+/// stands for them.
 #[tokio::test]
 async fn disable_recovery_ends_holdings_made_in_the_gap() {
     let _g = SERIAL.lock().await;
@@ -366,15 +367,14 @@ async fn disable_recovery_ends_holdings_made_in_the_gap() {
         rows(&r.env, &id, &revoked),
         vec![vec![json!("user_disabled")]]
     );
-    let sys = |e: &str| vec![(e.to_owned(), "system".to_owned())];
-    assert_eq!(journaled(&r.env, &id, GAP_SID), sys("session.ended"));
-    assert_eq!(journaled(&r.env, &id, GAP_GID), sys("family.revoked"));
+    assert!(journaled(&r.env, &id, GAP_SID).is_empty());
+    assert!(journaled(&r.env, &id, GAP_GID).is_empty());
     let audit = rows(
         &r.env,
         &id,
         "SELECT event FROM audit ORDER BY seq DESC LIMIT 1",
     );
-    assert_eq!(audit, vec![vec![json!("user.holdings_ended")]]);
+    assert_eq!(audit, vec![vec![json!("user.disabled")]]);
     common::crash::assert_consistent(&r.env, &id);
 }
 
@@ -421,17 +421,16 @@ async fn reinvite_recovery_before_its_commit_removes_every_passkey_and_what_it_h
         rows(&r.env, &id, &revoked),
         vec![vec![json!("user_reinvited")]]
     );
-    let sys = |e: &str| vec![(e.to_owned(), "system".to_owned())];
-    assert_eq!(journaled(&r.env, &id, GAP_SID), sys("session.ended"));
-    assert_eq!(journaled(&r.env, &id, GAP_GID), sys("family.revoked"));
-    assert_eq!(journaled(&r.env, &id, NEW_SID), sys("session.ended"));
+    for needle in [GAP_SID, GAP_GID, NEW_SID] {
+        assert!(journaled(&r.env, &id, needle).is_empty(), "{needle}");
+    }
     // The reinvite's own invite stays live.
     assert_eq!(rows(&r.env, &id, BOUND_LIVE).len(), 1);
     common::crash::assert_consistent(&r.env, &id);
 }
 
-/// An open sweep intent (no lines) found at start-up is resumed, not discarded: the sweep
-/// ends what the member still holds and commits it.
+/// An open sweep intent (no lines) an earlier version left is finished, not discarded: it
+/// ends what the member still holds in one store transaction and journals nothing.
 #[tokio::test]
 async fn open_sweep_intent_is_resumed() {
     let _g = SERIAL.lock().await;
@@ -458,10 +457,12 @@ async fn open_sweep_intent_is_resumed() {
         format!("SELECT COUNT(*) FROM sessions WHERE user_id = '{U}' AND ended_at IS NULL");
     assert_eq!(rows(&r.env, &id, &live_sessions), vec![vec![json!(0)]]);
     let sid = nbm_testkit::seed::HOLD_LIVE_SIDS[0];
-    assert_eq!(
-        journaled(&r.env, &id, sid),
-        vec![("session.ended".to_owned(), "system".to_owned())]
-    );
+    assert!(journaled(&r.env, &id, sid).is_empty());
+    let swept = "SELECT COUNT(*) FROM audit WHERE event = 'user.holdings_ended'";
+    assert_eq!(rows(&r.env, &id, swept), vec![vec![json!(1)]]);
+    assert!(nbm_journal::read_intent(&r.env.lib("witness"), &rid)
+        .unwrap()
+        .is_none());
     common::crash::assert_consistent(&r.env, &id);
 }
 

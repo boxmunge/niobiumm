@@ -1,10 +1,12 @@
 # niobiumm contract v2
 
-Status: Contract 2.2. Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.3. Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
+
+Contract 2.3: an additive clarification of the cookie-strip vector 9 (see "Changes in 2.3"). The image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -44,6 +46,13 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 
 - The rename: the project is now niobiumm, and every name derived from the old project name uses `niobiumm` (long form) or `nbm` (short form). That covers the image label prefix `niobiumm.` and the entrypoint `/niobiumm` (§2.1); the mount and socket directories `/var/lib/niobiumm/…`, `/run/niobiumm/…` and `/etc/niobiumm/` (§2.3; file and socket names are unchanged); the token prefixes `nbmcs_`, `nbmrt_`, `nbmac_`, `nbmiv_` and `nbmen_` (§1), which keep their length; the cookie prefix `__Host-nbm-` (§7); the discovery member `nbm_enrolment_endpoint` (§4.2); and the schema `$id` base `https://niobiumm.example/contract/v2/`. A schema's `$id` is the only change to any file in `schemas/`. A control plane renames and changes nothing else.
 - §2.5 (new): the per-role resource budget (fixed thread counts, minimum and recommended `pids_limit`, recommended `mem_limit`), published as `resource-budget.json`, with its schema `resource-budget.schema.json` beside it (outside `schemas/`).
+
+## Changes in 2.3
+
+Contract 2.3 is additive. The image label and `health.contract` stay `2`, and no schema changes.
+
+- §7.1 vector 9 has one outcome. A stripper tokenises the `Cookie` header exactly as `front` does: it splits on every `;` whatever quoting surrounds it, trims, takes the name as the text before the first `=`, and removes every pair whose name is a gate cookie name. `a="x;__Host-bm-gate=y"` therefore reaches the app as `a="x`. Before 2.3 the row also allowed passing that line through unchanged, which would let a gate cookie hidden inside a quoted value reach the app. `front` for its part reads no gate cookie from a `Cookie` header in which a double-quoted region spans a `;`.
+- The text rule shared by `display_name`, member names, passkey names and the brand text slots also refuses bidirectional embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069), U+200B, U+2060 to U+2064, U+FEFF, U+2028, U+2029 and U+FFF9 to U+FFFB, in addition to control characters. Zero-width joiners and non-joiners are still allowed.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
@@ -1109,7 +1118,7 @@ The control plane's proxy configuration must pass all of these. Cookie names are
 | 6 | `__Host-bm-gatex=1; __Host-bm-gate-other=2` | `__Host-bm-gatex=1; __Host-bm-gate-other=2` (only the two exact names are stripped) |
 | 7 | `__host-bm-gate=1; __HOST-BM-GATE=2` | both pass through unchanged. They are different cookie names, and `front` reads only the exact-case names `__Host-bm-gate` and `__Host-bm-gate-txn`, so they can never act as a gate session. |
 | 8 | Two `Cookie` header lines: `a=1; __Host-bm-gate=x` and `__Host-bm-gate-txn=y; b=2` (HTTP/2 splits cookies like this) | `a=1` and `b=2`, as separate lines or joined; no gate cookie in either |
-| 9 | `a="x;__Host-bm-gate=y"` (a quoted value containing the name) | Either unchanged or with the gate pair stripped. The app must never receive a parsable `__Host-bm-gate` cookie. |
+| 9 | `a="x;__Host-bm-gate=y"` (a quoted value containing the name) | `a="x` (the gate pair is stripped: a stripper splits on every `;`, whatever quoting surrounds it) |
 
 **App `Set-Cookie` → what reaches the browser:**
 

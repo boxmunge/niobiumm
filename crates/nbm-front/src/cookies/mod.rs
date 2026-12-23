@@ -26,14 +26,33 @@ pub fn origin_matches(headers: &HeaderMap, host: &Host) -> bool {
         .is_some_and(|rest| rest == host.as_str().as_bytes())
 }
 
+/// True when a double-quoted region of the header contains a `;`. A proxy that strips gate
+/// cookies splits on every `;` and one that honours quotes does not; a header they would read
+/// differently is not trusted for any cookie.
+fn quote_spans_separator(text: &str) -> bool {
+    let mut open = false;
+    for b in text.bytes() {
+        match b {
+            b'"' => open = !open,
+            b';' if open => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// The value of cookie `name` when the request carries it exactly once across all its
 /// `Cookie` headers. A repeated name is ambiguous (a sibling subdomain can plant a second copy
-/// of a non-`__Host-` cookie) and reads as absent; so does a header that is not UTF-8.
+/// of a non-`__Host-` cookie) and reads as absent; so does a header that is not UTF-8 or whose
+/// quoting hides a `;`.
 #[must_use]
 pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut found = None;
     for h in headers.get_all(COOKIE) {
         let Ok(text) = h.to_str() else { return None };
+        if quote_spans_separator(text) {
+            return None;
+        }
         for pair in text.split(';') {
             let Some((k, v)) = pair.trim().split_once('=') else {
                 continue;
@@ -109,5 +128,19 @@ mod tests {
         assert_eq!(cookie(&cookies(&[b"a=1", b"a=1"]), "a"), None);
         assert_eq!(cookie(&cookies(&[b"a=1\xff"]), "a"), None);
         assert_eq!(cookie(&HeaderMap::new(), "a"), None);
+    }
+
+    #[test]
+    fn cookie_hidden_in_a_quoted_value_is_not_read() {
+        for line in [
+            &b"a=\"x; __Host-bm-gate=S; z=y\""[..],
+            b"a=\"x;__Host-bm-gate=S",
+            b"__Host-bm-gate=S; a=\"x;b=1\"",
+        ] {
+            assert_eq!(cookie(&cookies(&[line]), "__Host-bm-gate"), None);
+        }
+        // Quotes that never span a separator are ordinary values.
+        let h = cookies(&[b"a=\"x\"; __Host-bm-gate=S"]);
+        assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
     }
 }

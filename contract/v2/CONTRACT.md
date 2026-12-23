@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.4. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.5. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -9,6 +9,8 @@ Contract 2.2: a rename plus the resource budget, with no semantic change (see "C
 Contract 2.3: a clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind, a journal quota and a journal free-space floor, restore refinements, and a per-client count for `/revoke` (see "Changes in 2.3"). Schema and store changes: additive schema changes (the health warning codes, the `journal_quota_mib` limit key and the `journal.export` result members); store schema 4, migrated forward automatically when `admin` starts, with an older binary refusing the newer store as `store_too_new` without changing it; the journal and witness formats are unchanged. The image label and `health.contract` stay `2`.
 
 Contract 2.4: restore refinements; gate cookies hidden by quoting, enrolment cancel and replacement, `max_age` at completion, and client-authentication counters (see "Changes in 2.4"). Schema changes are additive: `export.snapshot` gains `taken_seq`, `realm.tombstone` gains `instance_journal_head`, and `restore.finalise` gains the optional argument `expected_instance_head`. The store, journal and witness formats are unchanged. The image label and `health.contract` stay `2`.
+
+Contract 2.5: the store check behind `starting` and the realm warning `store_unsettled` (see "Changes in 2.5"). Additive; the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -113,8 +115,6 @@ Contract 2.4 adds to 2.3 and removes no field or shape. Its schema changes are a
 - §2.3: `data/` is owner 64103 (`admin`), group 64100, mode 3770, created by the control plane. `data/realms/` is created by `admin` with the same owner, group and mode. `admin` adds a missing sticky bit to either itself, and exits at start-up when either is owned by another user, naming the path, the owner it found and the owner expected: the owner of a directory can remove any file in it whatever its sticky bit, so only `admin` may own them. A control plane must not create `data/realms/` with any other owner. A store owned by another user is refused with a message naming the `chown` that fixes it.
 - §4.5, §6.12: the text rule (§6.5) applies when a display name is written. A member's display name stored before the current rule (by an earlier release, or in a restored snapshot) is never refused when read: `member.list`, the pages and the `name` claim show it without its control and layout characters, cut to 64 characters, or as `(name not shown)` when nothing visible is left. It never stops sign-in, refresh or `member.list`.
 - §6.16 (`admin_starting`): when start-up work that runs after the socket is bound fails, `admin` keeps every realm `starting` and runs the work again every 60 seconds until it succeeds; the warning's `message` then says that it failed and why.
-- §6.16, §9.1: `admin` reads a store's main file to check that a `-wal` with frames beside it is the store's own (§9.2 step 3) at start-up, in `restore.finalise`, and whenever the store file or its witness generation has changed since its last successful check in this process; routine ops on a checked realm do not read it again. Until a check succeeds (the main file can't be read steadily, for example while `front` checkpoints), the realm reports `starting` and its ops are refused with the retryable `admin_starting`. Only a main file that doesn't carry the witness generation makes the realm `awaiting_finalise`.
-- §6.16: a realm that is `starting` because `admin` could not check its store carries the new realm warning `store_unsettled`, whose message gives the reason (the file and the error).
 - A member holds at most 64 live realm sessions. A sign-in past that ends the member's oldest live sessions (reason `superseded`).
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
@@ -1326,3 +1326,10 @@ The rules a schema can't express (also listed under `x-prose-only-rules` in `sch
 - The admin socket `v` is `1` in contract 2 as well. `health.contract` is `2`. Discovery, endpoint and cookie shapes are part of this contract.
 - Any change to this document, or to any schema, is a new contract version. Boxmunge vendors a byte-identical copy and pins its sha256 to the IdP image it pins.
 - The IdP refuses `v` values it does not implement.
+
+## Changes in 2.5
+
+Contract 2.5 adds to 2.4 and removes no field or shape.
+
+- §6.16, §9.1: `admin` reads a store's main file to check that a `-wal` with frames beside it is the store's own (§9.2 step 3) at start-up, in `restore.finalise`, and whenever the store file or its witness generation has changed since its last successful check in this process; routine ops on a checked realm do not read it again. Until a check succeeds (the main file can't be read steadily, for example while `front` checkpoints), the realm reports `starting` and its ops are refused with the retryable `admin_starting`. Only a main file that doesn't carry the witness generation makes the realm `awaiting_finalise`.
+- §6.16: a realm that is `starting` because `admin` could not check its store carries the new realm warning `store_unsettled`, whose message gives the reason (the file and the error).

@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.5. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.6. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -11,6 +11,8 @@ Contract 2.3: a clarification of the cookie-strip vector 9 and the text rule, an
 Contract 2.4: restore refinements; gate cookies hidden by quoting, enrolment cancel and replacement, `max_age` at completion, and client-authentication counters (see "Changes in 2.4"). Schema changes are additive: `export.snapshot` gains `taken_seq`, `realm.tombstone` gains `instance_journal_head`, and `restore.finalise` gains the optional argument `expected_instance_head`. The store, journal and witness formats are unchanged. The image label and `health.contract` stay `2`.
 
 Contract 2.5: the store check behind `starting` and the realm warning `store_unsettled` (see "Changes in 2.5"). Additive; the image label and `health.contract` stay `2`.
+
+Contract 2.6: `admin`'s placeholder beside each store, no start-up fold of a `-wal`, and bounds on store checks (see "Changes in 2.6"). No schema change; the store, journal and witness formats are unchanged; the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -1333,3 +1335,12 @@ Contract 2.5 adds to 2.4 and removes no field or shape.
 
 - §6.16, §9.1: `admin` reads a store's main file to check that a `-wal` with frames beside it is the store's own (§9.2 step 3) at start-up, in `restore.finalise`, and whenever the store file or its witness generation has changed since its last successful check in this process; routine ops on a checked realm do not read it again. Until a check succeeds (the main file can't be read steadily, for example while `front` checkpoints), the realm reports `starting` and its ops are refused with the retryable `admin_starting`. Only a main file that doesn't carry the witness generation makes the realm `awaiting_finalise`.
 - §6.16: a realm that is `starting` because `admin` could not check its store carries the new realm warning `store_unsettled`, whose message gives the reason (the file and the error).
+
+## Changes in 2.6
+
+Contract 2.6 adds to 2.5 and removes no field or shape. The store schema, the journal and witness formats and the token format are unchanged.
+
+- §2.3: `data/realms/` also holds `<realm_id>.sqlite-journal` beside each store: an empty regular file owned by `admin` (64103), in the data directory's group, mode 0440. It is `admin`'s placeholder and is permanent: the sticky data directory (mode 3770) keeps any other user from removing or replacing it, so no other file can take that name, and SQLite reads an empty file there as no journal. `admin` makes it before it opens a store, at start-up and whenever it is missing, so a missing placeholder never on its own makes a realm not ready. §9.2 step 3 still removes it with the store's other files when a snapshot is put back. Any other file at that name is never read as a journal. Every later release accepts the file as `admin` makes it.
+- §9.2 step 3: `admin` no longer folds a `-wal` into a store at start-up (the 2.4 note on a `-wal` an earlier release left after a finalise and an unclean stop). A `-wal` with frames beside a store whose main file doesn't carry the witness generation is always left untouched: the realm is `awaiting_finalise`, and `restore.finalise` refuses with `conflict` naming the file and saying to put the snapshot back without it. Redoing the restore (§9.2) brings the realm back. Every `admin` path that opens a store, `export.snapshot` of a realm awaiting finalise and recovery of an interrupted op included, makes this check first.
+- §6.16, §9.1: a check of a store's main file ends within 2 seconds. A check that fails is not repeated for 5 seconds. When a store's checks have failed for 30 seconds with no success, its main file is treated as not the store's: the realm is `awaiting_finalise` with `store_schema_tampered` instead of `starting` with `store_unsettled`, and `restore.finalise` can run. `starting` for this reason therefore lasts at most about 30 seconds after the first failed check.
+- §6.16, §9.1: one read of a realm (`realm.status`, `realm.list`, `health`, the tick) spends at most 20 seconds on its store; a store that takes longer reads as `awaiting_finalise` for that read. `export.snapshot` refuses a store that reports more pages than its main file and `-wal` can hold.

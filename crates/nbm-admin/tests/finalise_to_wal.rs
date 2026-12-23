@@ -344,11 +344,10 @@ async fn a_crash_after_finalise_with_frames_in_the_wal_comes_back_ready() {
     assert_eq!(s["state"], "ready", "{s}");
 }
 
-/// A store whose main file lags behind its own `-wal` (an earlier release sealed a finalise
-/// without a checkpoint, then stopped uncleanly) comes back ready at start, with what the
-/// `-wal` held: admin folds a private copy in.
-#[tokio::test]
-async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
+/// A stopped box whose shop store's main file lags behind its own `-wal` (an earlier release
+/// sealed a finalise without a checkpoint, then stopped uncleanly): the witnessed generation,
+/// and a member added after the finalise, are only in the `-wal`.
+async fn store_behind_its_own_wal() -> (Env, String, PathBuf) {
     let l = live().await;
     let id = l.create_shop().await["realm_id"]
         .as_str()
@@ -367,8 +366,6 @@ async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
     let gen: Vec<u8> = c
         .query_row("SELECT data_generation FROM meta", [], |r| r.get(0))
         .unwrap();
-    // The main file gets another generation; the witnessed one, and a member added after
-    // the finalise, stay only in the -wal.
     c.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET data_generation = zeroblob(32); \
          PRAGMA wal_checkpoint(TRUNCATE);",
@@ -387,6 +384,14 @@ async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
     std::mem::forget(c);
     let wal = path.with_extension("sqlite-wal");
     assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+    (stopped, id, path)
+}
+
+/// Such a store comes back ready at start, with what the `-wal` held: admin folds a private
+/// copy in.
+#[tokio::test]
+async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
+    let (stopped, _id, _path) = store_behind_its_own_wal().await;
     let back = restart(stopped).await;
     let s = ok(
         "realm.status",
@@ -404,6 +409,61 @@ async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
             .await,
     );
     assert!(m.to_string().contains("\"Wal\""), "{m}");
+}
+
+const HOLD_ENV: &str = "NBM_TEST_HOLD_STORE_OPEN";
+
+/// Run in a child process by [`a_store_another_process_holds_open_is_not_folded`]: opens the
+/// store named by `HOLD_ENV` as front would, says `held`, and keeps it open until killed.
+#[test]
+#[ignore = "a helper the fold test runs in a child process"]
+fn hold_store_open_helper() {
+    let Some(path) = std::env::var_os(HOLD_ENV) else {
+        return;
+    };
+    let c = rusqlite::Connection::open(path).unwrap();
+    let _: i64 = c
+        .query_row("SELECT count(*) FROM meta", [], |r| r.get(0))
+        .unwrap();
+    println!("held");
+    std::thread::sleep(Duration::from_secs(600));
+}
+
+/// While another process has the store open, admin doesn't fold its `-wal` in: the store,
+/// its `-wal` and its `-shm` are left as they are.
+#[tokio::test]
+async fn a_store_another_process_holds_open_is_not_folded() {
+    use std::io::BufRead;
+    use std::os::unix::fs::MetadataExt;
+    let (stopped, _id, path) = store_behind_its_own_wal().await;
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "hold_store_open_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(HOLD_ENV, &path)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let out = std::io::BufReader::new(child.stdout.take().unwrap());
+    assert!(out.lines().map_while(Result::ok).any(|l| l == "held"));
+    let ino = std::fs::metadata(&path).unwrap().ino();
+    let back = restart(stopped).await;
+    let s = ok(
+        "realm.status",
+        &back
+            .admin
+            .call("realm.status", json!({"realm": "shop"}))
+            .await,
+    );
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_ne!(s["state"], "ready", "{s}");
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
+    assert!(path.with_extension("sqlite-wal").exists());
+    assert!(path.with_extension("sqlite-shm").exists());
 }
 
 /// A journal placed beside the copy while it is being made is refused, never played back,

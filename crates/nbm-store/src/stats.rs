@@ -82,6 +82,6 @@ pub fn realm_stats(tx: &Transaction, now: i64, roles: &[&str]) -> Result<RealmSt
             [],
         )?,
         role_assignments,
-        outbox_pending: count(tx, "SELECT COUNT(*) FROM journal_outbox", [])?,
+        outbox_pending: count(tx, "SELECT count(rowid) FROM journal_outbox", [])?,
     })
 }

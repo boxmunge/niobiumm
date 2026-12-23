@@ -337,7 +337,7 @@ impl Inner {
             None => {
                 // A -wal beside a put-back store is never opened (`nbm_store::wal_guard`).
                 let gen = read_gen(&self.paths.witness_dir(), id).ok().flatten();
-                nbm_store::wal_guard::refuse_foreign_wal(path, gen)?;
+                nbm_store::wal_guard::refuse_foreign_wal(path, id, gen)?;
                 let s = open_store(path, id, OpenMode::Front)?;
                 #[cfg(any(test, feature = "test-hooks"))]
                 self.opens.fetch_add(1, Ordering::Relaxed);

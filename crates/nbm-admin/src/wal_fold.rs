@@ -8,7 +8,17 @@
 //! folded copy is renamed over the store, only while the store and its `-wal` are still the
 //! files that were copied, and the old `-wal` and `-shm` go. Anything else is refused and
 //! every file is left as it is.
+//!
+//! The whole fold runs under an exclusive lock on the store's `-shm`. Every SQLite
+//! connection to a WAL store holds a shared lock there while it is open, so the lock is
+//! refused while any other process (front) has the store open, and while admin holds it no
+//! connection can open the store. The fold therefore never renames over a store in use.
+//! front refuses to open a store whose main file lacks the witness generation beside a
+//! `-wal` with frames (the same check admin makes), so a store front holds open here had its
+//! main file changed under it, and is refused like any other `-wal` that isn't the store's
+//! own.
 use crate::paths::Paths;
+use crate::shared_dir::SharedDir;
 use crate::state::{in_open_commit, own_wal};
 use crate::to_wal::{check_fresh, cstring, entry_meta, io_fail, prepare_copy, stores_dir, WorkDir};
 use nbm_journal::witness::{read_gen, read_head};
@@ -16,6 +26,9 @@ use nbm_store::wal_guard::fold_private_copy;
 use nbm_store::{Meta, StoreError};
 use nbm_types::fsutil::FileId;
 use nbm_types::{ErrorCode, NbmError, RealmId};
+use rustix::fs::{fcntl_lock, FlockOperation};
+use rustix::io::Errno;
+use std::ffi::{CStr, CString};
 use std::os::unix::fs::MetadataExt;
 
 fn foreign(paths: &Paths, id: &RealmId, why: &str) -> NbmError {
@@ -28,6 +41,53 @@ fn foreign(paths: &Paths, id: &RealmId, why: &str) -> NbmError {
         ),
         "If this store was put back from a snapshot, run restore.finalise; otherwise restore the realm from a snapshot and run restore.finalise.",
     )
+}
+
+/// An exclusive lock on a store's `-shm`, held for the whole fold. A `-shm` this hold
+/// created is removed when it ends; the lock goes with the file handle.
+struct ShmHold<'a> {
+    file: std::fs::File,
+    created: Option<(&'a SharedDir, CString)>,
+}
+
+impl Drop for ShmHold<'_> {
+    fn drop(&mut self) {
+        if let Some((dir, name)) = &self.created {
+            if let Err(e) = dir.remove(name) {
+                eprintln!(
+                    "admin: {}: the -shm admin made for a fold could not be removed: {e}",
+                    dir.path().display()
+                );
+            }
+        }
+    }
+}
+
+/// Takes the lock described on [`ShmHold`], or refuses while another process has the store
+/// open.
+fn hold_shm<'a>(
+    stores: &'a SharedDir,
+    name: &CStr,
+    paths: &Paths,
+    id: &RealmId,
+) -> Result<ShmHold<'a>, NbmError> {
+    let path = paths.stores_dir().join(name.to_string_lossy().as_ref());
+    let (file, created) = stores
+        .open_or_create_file(name, 0o660)
+        .map_err(|e| io_fail("cannot open", &path, &e))?;
+    let hold = ShmHold {
+        file,
+        created: created.then(|| (stores, name.to_owned())),
+    };
+    match fcntl_lock(&hold.file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(hold),
+        Err(Errno::AGAIN | Errno::ACCESS) => Err(foreign(
+            paths,
+            id,
+            "another process has the store open, so its main file changed while in use",
+        )),
+        Err(e) => Err(io_fail("cannot lock", &path, &e.into())),
+    }
 }
 
 /// Whether the state the `-wal` shows is the one the witness recorded.
@@ -63,7 +123,8 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
         cstring(format!("{id}.sqlite-wal"))?,
     );
     let shm_name = cstring(format!("{id}.sqlite-shm"))?;
-    let open = |name: &std::ffi::CStr, p: &std::path::Path| {
+    let _hold = hold_shm(&stores, &shm_name, paths, id)?;
+    let open = |name: &CStr, p: &std::path::Path| {
         stores
             .open_entry(name)
             .map_err(|e| io_fail("cannot read", p, &e))?
@@ -107,7 +168,7 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
         .gid()
         .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?;
     prepare_copy(&f, &copy, gid)?;
-    let still = |name: &std::ffi::CStr, p: &std::path::Path| {
+    let still = |name: &CStr, p: &std::path::Path| {
         entry_meta(&stores, name, p).map(|m| m.map(|m| FileId::of(&m)))
     };
     if still(&main_name, &store)? != Some(src_id) || still(&wal_name, &wal_path)? != Some(wal_id) {

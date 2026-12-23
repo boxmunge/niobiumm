@@ -92,6 +92,20 @@ pub fn text_rule(input: &str, min: usize, max: usize, field: &str) -> Result<Str
     Ok(nfc)
 }
 
+/// Stored text made safe to show, for text written before today's rule: control and layout
+/// characters (see [`text_rule`]) dropped, NFC-normalised and cut to `max` characters.
+/// `None` when nothing visible is left. The result passes [`text_rule`] with bounds `1..=max`.
+#[must_use]
+pub fn shown_text(input: &str, max: usize) -> Option<String> {
+    let shown: String = input
+        .chars()
+        .filter(|c| !c.is_control() && !is_layout_char(*c))
+        .nfc()
+        .take(max)
+        .collect();
+    (!shown.chars().all(is_blank_char)).then_some(shown)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +181,27 @@ mod tests {
             "a\u{3164}b",
         ] {
             assert_eq!(text_rule(ok, 1, 64, "/x").unwrap(), ok);
+        }
+    }
+
+    #[test]
+    fn shown_text_drops_what_the_rule_refuses() {
+        assert_eq!(
+            shown_text("Ann\u{202E}\u{200B}", 64).as_deref(),
+            Some("Ann")
+        );
+        assert_eq!(shown_text("a\nb", 64).as_deref(), Some("ab"));
+        assert_eq!(shown_text("e\u{301}x", 1).as_deref(), Some("\u{e9}"));
+        assert_eq!(shown_text("\u{200B} \u{200D}", 64), None);
+        assert_eq!(shown_text("", 64), None);
+        for s in [
+            "Ann\u{2066}x\u{2069}",
+            &"y".repeat(300),
+            " a\u{FEFF}",
+            "e\u{200B}\u{301}",
+        ] {
+            let shown = shown_text(s, 64).unwrap();
+            assert_eq!(text_rule(&shown, 1, 64, "/x").unwrap(), shown);
         }
     }
 }

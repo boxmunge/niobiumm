@@ -128,3 +128,33 @@ async fn a_stop_while_serving_first_leaves_no_note() {
     server.serve_until(async {}).await.unwrap();
     assert!(!note(&env).exists());
 }
+
+/// Start-up work that fails while admin serves first keeps the note and every realm
+/// `starting`, says why in `health`, and runs again until it succeeds.
+#[tokio::test]
+async fn failed_start_up_work_is_retried_and_realms_stay_starting() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    std::fs::create_dir_all(note(&env).parent().unwrap()).unwrap();
+    std::fs::write(note(&env), b"").unwrap();
+    let fail = env.root.join("run/niobiumm/admin/test-fail-start-up");
+    std::fs::write(&fail, b"").unwrap();
+    let admin = env.start_admin(LONG).await;
+    // Several runs fail (the test-hooks build retries every 100 ms).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let s = admin.call("realm.status", json!({"realm": "shop"})).await;
+    assert_eq!(s["result"]["state"], "starting", "{s}");
+    let h = admin.call("health", json!({})).await;
+    let w = &h["result"]["warnings"];
+    assert!(w.to_string().contains("failed and is retried"), "{w}");
+    assert!(note(&env).exists());
+    let r = admin.call("journal.export", json!({})).await;
+    assert_eq!(r["error"]["code"], "admin_starting", "{r}");
+
+    std::fs::remove_file(&fail).unwrap();
+    wait_gone(&note(&env)).await;
+    let s = admin.call("realm.status", json!({"realm": "shop"})).await;
+    assert_eq!(s["result"]["state"], "ready");
+}

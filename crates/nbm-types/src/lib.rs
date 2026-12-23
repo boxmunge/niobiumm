@@ -31,5 +31,5 @@ pub use clock::{Clock, SystemClock};
 pub use error::{pointer_push, ErrorCode, NbmError, Warning, WarningCode};
 pub use ids::{ClientId, Drawn, InviteId, RealmId, Ulid, UserId};
 pub use names::{Host, Label, RealmSlug, RoleName, RouteId};
-pub use text::text_rule;
+pub use text::{shown_text, text_rule};
 pub use uri::RedirectUri;

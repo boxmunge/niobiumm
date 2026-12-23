@@ -142,7 +142,7 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
 /// refused before anything opens the store (`nbm_store::wal_guard`).
 pub(crate) fn own_wal(paths: &Paths, id: &RealmId) -> Result<(), StoreError> {
     let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
-    nbm_store::wal_guard::refuse_foreign_wal(&paths.store(id), gen)
+    nbm_store::wal_guard::refuse_foreign_wal(&paths.store(id), id, gen)
 }
 
 fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {

@@ -16,7 +16,7 @@ use crate::tick_keys;
 use nbm_store::purge::{purge_expired, Purged};
 use nbm_store::{open_store, OpenMode};
 use nbm_types::{NbmError, RealmId};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -254,6 +254,61 @@ pub fn spawn_tick(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
     })
 }
 
+/// The most retry passes a realm whose retries keep failing the same way sits out in a row:
+/// with passes a minute apart, it is still retried about every ten minutes, as the tick does.
+const RETRY_MOST_SKIPPED: u32 = 9;
+
+/// Per-realm back-off for the recovery retry. Each time a realm's retry fails with the same
+/// error as the time before, it sits out twice as many passes (1, 3, 7, then
+/// [`RETRY_MOST_SKIPPED`]), so a recovery stuck on, say, an unreachable signer doesn't take
+/// the configuration lock, and hold up every config op, every minute. Any other outcome
+/// ends the back-off.
+#[derive(Debug, Default)]
+pub struct RetryBackoff(HashMap<RealmId, Waiting>);
+
+#[derive(Debug)]
+struct Waiting {
+    why: String,
+    repeats: u32,
+    skip: u32,
+}
+
+impl RetryBackoff {
+    /// Whether this pass retries `id`; a realm sitting out uses up one pass.
+    fn due(&mut self, id: RealmId) -> bool {
+        match self.0.get_mut(&id) {
+            Some(w) if w.skip > 0 => {
+                w.skip = w.skip.saturating_sub(1);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    fn record(&mut self, id: RealmId, failed: Option<&str>) {
+        let Some(why) = failed else {
+            self.0.remove(&id);
+            return;
+        };
+        let repeats = match self.0.get(&id) {
+            Some(w) if w.why == why => w.repeats.saturating_add(1),
+            _ => 0,
+        };
+        let skip = 1u32
+            .checked_shl(repeats)
+            .map_or(RETRY_MOST_SKIPPED, |n| n.saturating_sub(1))
+            .min(RETRY_MOST_SKIPPED);
+        self.0.insert(
+            id,
+            Waiting {
+                why: why.to_owned(),
+                repeats,
+                skip,
+            },
+        );
+    }
+}
+
 /// Retries, every `every`, each realm's intent record older than a running op could leave,
 /// so an interrupted op is finished within about a minute rather than at the next tick.
 /// [`recover_realm`] takes the realm's lock, so it never races an op that is running.
@@ -266,15 +321,17 @@ pub fn spawn_recovery_retry(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
             every,
         );
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut backoff = RetryBackoff::default();
         loop {
             ticker.tick().await;
-            retry_stale_intents(&ctx).await;
+            retry_stale_intents(&ctx, &mut backoff).await;
         }
     })
 }
 
-/// One retry pass: realms whose record has stood for [`RECOVERY_RETRY_MIN_AGE`] or more.
-pub async fn retry_stale_intents(ctx: &Ctx) {
+/// One retry pass: realms whose record has stood for [`RECOVERY_RETRY_MIN_AGE`] or more and
+/// that `backoff` doesn't hold back.
+pub async fn retry_stale_intents(ctx: &Ctx, backoff: &mut RetryBackoff) {
     let dir = ctx.paths.witness_dir();
     let stale = ctx
         .pool
@@ -295,10 +352,41 @@ pub async fn retry_stale_intents(ctx: &Ctx) {
     match stale {
         Ok(ids) => {
             for id in ids {
+                if !backoff.due(id) {
+                    continue;
+                }
                 // Its own log says what happened; the tick reports it as well.
-                let _ = recover_realm(ctx, id).await;
+                let failed = match recover_realm(ctx, id).await {
+                    Some((_, Outcome::Unresolved(e))) => Some(e.message),
+                    _ => None,
+                };
+                backoff.record(id, failed.as_deref());
             }
         }
         Err(e) => eprintln!("admin: the open intents could not be listed: {}", e.message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn the_same_failure_sits_out_more_passes_and_any_other_outcome_ends_it() {
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let mut b = RetryBackoff::default();
+        let passes_until_due = |b: &mut RetryBackoff| (0..20).take_while(|_| !b.due(id)).count();
+        b.record(id, Some("signer unreachable"));
+        assert_eq!(passes_until_due(&mut b), 0);
+        for want in [1, 3, 7, 9, 9] {
+            b.record(id, Some("signer unreachable"));
+            assert_eq!(passes_until_due(&mut b), want);
+        }
+        b.record(id, Some("another failure"));
+        assert_eq!(passes_until_due(&mut b), 0);
+        b.record(id, Some("another failure"));
+        b.record(id, None);
+        assert_eq!(passes_until_due(&mut b), 0);
     }
 }

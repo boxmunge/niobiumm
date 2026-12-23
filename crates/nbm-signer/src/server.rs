@@ -194,9 +194,28 @@ impl Server {
         let mut shutdown = std::pin::pin!(shutdown);
         // Audit windows close on time even when no signature arrives to close them.
         let mut sweep = tokio::time::interval(Duration::from_secs(SWEEP_EVERY_SECS.unsigned_abs()));
+        // Held counts a signature deferred are written soon even when no signature follows.
+        let mut held = tokio::time::interval(crate::audit_held::WRITE_GAP);
+        held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut held_failing = false;
         loop {
             let accepted = tokio::select! {
                 () = &mut shutdown => break,
+                _ = held.tick() => {
+                    // Logged when it starts and stops failing, not on every tick.
+                    match lock(&state).audit.save_held() {
+                        Err(e) if !held_failing => {
+                            eprintln!("signer: audit: cannot write the held counts: {e}");
+                            held_failing = true;
+                        }
+                        Ok(()) if held_failing => {
+                            eprintln!("signer: audit: the held counts are written again");
+                            held_failing = false;
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
                 _ = sweep.tick() => {
                     let mut s = lock(&state);
                     let now = s.clock.now();

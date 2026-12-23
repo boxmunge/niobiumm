@@ -41,7 +41,7 @@ fn a_wal_with_frames_beside_a_put_back_store_is_refused() {
     let snap = tempfile::tempdir().unwrap();
     let snap_path = new_store(snap.path(), [2; 32]);
     fs::copy(&snap_path, &old_path).unwrap();
-    let e = refuse_foreign_wal(&old_path, Some([1; 32])).unwrap_err();
+    let e = refuse_foreign_wal(&old_path, &id(), Some([1; 32])).unwrap_err();
     assert!(
         matches!(&e, StoreError::Tampered(m) if m.contains("-wal")),
         "{e}"
@@ -49,8 +49,8 @@ fn a_wal_with_frames_beside_a_put_back_store_is_refused() {
     // Without the -wal the put-back is an ordinary restore.
     fs::remove_file(sidecar(&old_path, "-wal")).unwrap();
     let _ = fs::remove_file(sidecar(&old_path, "-shm"));
-    refuse_foreign_wal(&old_path, Some([1; 32])).unwrap();
-    assert_eq!(main_file_generation(&old_path).unwrap(), [2; 32]);
+    refuse_foreign_wal(&old_path, &id(), Some([1; 32])).unwrap();
+    assert_eq!(main_file_generation(&old_path, &id()).unwrap(), [2; 32]);
 }
 
 #[test]
@@ -65,8 +65,8 @@ fn a_store_that_crashed_after_a_new_generation_was_checkpointed_opens() {
     assert_eq!(wal_len(&path), 0);
     crash_with_frames(store);
     assert!(wal_len(&path) > 0);
-    assert_eq!(main_file_generation(&path).unwrap(), [3; 32]);
-    refuse_foreign_wal(&path, Some([3; 32])).unwrap();
+    assert_eq!(main_file_generation(&path, &id()).unwrap(), [3; 32]);
+    refuse_foreign_wal(&path, &id(), Some([3; 32])).unwrap();
     let reopened = open_store(&path, &id(), OpenMode::Admin).unwrap();
     let m = reopened.read_tx(meta::get).unwrap();
     assert_eq!((m.data_generation, m.journal_head.seq), ([3; 32], 1));
@@ -85,14 +85,67 @@ fn without_the_checkpoint_the_main_file_still_holds_the_old_generation() {
         .write_tx(|tx| meta::set_snapshot_identity(tx, [3; 32], None))
         .unwrap();
     std::mem::forget(store);
-    assert_eq!(main_file_generation(&path).unwrap(), [1; 32]);
+    assert_eq!(main_file_generation(&path, &id()).unwrap(), [1; 32]);
 }
 
 #[test]
 fn an_absent_or_empty_wal_holds_nothing() {
     let d = tempfile::tempdir().unwrap();
     let path = new_store(d.path(), [1; 32]);
-    refuse_foreign_wal(&path, None).unwrap();
+    refuse_foreign_wal(&path, &id(), None).unwrap();
     fs::write(sidecar(&path, "-wal"), b"").unwrap();
-    refuse_foreign_wal(&path, Some([9; 32])).unwrap();
+    refuse_foreign_wal(&path, &id(), Some([9; 32])).unwrap();
+}
+
+/// Overwrites every page after the first, where the tables live, as a read torn by a
+/// concurrent checkpoint could see them.
+fn tear_pages(path: &Path) {
+    let mut bytes = fs::read(path).unwrap();
+    bytes.iter_mut().skip(4096).for_each(|b| *b = 0xA5);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn an_unreadable_main_file_is_a_read_error_not_a_mismatch() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    tear_pages(&path);
+    let e = main_file_generation(&path, &id()).unwrap_err();
+    assert!(
+        matches!(e, StoreError::Sqlite { .. } | StoreError::Io { .. }),
+        "{e}"
+    );
+    fs::write(sidecar(&path, "-wal"), b"frames").unwrap();
+    let e = refuse_foreign_wal(&path, &id(), Some([1; 32])).unwrap_err();
+    assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
+}
+
+#[test]
+fn a_main_file_generation_of_the_wrong_length_is_a_mismatch() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        "PRAGMA ignore_check_constraints = ON; UPDATE meta SET data_generation = x'0102';",
+    )
+    .unwrap();
+    drop(c);
+    let e = main_file_generation(&path, &id()).unwrap_err();
+    assert!(matches!(e, StoreError::Tampered(_)), "{e}");
+}
+
+#[test]
+fn the_main_file_is_read_with_views_off_and_its_schema_checked() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch(
+        "ALTER TABLE meta RENAME TO meta_old; \
+         CREATE VIEW meta AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) \
+         SELECT zeroblob(32) AS data_generation FROM n;",
+    )
+    .unwrap();
+    drop(c);
+    let e = main_file_generation(&path, &id()).unwrap_err();
+    assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
 }

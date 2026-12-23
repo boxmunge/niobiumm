@@ -291,7 +291,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         .await;
     unknown.extend(audit);
     if starting {
-        unknown.push(crate::startup::warning());
+        unknown.push(crate::startup::warning(ctx.starting.failed().as_deref()));
     }
     json!({
         "version": env!("CARGO_PKG_VERSION"), "contract": 2, "store_schema": STORE_SCHEMA,

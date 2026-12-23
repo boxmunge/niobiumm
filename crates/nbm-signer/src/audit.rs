@@ -183,7 +183,9 @@ impl AuditLog {
     }
 
     /// Records one signature made at `now`. An error means the signature must not be released.
-    /// A signature that is not written as a line is in the held file before this returns.
+    /// A signature that is not written as a line is in the held file before this returns,
+    /// unless its key is already there; then it is written within
+    /// [`crate::audit_held::WRITE_GAP`].
     ///
     /// # Errors
     /// A write failure. A full budget is never an error.
@@ -351,6 +353,16 @@ impl AuditLog {
         self.held.save(true)?;
         self.last_sweep = now;
         Ok(())
+    }
+
+    /// Writes the held file if a change to it is due (see [`crate::audit_held`]). The server
+    /// calls this every [`crate::audit_held::WRITE_GAP`], so a deferred change waits no
+    /// longer than that when no further signature arrives.
+    ///
+    /// # Errors
+    /// A write failure; the change is written by the next save.
+    pub fn save_held(&mut self) -> io::Result<()> {
+        self.held.save(false)
     }
 
     /// Writes out every open window, for a signer that is stopping. A count that can't be

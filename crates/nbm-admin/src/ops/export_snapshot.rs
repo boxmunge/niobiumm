@@ -197,21 +197,16 @@ fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
         ));
     }
     let to_nbm = store_err(&j.slug);
+    let witness = read_gen(&j.paths.witness_dir(), &j.id).ok().flatten();
+    // Refused before anything changes the store: a store not in WAL mode is read as it is.
+    let unconverted = nbm_store::to_wal::meta_unless_wal(&path, &j.id).map_err(&to_nbm)?;
+    if let Some(m) = unconverted {
+        refuse_witnessed(j, witness, m.data_generation)?;
+    }
     crate::to_wal::ensure_wal(&j.paths, &j.id, &to_nbm)?;
     let store = open_store(&path, &j.id, OpenMode::Admin).map_err(&to_nbm)?;
-    let gen = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation));
-    let witness = read_gen(&j.paths.witness_dir(), &j.id).ok().flatten();
-    if witness.is_some() && witness == gen.as_ref().ok().copied() {
-        eprintln!(
-            "admin: export.snapshot of {}: the store carries the witness generation but reads as awaiting finalise; no copy was made",
-            j.slug
-        );
-        return Err(NbmError::new(
-            ErrorCode::RealmNotReady,
-            Some("/args/realm".into()),
-            format!("Realm {} reads as awaiting finalise although its store was not put back, so a backup of it would attest nothing.", j.slug),
-            "Check health and admin's log for this realm; take the backup once it is ready, or restore a snapshot and run restore.finalise.",
-        ));
+    if let Ok(gen) = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation)) {
+        refuse_witnessed(j, witness, gen)?;
     }
     let copy = write_snapshot(&store, &j.tmp, j.generation, None).map_err(&to_nbm)?;
     let nothing = Head {
@@ -219,6 +214,23 @@ fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
         hash: ZERO_HASH,
     };
     Ok((nothing, None, copy))
+}
+
+/// Refuses a copy of a store that carries the witness generation (see [`awaiting_copy`]).
+fn refuse_witnessed(j: &Job, witness: Option<[u8; 32]>, gen: [u8; 32]) -> Result<(), NbmError> {
+    if witness != Some(gen) {
+        return Ok(());
+    }
+    eprintln!(
+        "admin: export.snapshot of {}: the store carries the witness generation but reads as awaiting finalise; no copy was made",
+        j.slug
+    );
+    Err(NbmError::new(
+        ErrorCode::RealmNotReady,
+        Some("/args/realm".into()),
+        format!("Realm {} reads as awaiting finalise although its store was not put back, so a backup of it would attest nothing.", j.slug),
+        "Check health and admin's log for this realm; take the backup once it is ready, or restore a snapshot and run restore.finalise.",
+    ))
 }
 
 /// Hashes and publishes the copy; the temp file is removed on every outcome. A sync
@@ -231,4 +243,43 @@ fn finish(s: &Staged) -> Result<([u8; 32], u64), NbmError> {
     let d = digested?;
     publish(s)?;
     Ok(d)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    use super::*;
+
+    /// A store not in WAL mode that carries the witness generation is refused before it is
+    /// put in WAL mode: the file stays as it was.
+    #[test]
+    fn a_witnessed_store_not_in_wal_mode_is_refused_unchanged() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::new(std::fs::canonicalize(d.path()).unwrap());
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let private = tempfile::tempdir_in(d.path()).unwrap();
+        let built = std::fs::canonicalize(private.path())
+            .unwrap()
+            .join("s.sqlite");
+        nbm_store::create_store(&built, &id, [7; 32]).unwrap();
+        std::fs::create_dir_all(paths.stores_dir()).unwrap();
+        std::fs::rename(&built, paths.store(&id)).unwrap();
+        nbm_testkit::seed::to_delete_mode(&paths.store(&id));
+        std::fs::create_dir_all(paths.witness_dir()).unwrap();
+        nbm_store::witness::write_gen(&paths.witness_dir(), &id, [7; 32]).unwrap();
+        let before = std::fs::read(paths.store(&id)).unwrap();
+        let job = Job {
+            tmp: d.path().join("tmp.sqlite"),
+            paths: paths.clone(),
+            slug: "shop".into(),
+            id,
+            generation: [1; 32],
+            clock: Arc::new(nbm_types::SystemClock),
+            actor: "test".into(),
+            args: json!({}),
+        };
+        let e = awaiting_copy(&job).err().unwrap();
+        assert_eq!(e.code, ErrorCode::RealmNotReady, "{}", e.message);
+        assert_eq!(std::fs::read(paths.store(&id)).unwrap(), before);
+    }
 }

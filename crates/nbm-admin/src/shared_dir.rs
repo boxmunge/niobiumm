@@ -169,6 +169,40 @@ impl SharedDir {
         Ok(std::fs::File::from(fd))
     }
 
+    /// Opens the regular file `name` for reading and writing, creating it at `mode` when it
+    /// isn't there; never follows it. Returns the file and whether this call created it.
+    ///
+    /// # Errors
+    /// When it is a symbolic link or not a regular file, or can't be opened or created.
+    pub fn open_or_create_file(
+        &self,
+        name: &CStr,
+        mode: rfs::RawMode,
+    ) -> io::Result<(std::fs::File, bool)> {
+        let base = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let (fd, created) = match rfs::openat(&self.fd, name, base, Mode::empty()) {
+            Ok(fd) => (fd, false),
+            Err(Errno::NOENT) => {
+                let fd = rfs::openat(
+                    &self.fd,
+                    name,
+                    base | OFlags::CREATE | OFlags::EXCL,
+                    Mode::from_raw_mode(mode),
+                )?;
+                rfs::fchmod(&fd, Mode::from_raw_mode(mode))?;
+                (fd, true)
+            }
+            Err(e) => return Err(io::Error::from(e)),
+        };
+        if rfs::FileType::from_raw_mode(rfs::fstat(&fd)?.st_mode) != rfs::FileType::RegularFile {
+            return Err(problem(
+                &self.path.join(name.to_string_lossy().as_ref()),
+                "is not a regular file",
+            ));
+        }
+        Ok((std::fs::File::from(fd), created))
+    }
+
     /// Opens the entry `name` for reading without following it or blocking on it; `None`
     /// when it isn't there.
     ///

@@ -5,6 +5,7 @@ use crate::locks::RealmLocks;
 use crate::ops::dispatch;
 use crate::paths::Paths;
 use crate::recover::RecoveryReport;
+use crate::shared_dir::SharedDir;
 use crate::{fault_point, AdminConfig};
 use nbm_store::Pool;
 use nbm_types::{Clock, ErrorCode, NbmError, SystemClock};
@@ -143,10 +144,14 @@ fn ensure_stores_dir(paths: &Paths) -> Result<(), NbmError> {
     }
 }
 
-/// Creates `dir` at mode 2770 in the shared group.
+/// Creates `dir` at mode 2770 in the shared group. The group and mode are set through a
+/// handle opened without following a link (see [`SharedDir::create`]).
 fn create_shared_dir(dir: &std::path::Path) -> Result<(), NbmError> {
-    std::fs::create_dir_all(dir).map_err(|e| io_fail("cannot create", dir, &e))?;
-    match std::os::unix::fs::chown(dir, None, Some(SHARED_GID)) {
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| io_fail("cannot create", parent, &e))?;
+    }
+    let d = SharedDir::create(dir).map_err(|e| io_fail("cannot create", dir, &e))?;
+    match d.set_group(SHARED_GID) {
         Ok(()) => {}
         // Tests do not run in the shared group; production must.
         #[cfg(feature = "test-hooks")]
@@ -165,7 +170,7 @@ fn create_shared_dir(dir: &std::path::Path) -> Result<(), NbmError> {
         }
     }
     // Set explicitly: mkdir's mode is cut by the umask and may drop the setgid bit.
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o2770))
+    d.set_mode(0o2770)
         .map_err(|e| io_fail("cannot chmod", dir, &e))
 }
 
@@ -410,5 +415,34 @@ async fn connection(ctx: Arc<Ctx>, stream: UnixStream, idle: Duration) {
         if !write_line(&mut write, &body).await {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_shared_dir_replaced_by_a_symlink_is_refused_and_its_target_left_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        let other = p.join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&other, p.join("shared")).unwrap();
+        assert!(create_shared_dir(&p.join("shared")).is_err());
+        let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700);
+    }
+
+    #[test]
+    fn a_shared_dir_is_created_at_2770() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(d.path()).unwrap().join("a/shared");
+        create_shared_dir(&dir).unwrap();
+        let m = std::fs::symlink_metadata(&dir).unwrap();
+        assert!(m.is_dir());
+        assert_eq!(m.permissions().mode() & 0o7777, 0o2770);
     }
 }

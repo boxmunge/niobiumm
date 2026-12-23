@@ -71,6 +71,36 @@ impl SharedDir {
         }))
     }
 
+    /// Creates the directory `path` if nothing is there (its parent must exist), then opens
+    /// it as [`SharedDir::open`] does. A symbolic link or another user's directory put in
+    /// its place is refused, never followed.
+    ///
+    /// # Errors
+    /// As [`SharedDir::open`], or when the directory can't be created.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        match rfs::mkdir(path, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+        Self::open(path)?.ok_or_else(|| problem(path, "was removed as it was created"))
+    }
+
+    /// Sets the directory's group through the handle.
+    ///
+    /// # Errors
+    /// When the group can't be set.
+    pub fn set_group(&self, gid: u32) -> io::Result<()> {
+        Ok(rfs::fchown(&self.fd, None, Some(rfs::Gid::from_raw(gid)))?)
+    }
+
+    /// Sets the directory's mode through the handle.
+    ///
+    /// # Errors
+    /// When the mode can't be set.
+    pub fn set_mode(&self, mode: rfs::RawMode) -> io::Result<()> {
+        Ok(rfs::fchmod(&self.fd, Mode::from_raw_mode(mode))?)
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -82,6 +112,18 @@ impl SharedDir {
     /// When the directory can't be read.
     pub fn list(&self, max: usize) -> io::Result<Listing> {
         list(self.fd.as_fd(), max)
+    }
+
+    /// Whether an entry `name` is there, whatever it is (never followed).
+    ///
+    /// # Errors
+    /// When it can't be looked up.
+    pub fn contains(&self, name: &CStr) -> io::Result<bool> {
+        match rfs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(io::Error::from(e)),
+        }
     }
 
     /// Removes the entry `name` whatever it is, never following it: a directory is

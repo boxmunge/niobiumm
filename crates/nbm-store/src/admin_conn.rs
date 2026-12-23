@@ -9,7 +9,9 @@
 //!   memory;
 //! - no value read may be over [`ADMIN_LENGTH_LIMIT`];
 //! - no statement may run for longer than [`ADMIN_STATEMENT_LIMIT`]: past it, SQLite stops the
-//!   statement and the caller gets an error naming the limit.
+//!   statement and the caller gets an error naming the limit. A bare `COUNT(*)` of a whole
+//!   table runs as one step the deadline check never sees, so admin counts rows with
+//!   `count(rowid)`, which steps through the table.
 use crate::error::StoreError;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -173,5 +175,51 @@ mod tests {
             |r| r.get(0),
         );
         assert!(r.is_err());
+    }
+
+    fn opcodes(c: &Connection, sql: &str) -> Vec<String> {
+        let mut stmt = c.prepare(&format!("EXPLAIN {sql}")).unwrap();
+        let ops = stmt.query_map([], |r| r.get::<_, String>(1)).unwrap();
+        ops.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn counting_by_rowid_steps_through_the_table() {
+        let c = configured(ADMIN_STATEMENT_LIMIT);
+        c.execute_batch("CREATE TABLE t (x INTEGER);").unwrap();
+        assert!(opcodes(&c, "SELECT COUNT(*) FROM t").contains(&"Count".to_owned()));
+        let by_rowid = opcodes(&c, "SELECT count(rowid) FROM t");
+        assert!(!by_rowid.contains(&"Count".to_owned()), "{by_rowid:?}");
+        assert!(by_rowid.contains(&"Next".to_owned()), "{by_rowid:?}");
+    }
+
+    /// No store read counts a whole table with a bare `COUNT(*)` (see the module doc).
+    #[test]
+    fn no_store_read_counts_a_whole_table_in_one_step() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "admin_conn.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap().to_lowercase();
+            for (at, _) in text.match_indices("count(*) from ") {
+                let rest = &text[at + "count(*) from ".len()..];
+                let table_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                    .unwrap_or(rest.len());
+                // A `\` ends a line inside a Rust string; the SQL goes on after it.
+                let next = rest[table_end..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '\\')
+                    .chars()
+                    .next();
+                assert!(
+                    !matches!(next, Some('"' | ')' | ',')),
+                    "{name}: a bare count of a whole table: {}",
+                    &rest[..table_end]
+                );
+            }
+        }
     }
 }

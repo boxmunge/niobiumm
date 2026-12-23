@@ -226,7 +226,7 @@ pub fn no_longer_active(tx: &Transaction) -> Result<u64, StoreError> {
 /// The number of credential rows.
 pub fn credential_count(tx: &Transaction) -> Result<u64, StoreError> {
     let n: i64 = tx
-        .query_row("SELECT COUNT(*) FROM credentials", [], |r| r.get(0))
+        .query_row("SELECT count(rowid) FROM credentials", [], |r| r.get(0))
         .map_err(|e| sq(tx, e))?;
     u64::try_from(n).map_err(|_| StoreError::Tampered("negative credential count".into()))
 }

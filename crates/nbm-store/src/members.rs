@@ -302,7 +302,7 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
 pub fn listing_size(tx: &Transaction, now: i64) -> Result<u64, StoreError> {
     let n: i64 = tx
         .query_row(
-            "SELECT (SELECT COUNT(*) FROM users) + (SELECT COUNT(*) FROM invites \
+            "SELECT (SELECT count(rowid) FROM users) + (SELECT COUNT(*) FROM invites \
              WHERE consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?1 \
              AND client_id IS NULL)",
             [now],

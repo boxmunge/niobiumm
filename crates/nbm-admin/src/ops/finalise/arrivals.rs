@@ -76,6 +76,6 @@ pub(super) fn counts(tx: &Transaction) -> Result<(u64, u64), StoreError> {
         let id: Vec<u8> = row.get(0).map_err(|e| sq(tx, e))?;
         removed(tx, &id)?;
     }
-    let passkeys = count(tx, "SELECT COUNT(*) FROM temp.replay_added")?;
+    let passkeys = count(tx, "SELECT count(rowid) FROM temp.replay_added")?;
     Ok((users, passkeys))
 }

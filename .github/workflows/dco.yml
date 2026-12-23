@@ -15,4 +15,9 @@ jobs:
         with:
           fetch-depth: 0 # the base and the head
       - run: sh scripts/tests/test-check-dco.sh
-      - run: sh scripts/check-dco.sh "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - run: sh scripts/check-dco.sh "$BASE" "$HEAD" "$PR_LOGIN" "$PR_TYPE"
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_TYPE: ${{ github.event.pull_request.user.type }}

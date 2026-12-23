@@ -27,13 +27,16 @@ git commit -q --allow-empty -m "someone else's sign-off" -m "Signed-off-by: Othe
 sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "sign-off by another person fails" || bad "sign-off by another person fails"
 git reset -q --hard HEAD~1
 git commit -q --allow-empty -m "bot" --author="dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
-sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1 && ok "the configured bot identity is exempt" || bad "the configured bot identity is exempt"
+sh scripts/check-dco.sh "$base" HEAD 'dependabot[bot]' Bot >/dev/null 2>&1 && ok "the configured bot identity is exempt in a pull request opened by the bot" || bad "the configured bot identity is exempt in a pull request opened by the bot"
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "without pull request context the bot identity is not exempt" || bad "without pull request context the bot identity is not exempt"
+sh scripts/check-dco.sh "$base" HEAD someone User >/dev/null 2>&1; [ "$?" = 1 ] && ok "the bot identity in a pull request opened by a person fails" || bad "the bot identity in a pull request opened by a person fails"
+sh scripts/check-dco.sh "$base" HEAD 'dependabot[bot]' User >/dev/null 2>&1; [ "$?" = 1 ] && ok "the bot login with a non-Bot type fails" || bad "the bot login with a non-Bot type fails"
 git reset -q --hard HEAD~1
 git commit -q --allow-empty -m "lookalike" --author="other[bot] <other@example.com>"
-sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "a [bot] name that is not the configured identity fails" || bad "a [bot] name that is not the configured identity fails"
+sh scripts/check-dco.sh "$base" HEAD 'dependabot[bot]' Bot >/dev/null 2>&1; [ "$?" = 1 ] && ok "a [bot] name that is not the configured identity fails" || bad "a [bot] name that is not the configured identity fails"
 git reset -q --hard HEAD~1
 git commit -q --allow-empty -m "lookalike email" --author="dependabot[bot] <other@example.com>"
-sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "the bot name with another email fails" || bad "the bot name with another email fails"
+sh scripts/check-dco.sh "$base" HEAD 'dependabot[bot]' Bot >/dev/null 2>&1; [ "$?" = 1 ] && ok "the bot name with another email fails" || bad "the bot name with another email fails"
 git reset -q --hard HEAD~1
 git checkout -q -b side
 git commit -q --allow-empty -m "side work" -s

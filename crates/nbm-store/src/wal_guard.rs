@@ -12,15 +12,41 @@ use crate::meta::{self, Meta};
 use crate::open::{classify, sidecar, verify, Store};
 use crate::place::check_private_parent;
 use nbm_types::RealmId;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::fs::File;
 use std::path::Path;
 
-/// The `data_generation` in the main file alone, ignoring any `-wal` (`immutable=1`).
+/// The `data_generation` in the main file alone, ignoring any `-wal` (`immutable=1`), read
+/// with admin's connection settings (views off, length limit, statement deadline) after the
+/// schema check. The read takes no lock, so it can see a page `front` is checkpointing: only
+/// a definite answer (a generation, or a `meta` row whose generation isn't 32 bytes) is
+/// returned as such, and any other failure is retried once and then returned as a read
+/// error, never as `Tampered`.
 ///
 /// # Errors
-/// `Tampered` when the file is not a store whose `meta` can be read; `Sqlite` otherwise.
-pub fn main_file_generation(path: &Path) -> Result<[u8; 32], StoreError> {
+/// `Tampered` when `meta`'s generation isn't 32 bytes; `Sqlite` or `Io` when the main file
+/// could not be read.
+pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
+    match read_main_generation(path, realm_id) {
+        Err(e) if !matches!(e, StoreError::Tampered(_)) => read_main_generation(path, realm_id),
+        r => r,
+    }
+}
+
+/// How a failed unlocked read is reported: not as a finding about the store.
+fn unreadable(path: &Path, e: StoreError) -> StoreError {
+    match explain_interrupt(path, e) {
+        StoreError::Tampered(why) => StoreError::io(
+            path,
+            std::io::Error::other(format!(
+                "its main file could not be read consistently ({why}); it is read again on the next inspection"
+            )),
+        ),
+        e => e,
+    }
+}
+
+fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     let mut uri = String::from("file:");
     for c in path.to_string_lossy().chars() {
         match c {
@@ -35,18 +61,31 @@ pub fn main_file_generation(path: &Path) -> Result<[u8; 32], StoreError> {
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(&uri, flags).map_err(|e| StoreError::Sqlite {
+    let mut conn = Connection::open_with_flags(&uri, flags).map_err(|e| StoreError::Sqlite {
         path: path.to_path_buf(),
         source: e,
     })?;
-    let gen: Vec<u8> = conn
-        .query_row("SELECT data_generation FROM meta", [], |r| r.get(0))
-        .map_err(|_| {
-            StoreError::Tampered(format!(
-                "{}: its main file holds no readable generation",
-                path.display()
-            ))
-        })?;
+    configure_admin_conn(&mut conn)?;
+    let read = (|| {
+        let err = |e| StoreError::sqlite(&conn, e);
+        let tx = conn.unchecked_transaction().map_err(err)?;
+        verify(&tx, &realm_id.to_string(), &[])?;
+        // `verify` saw exactly one row; a generation that isn't a 32-byte blob reads as none.
+        tx.query_row(
+            "SELECT data_generation FROM meta \
+             WHERE typeof(data_generation) = 'blob' AND length(data_generation) = 32 LIMIT 1",
+            [],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .optional()
+        .map_err(err)
+    })();
+    let gen = read.map_err(|e| unreadable(path, e))?.ok_or_else(|| {
+        StoreError::Tampered(format!(
+            "{}: its main file holds a malformed generation",
+            path.display()
+        ))
+    })?;
     gen.try_into().map_err(|_| {
         StoreError::Tampered(format!(
             "{}: its main file holds a malformed generation",
@@ -59,8 +98,13 @@ pub fn main_file_generation(path: &Path) -> Result<[u8; 32], StoreError> {
 /// (`None`: there is no witness generation). An absent or empty `-wal` holds nothing.
 ///
 /// # Errors
-/// `Tampered` naming the `-wal`; `Io` when it can't be inspected.
-pub fn refuse_foreign_wal(path: &Path, witness_gen: Option<[u8; 32]>) -> Result<(), StoreError> {
+/// `Tampered` naming the `-wal`; `Sqlite` or `Io` when it can't be inspected (read again on
+/// the next inspection).
+pub fn refuse_foreign_wal(
+    path: &Path,
+    realm_id: &RealmId,
+    witness_gen: Option<[u8; 32]>,
+) -> Result<(), StoreError> {
     let wal = sidecar(path, "-wal");
     match std::fs::symlink_metadata(&wal) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -68,7 +112,7 @@ pub fn refuse_foreign_wal(path: &Path, witness_gen: Option<[u8; 32]>) -> Result<
         Ok(m) if m.file_type().is_file() && m.len() == 0 => return Ok(()),
         Ok(_) => {}
     }
-    match main_file_generation(path) {
+    match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),
         Ok(_) | Err(StoreError::Tampered(_)) => Err(StoreError::Tampered(format!(
             "{} holds changes that don't belong to this store (its main file doesn't carry the generation the witness recorded); it was left as it is",

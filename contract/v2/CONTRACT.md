@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.3. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.4. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -71,6 +71,13 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing. While the realm's journal is held (free space low, over quota, or a full outbox), revoking a live access token revokes its whole refresh family instead, which RFC 7009 allows. `front` also drops a request body that, after a 2-second grace, arrives slower than 1 KiB/s on average.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 - §6.1: `restore.finalise` may take up to 30 seconds, as `export.snapshot` may, and the client timeout for it is 45 seconds. `restore.finalise` holds the instance configuration lock for its whole run, so `realm.apply`, `realm.tombstone`, realm creation and the finalise of other realms queue behind it; reads and other realms' member ops do not.
+
+## Changes in 2.4
+
+Contract 2.4 adds to 2.3 and removes no field or shape.
+
+- §3.3, §7: `front` refuses a request head (request line and every header, the proxy's own included) over 32 KiB with `431` and logs `head_too_large`. A browser sends every cookie it holds for a host, including cookies another host under the same parent domain set with a `Domain` attribute, so such cookies can push its requests to the auth host and to gated hosts over that size. The control plane should forward to `front`, on `/r/*`, `/__boxmunge/gate/*` and the `forward_auth` subrequest, only the `Cookie` pairs whose names start with `__Host-nbm-` or `__Host-bm-gate`; every cookie `front` reads has one of those prefixes, and a `__Host-` cookie can only be set by its own host. An auth host on a registrable domain of its own, shared with no member app, avoids the case too.
+- §3.3: `front` keeps each client address (the `X-Forwarded-For` address; for IPv6 its `/56` prefix) to a share of its capacity: at most 16 requests at once, 16 more waiting up to 2 seconds, and 1 MiB of answers waiting to be written. Over its share an address gets `503` with `Retry-After: 1`, `temporarily_unavailable` on the token, revocation, enrolment and userinfo endpoints. An answer the peer stops reading closes its connection after at most 30 seconds, and idle kept-alive connections are closed when `front` has no connection place left. A proxy that reuses its upstream connections needs no change.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

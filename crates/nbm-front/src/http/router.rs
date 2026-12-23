@@ -2,9 +2,11 @@
 //! page for everything else.
 //!
 //! Layer order, outermost first, is load-bearing: `request_id` → `headers` → `proxy_token` →
-//! `token::shape_refusals` → `body_limit` → `admission` → `client_ip`. Admission sits inside
-//! the body cap so a body still arriving holds no place among the requests being served. `X-Forwarded-For` is trusted only
-//! because the proxy-token layer runs outside the client-IP layer; the security headers and the
+//! `token::shape_refusals` → `source_share` → `body_limit` → `admission` → `client_ip`.
+//! Admission sits inside the body cap so a body still arriving holds no place among the
+//! requests being served, and the source share sits outside both so one address cannot hold
+//! all of either. `X-Forwarded-For` is trusted only because the proxy-token layer runs outside
+//! the source-share and client-IP layers; the security headers and the
 //! access line cover every refusal because those two layers run outside everything else.
 //!
 //! Rules for the endpoints added to the realm and gate trees:
@@ -27,7 +29,7 @@ use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::http::{brand, gate_host, realm};
 use crate::mw::request_id::RouteLabel;
-use crate::mw::{admission, body_limit, client_ip, headers, proxy_token, request_id};
+use crate::mw::{admission, body_limit, client_ip, headers, proxy_token, request_id, source_share};
 use crate::pages::{rejections, respond, Page, PageCtx};
 use crate::{account, admin, ceremony, gate, oidc};
 use axum::extract::{MatchedPath, Request, State};
@@ -128,6 +130,7 @@ fn assemble(state: AppState, realm_routes: Router<AppState>) -> Router {
         .layer(client_ip::layer(log.clone(), gate::misconfigured))
         .layer(admission::layer())
         .layer(body_limit::layer())
+        .layer(source_share::layer(log.clone()))
         // Outside the body cap, so `/token` answers even its `413` in the RFC 6749 shape.
         .layer(from_fn_with_state(log.clone(), oidc::token::shape_refusals))
         .layer(proxy_token::layer(state.proxy_token().clone()))

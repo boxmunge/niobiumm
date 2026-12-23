@@ -52,7 +52,7 @@ fn single<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
 }
 
 /// Exactly one address, no list, no port; IPv4-mapped IPv6 becomes IPv4.
-fn parse_forwarded_for(h: &HeaderMap) -> Option<IpAddr> {
+pub(crate) fn parse_forwarded_for(h: &HeaderMap) -> Option<IpAddr> {
     let v = single(h, "x-forwarded-for")?.trim();
     if v.contains(',') {
         return None;

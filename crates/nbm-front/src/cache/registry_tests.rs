@@ -154,3 +154,27 @@ fn registry_read_fault_is_not_kept() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     assert_eq!(cache.get().unwrap().slugs.len(), 1);
 }
+
+#[test]
+fn a_read_fault_serves_the_last_registry_loaded() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_r, paths, cache) = setup();
+    let dir = paths.config_dir();
+    let one = [sample_config(REALM_A, "shop", "a.example.com", &[])];
+    write_registry(&dir, &Registry::build(&one, &[]).unwrap()).unwrap();
+    assert_eq!(cache.get().unwrap().slugs.len(), 1);
+    let two = [
+        one[0].clone(),
+        sample_config(REALM_B, "blog", "b.example.com", &[]),
+    ];
+    write_registry(&dir, &Registry::build(&two, &[]).unwrap()).unwrap();
+    let file = dir.join("registry.json");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&file).is_ok() {
+        // Running with the power to read any file: the fault cannot be made here.
+        return;
+    }
+    assert_eq!(cache.get().unwrap().slugs.len(), 1);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(cache.get().unwrap().slugs.len(), 2);
+}

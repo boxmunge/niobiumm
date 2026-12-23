@@ -211,6 +211,24 @@ async fn enrolment_token_is_accepted_by_one_authorize_request_only() {
     start(&mut b).await;
 }
 
+/// A request that fails before its transaction is sealed leaves the token usable.
+#[tokio::test]
+async fn enrolment_token_survives_an_authorize_request_that_fails() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    // A session cookie sends the request to the store, which cannot read sessions now.
+    b.set_cookie("__Host-nbm-s-shop", &"A".repeat(43));
+    front.sql("ALTER TABLE sessions RENAME TO sessions_away");
+    let (s, _) = authorize(&mut b, &client, CB, &token, "a").await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    front.sql("ALTER TABLE sessions_away RENAME TO sessions");
+    let (s, _) = authorize(&mut b, &client, CB, &token, "a").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
 #[tokio::test]
 async fn enrolment_page_without_transaction_is_expired() {
     let front = Front::new();

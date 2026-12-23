@@ -7,8 +7,11 @@
 //!   [`MAX_HEAD`]: 8 MiB. A connection over the cap is closed as soon as it is accepted.
 //! - [`HEAD_TIMEOUT`] to send a request head, which is also how long a kept-alive
 //!   connection may sit idle between requests.
-//! - [`MAX_IN_FLIGHT`] requests served at once (`mw::admission`), each with a body of at most
-//!   64 KiB that must arrive within [`BODY_TIMEOUT`] (`mw::body_limit`): 8 MiB.
+//! - [`BODY_PLACES`] requests with a body at once (`mw::body_limit`), each body at most
+//!   64 KiB, arriving within [`BODY_TIMEOUT`] and held until its response: 8 MiB. Bodies are
+//!   read before admission, so a body sent slowly holds a body place, not a handler's.
+//! - [`MAX_IN_FLIGHT`] requests served at once (`mw::admission`), each for at most
+//!   [`HANDLER_TIMEOUT`].
 //!
 //! No thread is added: every connection is a task on the two runtime workers.
 use crate::log::{Level, Line, Logger};
@@ -36,13 +39,18 @@ pub const MAX_HEAD: usize = 32 * 1024;
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a request body may take to arrive once its head has been read. Answered `408`.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most requests with a body read or held at once; the rest wait up to
+/// [`IN_FLIGHT_WAIT`], then get `503`.
+pub const BODY_PLACES: usize = 128;
+/// How long a request may be served once admitted. Answered `503` with `Retry-After`.
+pub const HANDLER_TIMEOUT: Duration = Duration::from_secs(15);
 /// The most front holds outside SQLite under these bounds, in bytes: every connection's head
 /// buffer, every in-flight body, and the in-memory rate counts. `niobiumm` checks it against
 /// the container's memory limit.
 // Small constants only; an overflow would be a build error.
 #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
 pub const BOUNDED_BYTES: u64 = (MAX_CONNECTIONS * MAX_HEAD
-    + MAX_IN_FLIGHT * crate::mw::body_limit::MAX_BODY) as u64
+    + BODY_PLACES * crate::mw::body_limit::MAX_BODY) as u64
     + crate::rate_table::MAX_COUNTS_BYTES;
 /// The pause after a failed `accept` (out of descriptors, say), so the loop does not spin.
 const ACCEPT_PAUSE: Duration = Duration::from_millis(100);

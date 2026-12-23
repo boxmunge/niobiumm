@@ -101,20 +101,6 @@ async fn authorize(
         Ok(r) => r,
         Err(r) => return refuse(&realm, &ctx, r),
     };
-    // Resolved once and not consumed: the token is detached from the enrolment, which the
-    // transaction carries by id, so the page that follows can be reloaded but the request
-    // URL can't be replayed.
-    let enrolment = match req.enrolment.as_deref() {
-        None => None,
-        Some(token) => match enrolment::resolve(&realm, req.client, token).await {
-            Ok(Some(id)) => Some(id),
-            Ok(None) => {
-                let state = req.state.as_deref();
-                return enrolment::refused(&realm, &ctx, &req.redirect_uri, state);
-            }
-            Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
-        },
-    };
     let live = match session::current(&realm, &headers).await {
         Ok(s) => s,
         Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
@@ -156,6 +142,21 @@ async fn authorize(
     {
         return resp;
     }
+    // Resolved once and not consumed: the token is detached from the enrolment, which the
+    // transaction carries by id, so the page that follows can be reloaded but the request
+    // URL can't be replayed. Detached last, after every read that could still fail, so a
+    // request answered with an error leaves the token usable.
+    let enrolment = match req.enrolment.as_deref() {
+        None => None,
+        Some(token) => match enrolment::resolve(&realm, req.client, token).await {
+            Ok(Some(id)) => Some(id),
+            Ok(None) => {
+                let state = req.state.as_deref();
+                return enrolment::refused(&realm, &ctx, &req.redirect_uri, state);
+            }
+            Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
+        },
+    };
     let min_auth = live
         .as_ref()
         .filter(|_| fresh)

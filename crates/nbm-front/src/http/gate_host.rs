@@ -16,7 +16,7 @@ use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::Response;
-use nbm_store::{RealmConfig, RegistryState};
+use nbm_store::{RealmConfig, Registry, RegistryState};
 use nbm_types::{Host, RealmId, RealmSlug};
 use std::sync::Arc;
 
@@ -76,27 +76,15 @@ pub async fn resolve(
         return Err(Unresolved::UnknownHost);
     };
     // A host is one realm's gate host and nothing else: any other claim on it (an auth host,
-    // or another realm's configuration listing it) is ambiguous, and an ambiguous host is refused.
-    let claimed_elsewhere = registry.slugs.values().any(|e| &e.auth_host == host)
-        || registry
-            .slugs
-            .values()
-            .filter(|e| e.realm_id != realm_id)
-            .any(|e| {
-                state
-                    .configs()
-                    .get(&e.realm_id)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|c| c.gate_routes.iter().any(|r| &r.host == host))
-            });
-    if claimed_elsewhere {
+    // or another realm's configuration listing it) is ambiguous, and an ambiguous host is
+    // refused. So is a host while another realm's configuration cannot be read: it may list it.
+    if let Some(why) = claimed_elsewhere(state, &registry, host, realm_id) {
         state.logger().emit_coalesced(
             &format!("gate_host_ambiguous {host}"),
             line(
                 Level::Error,
                 "registry_disagrees",
-                format!("the gate host {host} is claimed by more than one realm or is an auth host; it answers 503 until admin rewrites the registry"),
+                format!("the gate host {host} {why}; it answers 503 until admin rewrites the registry or the configuration can be read"),
             ),
         );
         return Err(Unresolved::Unavailable);
@@ -192,6 +180,34 @@ pub async fn resolve(
         state: realm_state,
         realm,
     })
+}
+
+/// Why `host`, which the registry gives to `owner`, may belong elsewhere; `None` when nothing
+/// else claims it.
+fn claimed_elsewhere(
+    state: &AppState,
+    registry: &Registry,
+    host: &Host,
+    owner: RealmId,
+) -> Option<String> {
+    if registry.slugs.values().any(|e| &e.auth_host == host) {
+        return Some("is an auth host".to_owned());
+    }
+    for e in registry.slugs.values().filter(|e| e.realm_id != owner) {
+        match state.configs().get(&e.realm_id) {
+            Ok(Some(c)) if c.gate_routes.iter().any(|r| &r.host == host) => {
+                return Some(format!("is also claimed by realm {}", e.realm_id));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Some(format!(
+                    "may be claimed by realm {}, whose configuration cannot be used",
+                    e.realm_id
+                ));
+            }
+        }
+    }
+    None
 }
 
 /// The middleware on the nested `/__boxmunge/gate` router (`from_fn_with_state`).

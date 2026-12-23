@@ -2,7 +2,8 @@
 //! changes. When the file is missing the registry is built read-only in memory from the
 //! configuration files, and rebuilt when the configuration directory changes. Front never
 //! writes the registry. A load that failed because reading failed is not kept: the next call
-//! loads again.
+//! loads again, and until one succeeds the last registry loaded is served, so one unreadable
+//! file does not stop every realm.
 use super::Unavailable;
 use crate::log::{Level, Line, Logger};
 use crate::stamp::{stamp, FileStamp};
@@ -182,7 +183,8 @@ impl RegistryCache {
     ///
     /// # Errors
     /// `RegistryInvalid` when the file does not parse, or the configuration files conflict or
-    /// cannot be listed (no previous copy is served).
+    /// cannot be listed (no previous copy is served); or when a file cannot be read and no
+    /// registry was loaded before.
     pub fn get(&self) -> Result<Arc<Registry>, Unavailable> {
         loop {
             let (source, stat_err) = self.source();
@@ -206,7 +208,11 @@ impl RegistryCache {
                     "registry_read_failed",
                     Line::new(Level::Error, "registry_read_failed", why),
                 );
-                return Err(Unavailable::RegistryInvalid);
+                return slot
+                    .entry
+                    .as_ref()
+                    .and_then(|e| e.value.clone())
+                    .ok_or(Unavailable::RegistryInvalid);
             }
             for msg in loaded.skipped {
                 self.log("config_invalid", msg);

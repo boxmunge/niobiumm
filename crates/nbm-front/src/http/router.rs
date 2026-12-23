@@ -2,7 +2,8 @@
 //! page for everything else.
 //!
 //! Layer order, outermost first, is load-bearing: `request_id` → `headers` → `proxy_token` →
-//! `token::shape_refusals` → `body_limit` → `client_ip`. `X-Forwarded-For` is trusted only
+//! `token::shape_refusals` → `body_limit` → `admission` → `client_ip`. Admission sits inside
+//! the body cap so a body still arriving holds no place among the requests being served. `X-Forwarded-For` is trusted only
 //! because the proxy-token layer runs outside the client-IP layer; the security headers and the
 //! access line cover every refusal because those two layers run outside everything else.
 //!
@@ -125,11 +126,11 @@ fn assemble(state: AppState, realm_routes: Router<AppState>) -> Router {
         .method_not_allowed_fallback(not_found_405)
         // `.layer` wraps what is already there: the last call is the outermost layer.
         .layer(client_ip::layer(log.clone(), gate::misconfigured))
+        .layer(admission::layer())
         .layer(body_limit::layer())
         // Outside the body cap, so `/token` answers even its `413` in the RFC 6749 shape.
         .layer(from_fn_with_state(log.clone(), oidc::token::shape_refusals))
         .layer(proxy_token::layer(state.proxy_token().clone()))
-        .layer(admission::layer())
         .layer(headers::layer(log.clone()))
         .layer(request_id::layer(log))
         .with_state(state)

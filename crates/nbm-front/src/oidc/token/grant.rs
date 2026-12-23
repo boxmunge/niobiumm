@@ -10,6 +10,7 @@ use super::mint::{self, Minted};
 use super::{invalid_request, no_store_json, oauth_error, unavailable, Form, ROUTE};
 use crate::ceremony::engine::random_ulid;
 use crate::http::state::AppState;
+use crate::log::{Level, Line};
 use crate::mw::request_id::ClientIp;
 use crate::realm_ctx::RealmCtx;
 use crate::session::cookie;
@@ -120,6 +121,8 @@ pub fn code_matches(
 
 /// What the second transaction read for the tokens.
 struct Granted {
+    /// The member's older families for this client the grant ended past the limit.
+    superseded: u64,
     sid: Ulid,
     roles: Vec<RoleName>,
     name: Option<String>,
@@ -198,8 +201,11 @@ async fn run(
                 now,
                 session_absolute: live.absolute_expires_at,
             };
+            // Past the per-client limit the member's oldest families for this app end.
+            let superseded = families::supersede_past_limit(tx, &user, &client_id, now)?;
             families::create_first(tx, &family, &refresh_hash)?;
             Ok(Some(Granted {
+                superseded,
                 sid: live.public_sid,
                 roles: families::token_roles(tx, &user, &allowed, &active)?,
                 name: profile
@@ -211,6 +217,23 @@ async fn run(
         .await
         .map_err(down)?
         .ok_or_else(invalid_grant)?;
+    if granted.superseded > 0 {
+        // An app that exchanges codes again and again ends its member's oldest families;
+        // the line says why they stopped refreshing.
+        realm.logger.emit_coalesced(
+            &format!("family_limit_reached {}", realm.realm_id),
+            Line::new(
+                Level::Info,
+                "family_limit_reached",
+                format!(
+                    "member {user} holds {} live refresh families for client {client_id}; a new grant ends their oldest ({} ended)",
+                    families::MAX_LIVE_FAMILIES_PER_CLIENT, granted.superseded
+                ),
+            )
+            .route(ROUTE)
+            .realm(&realm.slug),
+        );
+    }
     let iss = &realm.config.realm.issuer;
     let id = claims::id_token(
         iss,

@@ -45,6 +45,10 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 - The rename: the project is now niobiumm, and every name derived from the old project name uses `niobiumm` (long form) or `nbm` (short form). That covers the image label prefix `niobiumm.` and the entrypoint `/niobiumm` (§2.1); the mount and socket directories `/var/lib/niobiumm/…`, `/run/niobiumm/…` and `/etc/niobiumm/` (§2.3; file and socket names are unchanged); the token prefixes `nbmcs_`, `nbmrt_`, `nbmac_`, `nbmiv_` and `nbmen_` (§1), which keep their length; the cookie prefix `__Host-nbm-` (§7); the discovery member `nbm_enrolment_endpoint` (§4.2); and the schema `$id` base `https://niobiumm.example/contract/v2/`. A schema's `$id` is the only change to any file in `schemas/`. A control plane renames and changes nothing else.
 - §2.5 (new): the per-role resource budget (fixed thread counts, minimum and recommended `pids_limit`, recommended `mem_limit`), published as `resource-budget.json`, with its schema `resource-budget.schema.json` beside it (outside `schemas/`).
 
+## Changes in 2.3
+
+- §9.2 step 2 also removes a `<realm_id>.sqlite-journal`. A store is always in WAL mode, so `admin` and `front` refuse to open a store with a rollback journal beside it (the realm is not ready) rather than play the journal back.
+
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
 Everything a control plane needs in order to run, provision, back up, restore and health-check the IdP is in this document. Nothing outside it may be relied on.
@@ -1167,7 +1171,7 @@ Wherever this contract lists realm states (`realm.status`, `realm.list`, `health
 ### 9.2 How the control plane restores a realm
 
 1. Stop all three containers.
-2. Remove `data/realms/<realm_id>.sqlite` and its `-wal` and `-shm` files if present, then place the snapshot file at that path with the data directory's ownership.
+2. Remove `data/realms/<realm_id>.sqlite` and its `-wal`, `-shm` and `-journal` files if present, then place the snapshot file at that path with the data directory's ownership.
 3. **On a box whose journal directory is empty or missing that realm's journal** (a rebuilt box): place the newest off-box copies of `instance.jsonl` and `<realm_id>.jsonl`. On a box that still has its journals, leave them alone. They are always at least as new as any off-box copy, and finalise checks them against the witness head and against `expected_journal_head`.
 4. Start the containers. The realm is now `awaiting_finalise`, because the snapshot's `data_generation` never matches a witness.
 5. Call `restore.finalise`, passing the latest off-box `expected_journal_head`.

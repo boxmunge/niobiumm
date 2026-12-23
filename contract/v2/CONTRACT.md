@@ -67,6 +67,7 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §9.3 steps 7 and 11: with `replay_until_seq`, finalise always appends `journal.rejected`, with an empty `rejected` list when nothing was rejected, and splits a long list over several `journal.rejected` entries with the same `after_seq`. A replay already reads every `journal.rejected`, so readers see no difference.
 - §9.2 step 3 also removes a `<realm_id>.sqlite-journal`. A store is always in WAL mode, so `admin` and `front` refuse to open a store with a rollback journal beside it (the realm is not ready) rather than play the journal back.
 - §2.3, §6.16: the journal and witness filesystems have a free-space floor (1 GiB). `witness/journal-space-low` exists while either has less free space than that, or while `admin` cannot measure it, and the instance warning `journal_space_low` reports it. While it exists, `front` refuses changes that grant access in every realm, as for a realm over its journal quota. Once free space is under 4 GiB, `admin` keeps a 64 MiB reserve file, `journal/space-reserve`, which it deletes when free space falls under 64 MiB so that changes that remove access still fit, and writes again once free space is back above the floor. The control plane never touches either file.
+- §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
@@ -935,6 +936,7 @@ Journaled as a detection-only `keys.rotated` entry.
 - The top-level `warnings` list carries instance-level conditions with the same shape. It may be empty. The codes are:
   - `unknown_store`, which names the file but belongs to no realm;
   - `journal_space_low`: the journal or witness filesystem has less than 1 GiB free, or its free space can't be measured. Changes that grant access are refused with `503` in every realm until it is back above that; changes that remove access, and every admin-socket op, still work. To clear it, free space on that filesystem or grow it.
+  - `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues; per-signature detail resumes once the oldest records age out.
 
 The IdP never refuses `health`.
 

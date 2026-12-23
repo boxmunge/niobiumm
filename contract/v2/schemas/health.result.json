@@ -32,7 +32,8 @@
           "code": {
             "enum": [
               "unknown_store",
-              "journal_space_low"
+              "journal_space_low",
+              "signer_audit_counts_only"
             ]
           },
           "message": {

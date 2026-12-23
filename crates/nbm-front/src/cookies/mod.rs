@@ -29,10 +29,40 @@ pub fn origin_matches(headers: &HeaderMap, host: &Host) -> bool {
 /// Every gate cookie name starts with this (contract §7).
 const GATE_PREFIX: &[u8] = b"__Host-bm-gate";
 
-/// The ways a cookie parser may read double quotes: a quote may open a quoted region
-/// anywhere, or only as the first byte of a value; and a backslash inside one may escape the
-/// next byte, or not.
-const GRAMMARS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+/// Where a cookie parser may let a double quote open a quoted region.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// Anywhere, a cookie name included.
+    Anywhere,
+    /// Anywhere in a value, never in a name.
+    InValue,
+    /// Only as the first byte of a value.
+    ValueStart,
+}
+
+/// Where a cookie parser may let a backslash escape the byte after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    Nowhere,
+    InRegion,
+    Everywhere,
+}
+
+/// Every way of reading double quotes front allows for: each place a quote may open a region
+/// with each place a backslash may escape. Under the value readings a pair with no `=` is a
+/// value (how a browser sends a cookie with no name). [`Opens::Anywhere`] comes first, so the
+/// cookie [`gate_hider`] reports is the earliest one any reading finds.
+const READINGS: [(Opens, Escapes); 9] = [
+    (Opens::Anywhere, Escapes::Nowhere),
+    (Opens::Anywhere, Escapes::InRegion),
+    (Opens::Anywhere, Escapes::Everywhere),
+    (Opens::InValue, Escapes::Nowhere),
+    (Opens::InValue, Escapes::InRegion),
+    (Opens::InValue, Escapes::Everywhere),
+    (Opens::ValueStart, Escapes::Nowhere),
+    (Opens::ValueStart, Escapes::InRegion),
+    (Opens::ValueStart, Escapes::Everywhere),
+];
 
 /// The request's `Cookie` headers as one line, joined with `; ` the way a proxy may join them.
 fn joined(headers: &HeaderMap) -> Vec<u8> {
@@ -60,32 +90,73 @@ fn gate_pairs(line: &[u8]) -> Vec<usize> {
     starts
 }
 
-/// Under one quote grammar, where the pair begins whose quoted region is still open at one of
-/// `starts` (ascending, as [`gate_pairs`] gives them), if any. One pass over `line`.
-fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool) -> Option<usize> {
-    let (mut open, mut escaped, mut in_name, mut value_start) = (false, false, true, false);
+/// Whether the pair starting at `at` holds a name: an `=` before its next `;`. A pair
+/// without one is read as a value from its first byte.
+fn has_name(line: &[u8], at: usize) -> bool {
+    line.get(at..)
+        .unwrap_or_default()
+        .iter()
+        .take_while(|b| **b != b';')
+        .any(|b| *b == b'=')
+}
+
+/// Under one reading, where the pair begins whose quoted region is still open at one of
+/// `starts` (ascending, as [`gate_pairs`] gives them), if any; a pair that an escaped `;`
+/// carries on into the gate pair counts as open too. One pass over `line`, plus one look
+/// ahead over each pair for its `=`.
+fn open_at(line: &[u8], starts: &[usize], opens: Opens, escapes: Escapes) -> Option<usize> {
+    let (mut open, mut escaped) = (false, false);
     let (mut pair, mut opened_in) = (0, 0);
+    // An escaped `;` outside a region: the pair it would have ended goes on.
+    let mut carried: Option<usize> = None;
+    let begin = |at: usize| {
+        let named = has_name(line, at);
+        (named, !named)
+    };
+    let (mut in_name, mut value_start) = begin(0);
     let mut next = starts.iter().copied().peekable();
     for (i, &b) in line.iter().enumerate() {
         while next.next_if(|&s| s < i).is_some() {}
-        if open && next.peek() == Some(&i) {
-            return Some(opened_in);
+        if next.peek() == Some(&i) {
+            if open {
+                return Some(opened_in);
+            }
+            if let Some(p) = carried {
+                return Some(p);
+            }
+        }
+        if escaped {
+            escaped = false;
+            if !open {
+                value_start = false;
+                if b == b';' {
+                    carried = Some(pair);
+                }
+            }
+            continue;
         }
         if open {
             match b {
-                _ if escaped => escaped = false,
-                b'\\' if escapes => escaped = true,
+                b'\\' if escapes != Escapes::Nowhere => escaped = true,
                 b'"' => open = false,
                 _ => {}
             }
             continue;
         }
+        let quote_opens = match opens {
+            Opens::Anywhere => true,
+            Opens::InValue => !in_name,
+            Opens::ValueStart => value_start,
+        };
         match b {
-            b';' => (in_name, value_start, pair) = (true, false, i.saturating_add(1)),
-            b'=' if in_name => (in_name, value_start) = (false, true),
-            b'"' if !value_start_only || value_start => {
-                (open, value_start, opened_in) = (true, false, pair);
+            b'\\' if escapes == Escapes::Everywhere => (escaped, value_start) = (true, false),
+            b';' => {
+                pair = i.saturating_add(1);
+                carried = None;
+                (in_name, value_start) = begin(pair);
             }
+            b'=' if in_name => (in_name, value_start) = (false, true),
+            b'"' if quote_opens => (open, value_start, opened_in) = (true, false, pair),
             b' ' | b'\t' => {}
             _ => value_start = false,
         }
@@ -93,10 +164,13 @@ fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool)
     None
 }
 
+/// What [`gate_hider`] reports for a pair with no `=`: its text is a value, never a name.
+const NAMELESS: &str = "(a cookie with no name)";
+
 /// The longest cookie name [`gate_hider`] reports, in bytes.
 const HIDER_NAME_MAX: usize = 64;
 
-/// True when a parser that honours double quotes, in any of [`GRAMMARS`], would read a gate
+/// True when a parser that honours double quotes, in any of [`READINGS`], would read a gate
 /// cookie's pair as part of an earlier cookie's value: a quoted region opened before it is
 /// still open where it begins. A proxy that strips gate cookies splits on every `;`, so such a
 /// pair would be stripped there yet could reach the app inside the earlier value through one
@@ -108,7 +182,7 @@ pub fn gate_hidden(headers: &HeaderMap) -> bool {
 
 /// When [`gate_hidden`], the name of the cookie whose quoted value is still open at a gate
 /// pair: at most its first 64 bytes, escaped to one line, so an owner can find which app sets
-/// it. Never any part of a value.
+/// it; [`NAMELESS`] for a pair with no `=`. Never any part of a value.
 #[must_use]
 pub fn gate_hider(headers: &HeaderMap) -> Option<String> {
     let line = joined(headers);
@@ -116,15 +190,18 @@ pub fn gate_hider(headers: &HeaderMap) -> Option<String> {
     if starts.is_empty() {
         return None;
     }
-    let at = GRAMMARS.iter().find_map(|&(value_start_only, escapes)| {
-        open_at(&line, &starts, value_start_only, escapes)
-    })?;
+    let at = READINGS
+        .iter()
+        .find_map(|&(opens, escapes)| open_at(&line, &starts, opens, escapes))?;
     let pair = line.get(at..).unwrap_or_default();
     let pair = pair.get(pair.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
-    let name = pair
-        .split(|b| matches!(b, b'=' | b';'))
-        .next()
-        .unwrap_or_default();
+    let end = pair.iter().position(|b| matches!(b, b'=' | b';'));
+    let Some(name) = end
+        .filter(|&e| pair.get(e) == Some(&b'='))
+        .and_then(|e| pair.get(..e))
+    else {
+        return Some(NAMELESS.to_owned());
+    };
     let name = name.get(..HIDER_NAME_MAX).unwrap_or(name);
     Some(nbm_types::logtext::one_line(
         &String::from_utf8_lossy(name),
@@ -261,6 +338,15 @@ mod tests {
             b"a=\"\\\"x; __Host-bm-gate=S; z=y\"",
             // A quote in a name opens nothing; one at the start of the value does.
             b"c\"x=\"y; __Host-bm-gate=S; z=w\"",
+            // Quotes honoured in values only: the quote in the name is not counted, the one
+            // in the middle of the next value opens.
+            b"c\"x=1; a=y\"z; __Host-bm-gate=S",
+            // A pair with no `=` is a value, whose leading quote opens.
+            b"a=p\"q; \"x; __Host-bm-gate=S",
+            // A backslash outside a quoted region escapes the quote after it.
+            b"a=\\\"x\"; __Host-bm-gate=S; b=\"q",
+            // ... and so does one before a `;`, which then ends nothing.
+            b"a=x\\;__Host-bm-gate=S",
         ] {
             let h = cookies(&[line]);
             assert!(gate_hidden(&h), "{}", String::from_utf8_lossy(line));
@@ -299,11 +385,21 @@ mod tests {
     }
 
     #[test]
+    fn hider_of_a_cookie_with_no_name_reports_no_value() {
+        let h = cookies(&[b"secretpart\"xyz; __Host-bm-gate=S"]);
+        assert_eq!(gate_hider(&h).as_deref(), Some(NAMELESS));
+        let h = cookies(&[b"a=1; secretpart\"xyz"]);
+        assert_eq!(gate_hider(&h), None);
+    }
+
+    #[test]
     fn app_cookies_with_balanced_quotes_never_hide_the_gate_cookie() {
         for app in [
             &br#"prefs="{\"a\": 1}""#[..],
             br#"prefs={"a":"b"}"#,
             br#"x="a b""#,
+            // Python's cookie quoting: octal escapes inside a quoted value.
+            br#"messages="abc\054def\"q\"""#,
         ] {
             let joined = [app, b"; __Host-bm-gate=S"].concat();
             for h in [cookies(&[&joined]), cookies(&[app, b"__Host-bm-gate=S"])] {

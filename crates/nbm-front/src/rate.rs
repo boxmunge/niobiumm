@@ -414,6 +414,21 @@ pub async fn record_levels(realm: &RealmCtx, l: &Levels<'_>) -> Result<Decision,
     Ok(worse(ip, browser))
 }
 
+/// A failure the caller has found, after the lookup that could have found something live:
+/// `Throttled` without a write when either counter is already over its limit; otherwise counted
+/// at both levels and `Allowed`, so the failure is answered as one and the next request is
+/// refused by the check. Every path that counts a failure for an anonymous request goes through
+/// here or checks first itself, so a refused request never writes.
+///
+/// # Errors
+/// As [`record_failure`].
+pub async fn fail_levels(realm: &RealmCtx, l: &Levels<'_>) -> Result<Decision, NbmError> {
+    match check_levels(realm, l).await? {
+        Decision::Allowed => record_levels(realm, l).await.map(|_| Decision::Allowed),
+        throttled @ Decision::Throttled { .. } => Ok(throttled),
+    }
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }

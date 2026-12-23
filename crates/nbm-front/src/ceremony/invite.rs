@@ -91,10 +91,12 @@ struct StartReq {
     token: String,
 }
 
-/// Counts the failure against the browser and its address, then answers the uniform refusal.
+/// Counts the failure against the browser and its address, then answers the uniform refusal;
+/// `429` without counting when either is already over its limit.
 async fn refuse(realm: &RealmCtx, rid: &RequestId, levels: &Levels<'_>) -> Response {
-    match rate::record_levels(realm, levels).await {
-        Ok(_) => uniform(),
+    match rate::fail_levels(realm, levels).await {
+        Ok(Decision::Allowed) => uniform(),
+        Ok(Decision::Throttled { retry_after }) => api::throttled(retry_after),
         Err(e) => engine::unavailable(realm, START_ROUTE, rid, &e),
     }
 }
@@ -177,11 +179,7 @@ async fn start(
         },
     };
     let Some(who) = found else {
-        return match rate::check_levels(&realm, &levels).await {
-            Ok(Decision::Allowed) => refuse(&realm, &rid, &levels).await,
-            Ok(Decision::Throttled { retry_after }) => api::throttled(retry_after),
-            Err(e) => engine::unavailable(&realm, START_ROUTE, &rid, &e),
-        };
+        return refuse(&realm, &rid, &levels).await;
     };
     let bound = cookie::hash(pre);
     match begin(&state, &realm, &ip, &rid, START_ROUTE, bound, who).await {

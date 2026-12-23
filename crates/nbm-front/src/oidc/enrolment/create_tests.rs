@@ -186,3 +186,76 @@ async fn enrolment_config_removed_before_finish_refused() {
     assert_eq!(front.query_i64("SELECT count(*) FROM users"), 0);
     assert!(live(&front, &id));
 }
+
+/// Fails 300 invite starts behind the test address, over 30 browsers: the address's
+/// `failures_per_ip_per_10min` is used up.
+async fn use_up_the_address(front: &Front) {
+    use crate::ceremony::invite::tests::{load, start as invite_start, token};
+    for _ in 0..30 {
+        let mut c = front.browser();
+        let p = load(&mut c).await;
+        for _ in 0..10 {
+            let (status, _, _) = invite_start(&mut c, &p, &token('z')).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+}
+
+/// Failures others caused behind the same address never refuse a start on the page of a
+/// live enrolment: neither the new-member start nor the existing-member sign-in.
+#[tokio::test]
+async fn enrolment_starts_go_through_an_address_others_used_up() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &token, "s").await;
+    use_up_the_address(&front).await;
+    let (html, _) = start(&mut b).await;
+    let (status, v, _) = b
+        .post_json(
+            &attr(&html, "data-claim-start"),
+            json!({"form_token": attr(&html, "data-start-token"), "txn": attr(&html, "data-txn")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // A start naming no live enrolment is refused by the address.
+    let (status, v, _) = b
+        .post_json(
+            &attr(&html, "data-start-url"),
+            json!({"form_token": attr(&html, "data-start-token"), "txn": "not-the-transaction"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+}
+
+/// A finish naming no live enrolment is counted as a failure only while the browser is under
+/// its limit; past it the finish is refused without writing.
+#[tokio::test]
+async fn enrolment_finishes_without_a_transaction_stop_at_the_limit() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &token, "s").await;
+    let (html, started) = start(&mut b).await;
+    let mut body = finish_body(&html, &started, &mut TestAuthenticator::new());
+    body["txn"] = json!("not-the-transaction");
+    let url = attr(&html, "data-finish-url");
+    let limit = crate::rate_browser::BROWSER_LIMIT;
+    for n in 0..limit + 5 {
+        let (s, v, _) = b.post_json(&url, body.clone()).await;
+        let want = if n < limit {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::TOO_MANY_REQUESTS
+        };
+        assert_eq!(s, want, "finish {n}: {v}");
+    }
+    assert_eq!(
+        front.query_i64("SELECT COALESCE(SUM(count), 0) FROM rate_buckets"),
+        i64::from(limit)
+    );
+}

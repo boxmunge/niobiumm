@@ -62,6 +62,17 @@ pub struct NbmError {
 }
 
 impl NbmError {
+    /// An internal error for a failed `what` on `path`.
+    #[must_use]
+    pub fn io(what: &str, path: &std::path::Path, e: &std::io::Error, fix: &'static str) -> Self {
+        Self::new(
+            ErrorCode::Internal,
+            None,
+            format!("{what} {}: {e}", path.display()),
+            fix,
+        )
+    }
+
     #[must_use]
     pub fn new(
         code: ErrorCode,

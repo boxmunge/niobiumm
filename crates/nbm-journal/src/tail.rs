@@ -9,33 +9,12 @@
 //! written to disk: a restart starts with full passes.
 use crate::chain::{ChainState, Kind};
 use crate::line::{parse_line, Event, JournalLine};
+use nbm_types::fsutil::FileId;
 use std::collections::HashMap;
-use std::fs::{File, Metadata};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::fs::File;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
-
-/// The file's identity and every attribute a write changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Fingerprint {
-    dev: u64,
-    ino: u64,
-    len: u64,
-    ctime: (i64, i64),
-    mtime: (i64, i64),
-}
-
-impl Fingerprint {
-    fn of(m: &Metadata) -> Self {
-        Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            len: m.size(),
-            ctime: (m.ctime(), m.ctime_nsec()),
-            mtime: (m.mtime(), m.mtime_nsec()),
-        }
-    }
-}
 
 /// A verified file: its chain state after the last complete line and what summaries need.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,7 +53,7 @@ impl Verified {
 }
 
 struct Entry {
-    print: Fingerprint,
+    print: FileId,
     verified: Verified,
 }
 
@@ -94,13 +73,13 @@ pub(crate) fn lookup(path: &Path, file: &File, kind: Kind) -> Option<Verified> {
     if kind != Kind::Realm {
         return None;
     }
-    let print = Fingerprint::of(&file.metadata().ok()?);
+    let print = FileId::of(&file.metadata().ok()?);
     let found = with(|t| {
         t.get(path)
             .filter(|e| e.print == print && e.verified.state.kind == kind)
             .map(|e| e.verified.clone())
     })?;
-    if found.end() != print.len {
+    if found.end() != print.size() {
         return None;
     }
     last_line_holds(file, &found).then_some(found)
@@ -134,7 +113,7 @@ pub(crate) fn record(path: &Path, file: &File, verified: &Verified) {
         return;
     };
     let entry = Entry {
-        print: Fingerprint::of(&m),
+        print: FileId::of(&m),
         verified: verified.clone(),
     };
     with(|t| t.insert(path.to_path_buf(), entry));

@@ -32,10 +32,10 @@ pub struct Server {
 }
 
 fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!("{what} {}: {e}", path.display()),
+    NbmError::io(
+        what,
+        path,
+        e,
         "Check the run directory is mounted and writable by admin.",
     )
 }

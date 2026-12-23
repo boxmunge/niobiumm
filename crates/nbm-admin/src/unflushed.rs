@@ -26,9 +26,7 @@ fn io(path: &Path, e: &std::io::Error) -> NbmError {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), NbmError> {
-    std::fs::File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(|e| io(dir, &e))
+    nbm_types::fsutil::sync_dir(dir).map_err(|e| io(dir, &e))
 }
 
 /// Records that staged rows of `id` may not be journaled yet (idempotent, durable).

@@ -108,9 +108,7 @@ fn io_at(p: &Path) -> impl Fn(io::Error) -> JournalError + '_ {
 }
 
 fn sync_dir(dir: &Path) -> Result<(), JournalError> {
-    File::open(dir)
-        .and_then(|d| d.sync_all())
-        .map_err(io_at(dir))
+    nbm_types::fsutil::sync_dir(dir).map_err(io_at(dir))
 }
 
 fn exists(path: &Path) -> Result<bool, JournalError> {

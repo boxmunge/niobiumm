@@ -1,9 +1,6 @@
 //! Text from outside a role's control (file names, store columns) made safe to log: one
 //! line, escaped, length-capped. Nothing printed through it can start a new log line.
 
-/// The most characters of the input [`one_line`] keeps by default.
-pub const LOG_TEXT_MAX: usize = 120;
-
 /// `s` as one log-safe line: control characters, line and paragraph separators and
 /// backslashes are escaped, and anything past `max` input characters becomes `…`.
 #[must_use]

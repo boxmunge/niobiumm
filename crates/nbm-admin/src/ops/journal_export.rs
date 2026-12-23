@@ -59,6 +59,13 @@ fn flush_fields(out: &Result<Flush, NbmError>) -> Fields {
                     .into(),
             ),
         ),
+        Ok(Flush::SpaceLow) => (
+            "not_ready",
+            Some(format!(
+                "Free space for the journal is under {} bytes; its staged events wait in the store until there is room.",
+                crate::space::FLUSH_STOP_BYTES
+            )),
+        ),
         Err(e) => ("failed", Some(e.message.clone())),
     };
     let mut m = Fields::new();

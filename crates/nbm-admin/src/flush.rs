@@ -21,7 +21,10 @@ const KEPT_LOG_EVERY_SECS: i64 = 60;
 /// entered, so its own realm set bounds it.
 static KEPT_LOGGED: Mutex<BTreeMap<RealmId, i64>> = Mutex::new(BTreeMap::new());
 
-/// Whether to write `id`'s "marker is kept" line now (once a minute per realm).
+/// When each realm's "staged events wait for space" line was last written.
+static SPACE_LOGGED: Mutex<BTreeMap<RealmId, i64>> = Mutex::new(BTreeMap::new());
+
+/// Whether to write `id`'s once-a-minute line now (a "marker is kept" or a space line).
 fn should_log_kept(logged: &mut BTreeMap<RealmId, i64>, id: RealmId, now: i64) -> bool {
     match logged.get(&id) {
         Some(at) if now.saturating_sub(*at) < KEPT_LOG_EVERY_SECS => false,
@@ -42,6 +45,9 @@ pub enum Flush {
     Refused,
     /// An interrupted operation is unfinished; recovery (the tick's retry) goes first.
     IntentOpen,
+    /// Free space for the journal is under the flush stop: the rows stay staged (and the
+    /// realm's unflushed record set) until there is room or an op journals them.
+    SpaceLow,
 }
 
 /// Journals the realm's staged events.
@@ -113,6 +119,10 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmErr
     let clock = std::sync::Arc::clone(&ctx.clock);
     ctx.pool
         .run(move || {
+            if !crate::space::before_flush(&paths) {
+                crate::unflushed::mark(&paths, &id)?;
+                return Ok(Flush::SpaceLow);
+            }
             let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
             drain_into(&paths, id, &*clock, &mut store)?;
             crate::quota::after_flush(&paths, &id);
@@ -123,7 +133,8 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId) -> Result<Flush, NbmErr
 }
 
 /// Journals every staged row of the realm, in bounded commits, and returns the new head.
-/// Blocking; the caller holds the realm lock and has checked the realm is ready.
+/// Blocking; the caller holds the realm lock and has checked the realm is ready. An op's
+/// own drain before its commit: it is not stopped for space (see [`Flush::SpaceLow`]).
 ///
 /// # Errors
 /// As [`flush_realm`].
@@ -143,7 +154,6 @@ fn drain_into(
     clock: &dyn Clock,
     store: &mut nbm_store::Store,
 ) -> Result<Head, NbmError> {
-    crate::space::before_flush(paths);
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {
         journal: &mut journal,
@@ -183,6 +193,20 @@ pub(crate) fn log_flush(id: RealmId, out: Result<Flush, NbmError>) {
         }
         Ok(Flush::IntentOpen) => {
             eprintln!("admin: {id} has an unfinished operation; its flush waits for the retry");
+        }
+        Ok(Flush::SpaceLow) => {
+            let mut logged = SPACE_LOGGED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            if should_log_kept(&mut logged, id, now) {
+                eprintln!(
+                    "admin: free space for the journal is under {} bytes; {id}'s staged events wait in its store until there is room or an operation journals them",
+                    crate::space::FLUSH_STOP_BYTES
+                );
+            }
         }
         Err(e) => eprintln!("admin: the flush of {id} failed: {} ({})", e.message, e.fix),
     }

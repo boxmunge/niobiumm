@@ -97,7 +97,9 @@ async fn shutdown_flush_takes_a_marker_whose_rows_were_already_journaled() {
     stage_user_created(&env, SHOP);
     let ctx = ctx_for(&env, Moving::at(NOW)).await;
     // An earlier flush journaled the row; `front`'s marker for it is still there.
-    nbm_admin::flush::flush_realm(&ctx, rid(SHOP)).await.unwrap();
+    nbm_admin::flush::flush_realm(&ctx, rid(SHOP))
+        .await
+        .unwrap();
     let marker = marker(&env, SHOP);
     std::fs::write(&marker, b"").unwrap();
     assert_eq!(pending(&env, SHOP), 0);

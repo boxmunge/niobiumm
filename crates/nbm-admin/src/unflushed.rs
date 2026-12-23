@@ -105,5 +105,6 @@ pub(crate) fn take_marker(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     };
     mark(paths, id)?;
     let name = std::ffi::CString::new(name).map_err(|e| io(&dir, &e.into()))?;
-    d.remove(&name).map_err(|e| io(&dir.join(id.to_string()), &e))
+    d.remove(&name)
+        .map_err(|e| io(&dir.join(id.to_string()), &e))
 }

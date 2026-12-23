@@ -434,3 +434,57 @@ async fn unknown_client_ids_count_only_per_ip() {
     );
     assert_eq!(volume_keys(), 1);
 }
+
+/// A body that arrives when its sender sends it.
+struct Held(Option<tokio::sync::oneshot::Receiver<axum::body::Bytes>>);
+
+impl axum::body::HttpBody for Held {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::future::Future as _;
+        let Some(rx) = self.0.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        match std::pin::Pin::new(rx).poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(got) => {
+                self.0 = None;
+                std::task::Poll::Ready(got.ok().map(|b| Ok(hyper::body::Frame::data(b))))
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_body_sent_late_is_judged_by_the_configuration_when_it_arrives() {
+    let front = Front::new();
+    let (id, secret) = app_client(&front, "mobile", "https://m.example.com/cb");
+    let app = probe_app(&front);
+    let (send, held) = tokio::sync::oneshot::channel();
+    let mut b = proxied("POST", PATH, AUTH);
+    b.headers_mut()
+        .unwrap()
+        .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+    let req = b
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::new(Held(Some(held))))
+        .unwrap();
+    let pending = tokio::spawn(app.clone().oneshot(req));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // While the body is held, the secret is replaced with no grace for the old one.
+    let mut cfg = (*front.config()).clone();
+    let c = cfg.clients.iter_mut().find(|c| c.client_id == id).unwrap();
+    c.secret_hash = Some(Sha256Hex::from_bytes(&[3u8; 32]));
+    c.prev_secret_hash = None;
+    c.prev_valid_until = None;
+    write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    send.send(post_form(&id, &secret).into()).unwrap();
+    let resp = pending.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    let got: Value = serde_json::from_str(&body(resp).await).unwrap();
+    assert_eq!(got["error"], "invalid_client");
+}

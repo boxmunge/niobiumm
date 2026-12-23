@@ -1,15 +1,19 @@
-//! Fourth layer: request bodies are capped at 64 KiB.
+//! Fourth layer: request bodies are capped at 64 KiB and must arrive within
+//! [`BODY_TIMEOUT`]; the body is read whole here, before any handler runs.
 use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
+use crate::http::serve::BODY_TIMEOUT;
 use crate::mw::headers::{self, CspNonce};
 use axum::body::Body;
+use axum::body::HttpBody as _;
 use axum::extract::Request;
 use axum::http::header::CONTENT_LENGTH;
+use axum::http::request::Parts;
 use axum::http::StatusCode;
 use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::Route;
-use http_body_util::Limited;
+use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use std::convert::Infallible;
 use tower_layer::Layer;
 use tower_service::Service;
@@ -18,8 +22,8 @@ use tower_service::Service;
 pub const MAX_BODY: usize = 65_536;
 const MAX_BODY_DECLARED: u64 = 65_536;
 
-/// Refuses a declared `Content-Length` over the cap with `413`, and fails any body that turns
-/// out longer than the cap when it is read.
+/// Refuses a declared `Content-Length` over the cap with `413`, a body that turns out longer
+/// with `413` too, and a body that has not arrived within [`BODY_TIMEOUT`] with `408`.
 pub fn layer() -> impl Layer<
     Route,
     Service: Service<Request, Response = Response, Error = Infallible, Future: Send>
@@ -34,13 +38,13 @@ pub fn layer() -> impl Layer<
     from_fn(middleware)
 }
 
-/// A refusal in the caller's terms: the JSON error for a JSON caller, otherwise the error
-/// page. The page needs the CSP nonce the headers layer sets; without one (a stack wired
+/// A refusal in the caller's terms: the JSON error (`code`) for a JSON caller, otherwise the
+/// error page. The page needs the CSP nonce the headers layer sets; without one (a stack wired
 /// without that layer) only the status is sent.
-fn refusal(req: &Request, status: StatusCode) -> Response {
-    let mut resp = if wants_json(req.headers()) {
-        ApiError::of(PageCode::BadRequest).into_response(status)
-    } else if let Some(nonce) = req.extensions().get::<CspNonce>() {
+pub(crate) fn refusal(parts: &Parts, status: StatusCode, code: PageCode) -> Response {
+    let mut resp = if wants_json(&parts.headers) {
+        ApiError::of(code).into_response(status)
+    } else if let Some(nonce) = parts.extensions.get::<CspNonce>() {
         page::error(status, nonce)
     } else {
         status.into_response()
@@ -50,17 +54,31 @@ fn refusal(req: &Request, status: StatusCode) -> Response {
 }
 
 async fn middleware(req: Request, next: Next) -> Response {
-    let refuse = |status: StatusCode| refusal(&req, status);
-    if let Some(v) = req.headers().get(CONTENT_LENGTH) {
+    let (parts, body) = req.into_parts();
+    let refuse = |status: StatusCode| refusal(&parts, status, PageCode::BadRequest);
+    if let Some(v) = parts.headers.get(CONTENT_LENGTH) {
         match v.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()) {
             None => return refuse(StatusCode::BAD_REQUEST),
             Some(n) if n > MAX_BODY_DECLARED => return refuse(StatusCode::PAYLOAD_TOO_LARGE),
             Some(_) => {}
         }
     }
-    let (parts, body) = req.into_parts();
-    let req = Request::from_parts(parts, Body::new(Limited::new(body, MAX_BODY)));
-    next.run(req).await
+    if body.is_end_stream() {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    // Read whole here, against the clock: a body sent slowly, or never finished, is dropped
+    // with its connection's place rather than held for as long as the sender likes.
+    let read = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
+    let bytes = match read {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(e)) if e.downcast_ref::<LengthLimitError>().is_some() => {
+            return refuse(StatusCode::PAYLOAD_TOO_LARGE)
+        }
+        Ok(Err(_)) => return refuse(StatusCode::BAD_REQUEST),
+        Err(_) => return refuse(StatusCode::REQUEST_TIMEOUT),
+    };
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 #[cfg(test)]
@@ -180,5 +198,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// A body that never sends anything.
+    struct Stalled;
+
+    impl axum::body::HttpBody for Stalled {
+        type Data = axum::body::Bytes;
+        type Error = Infallible;
+        fn poll_frame(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_body_is_dropped_with_408() {
+        let req = HttpRequest::post("/p")
+            .header("content-length", "10")
+            .body(Body::new(Stalled))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let r = app().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+        assert_eq!(started.elapsed(), BODY_TIMEOUT);
+        assert_eq!(r.headers()["x-frame-options"], "DENY");
     }
 }

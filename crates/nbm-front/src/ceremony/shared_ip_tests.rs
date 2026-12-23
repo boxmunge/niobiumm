@@ -12,7 +12,8 @@ use crate::ceremony::engine::{ceremony_id, Done, FailReason};
 use crate::ceremony::harness::Front;
 use crate::ceremony::invite::tests::{load, new_invite, seed, start, token};
 use crate::rate::MAX_BUCKET_ROWS;
-use crate::rate_browser::{BrowserKey, MAX_BROWSER_KEYS};
+use crate::rate_browser::BrowserKey;
+use crate::rate_table::MAX_COUNTED_KEYS;
 use crate::realm_ctx::RealmCtx;
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -113,7 +114,7 @@ async fn fill_limiters(front: &Front, realm: &RealmCtx) {
          INSERT INTO rate_buckets SELECT randomblob(32), {}, 1 FROM n",
         realm.clock.now()
     ));
-    for i in 0..u32::try_from(MAX_BROWSER_KEYS).unwrap() {
+    for i in 0..u32::try_from(MAX_COUNTED_KEYS).unwrap() {
         let mut k = [0u8; 32];
         k[..4].copy_from_slice(&i.to_be_bytes());
         realm

@@ -26,7 +26,7 @@ use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::http::{brand, gate_host, realm};
 use crate::mw::request_id::RouteLabel;
-use crate::mw::{body_limit, client_ip, headers, proxy_token, request_id};
+use crate::mw::{admission, body_limit, client_ip, headers, proxy_token, request_id};
 use crate::pages::{rejections, respond, Page, PageCtx};
 use crate::{account, admin, ceremony, gate, oidc};
 use axum::extract::{MatchedPath, Request, State};
@@ -129,6 +129,7 @@ fn assemble(state: AppState, realm_routes: Router<AppState>) -> Router {
         // Outside the body cap, so `/token` answers even its `413` in the RFC 6749 shape.
         .layer(from_fn_with_state(log.clone(), oidc::token::shape_refusals))
         .layer(proxy_token::layer(state.proxy_token().clone()))
+        .layer(admission::layer())
         .layer(headers::layer(log.clone()))
         .layer(request_id::layer(log))
         .with_state(state)

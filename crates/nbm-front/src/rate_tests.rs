@@ -98,7 +98,7 @@ impl Env {
             rate_salt,
             clock: self.clock.clone(),
             logger,
-            browser_failures: Arc::default(),
+            browser_failures: Arc::new(BrowserFailures::new(budget())),
         };
         (ctx, cap)
     }
@@ -133,6 +133,10 @@ fn ip(s: &str) -> RateKey {
 /// A distinct address key per `n`.
 fn nth(n: u32) -> RateKey {
     ip(&std::net::Ipv4Addr::from(0x0a00_0000_u32.wrapping_add(n)).to_string())
+}
+
+fn budget() -> Arc<KeyBudget> {
+    KeyBudget::new(Logger::capture().0)
 }
 
 fn secs(n: u32) -> NonZeroU32 {
@@ -171,7 +175,7 @@ fn ip_failure_bucket_throttles_at_300() {
 
 #[test]
 fn browser_counter_throttles_at_10_and_resets_with_its_window() {
-    let f = BrowserFailures::new();
+    let f = BrowserFailures::new(budget());
     let r = realm(REALM_A);
     let k = BrowserKey([4; 32]);
     for _ in 0..9 {
@@ -191,36 +195,6 @@ fn browser_counter_throttles_at_10_and_resets_with_its_window() {
         Decision::Allowed
     );
     assert_eq!(f.check(&r, &k, T0 + 600), Decision::Allowed);
-}
-
-#[test]
-fn browser_map_is_bounded_and_never_refuses() {
-    let f = BrowserFailures::new();
-    let r = realm(REALM_A);
-    for i in 0..u32::try_from(MAX_VOLUME_KEYS).unwrap() {
-        let mut k = [0u8; 32];
-        k[..4].copy_from_slice(&i.to_be_bytes());
-        assert_eq!(f.record(&r, &BrowserKey(k), T0), Decision::Allowed);
-    }
-    assert_eq!(f.len(&r), MAX_VOLUME_KEYS);
-    // A new key in a later window evicts and is counted; the map stays at its bound.
-    assert_eq!(
-        f.record(&r, &BrowserKey([0xee; 32]), T0 + 600),
-        Decision::Allowed
-    );
-    assert!(f.len(&r) <= MAX_VOLUME_KEYS);
-    // Even with every entry in the same window, a new key is accepted by evicting the oldest.
-    for i in 0..u32::try_from(MAX_VOLUME_KEYS).unwrap() {
-        let mut k = [1u8; 32];
-        k[..4].copy_from_slice(&i.to_be_bytes());
-        f.record(&r, &BrowserKey(k), T0 + 600);
-    }
-    assert_eq!(f.len(&r), MAX_VOLUME_KEYS);
-    assert_eq!(
-        f.record(&r, &BrowserKey([0xdd; 32]), T0 + 600),
-        Decision::Allowed
-    );
-    assert_eq!(f.len(&r), MAX_VOLUME_KEYS);
 }
 
 #[test]
@@ -376,7 +350,7 @@ fn key_hash_salted_per_realm() {
 
 #[test]
 fn volume_limiter_limits_per_key_and_window() {
-    let l = VolumeLimiter::new(secs(60));
+    let l = VolumeLimiter::new(secs(60), budget());
     let r = realm(REALM_A);
     let k = nth(1);
     for _ in 0..3 {
@@ -392,27 +366,8 @@ fn volume_limiter_limits_per_key_and_window() {
 }
 
 #[test]
-fn volume_limiter_caps_keys() {
-    let l = VolumeLimiter::new(secs(60));
-    let r = realm(REALM_A);
-    let max = u32::try_from(MAX_VOLUME_KEYS).unwrap();
-    for i in 0..max {
-        assert_eq!(l.allow(&r, &nth(i), 120, 5), Decision::Allowed);
-    }
-    assert_eq!(l.keys(&r), MAX_VOLUME_KEYS);
-    // An older window is dropped first when a new key finds the table full.
-    assert_eq!(l.allow(&r, &nth(max), 180, 5), Decision::Allowed);
-    assert_eq!(l.keys(&r), 1);
-    // Within one window the whole window is the oldest: memory stays bounded.
-    for i in 0..=max {
-        l.allow(&r, &nth(max.wrapping_add(1).wrapping_add(i)), 180, 5);
-    }
-    assert!(l.keys(&r) <= MAX_VOLUME_KEYS);
-}
-
-#[test]
 fn volume_limiters_use_the_documented_limits() {
-    let l = VolumeLimiters::new();
+    let l = VolumeLimiters::new(&budget());
     let r = realm(REALM_A);
     let k = nth(1);
     let client =

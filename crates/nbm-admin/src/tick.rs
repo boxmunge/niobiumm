@@ -142,6 +142,36 @@ pub struct TickMemory {
     unknown_stores: BTreeSet<String>,
 }
 
+/// Retries the unfinished intents of realms that are no longer live (a tombstone whose
+/// signer step or clean-up failed), so they finish without a restart.
+async fn retry_ended(
+    ctx: &Ctx,
+    live: &std::collections::BTreeMap<RealmId, nbm_journal::RealmEntry>,
+    report: &mut TickReport,
+) {
+    let dir = ctx.paths.witness_dir();
+    let ids = match ctx
+        .pool
+        .run(move || crate::recover::open_intents(&dir))
+        .await
+    {
+        Ok(ids) => ids,
+        Err(e) => {
+            eprintln!("admin: tick: the open intents could not be listed: {e}");
+            return;
+        }
+    };
+    for id in ids.into_iter().filter(|id| !live.contains_key(id)) {
+        match recover_realm(ctx, id).await {
+            Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
+            Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {
+                report.failures.push((id, format!("{op}: {}", e.message)));
+            }
+            None => {}
+        }
+    }
+}
+
 /// One run of the tick over every known realm, with no memory of earlier runs.
 pub async fn run_tick_once(ctx: &Ctx) -> TickReport {
     run_tick(ctx, &mut TickMemory::default()).await
@@ -158,6 +188,7 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     for id in realms.keys() {
         realm(ctx, *id, &mut report).await;
     }
+    retry_ended(ctx, &realms, &mut report).await;
     let paths = ctx.paths.clone();
     let known: BTreeSet<String> = realms.keys().map(ToString::to_string).collect();
     // Under the configuration lock and from the realm set as it is now, so a rebuild by an

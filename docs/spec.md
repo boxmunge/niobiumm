@@ -119,17 +119,21 @@ Each realm has two files with different writers:
 - Each process runs all SQLite work on the blocking pool (`spawn_blocking`), at most 4 jobs at once. The async runtime never touches SQLite.
 - Writers serialise on SQLite's own write lock. Every transaction that reads and then writes is `BEGIN IMMEDIATE`. Writes are short and rare apart from sessions and tokens.
 
+**Where stores live.** `admin` gives `data/` and `data/realms/` the sticky bit at start-up (mode 3770). `front` can add its `-wal` and `-shm` files beside a store, but can't remove, rename or replace a file of admin's, so the path `admin` checks is the file it opens. A store is built, or switched to WAL mode, only in a directory `admin` makes inside `data/realms/` that nobody else can enter, and is moved to its name there once it is complete.
+
 **How `admin` opens a store.**
-1. `lstat` the path. It must be a regular file, not a symbolic link. The `-wal` and `-shm` files, if present, must be regular files too.
-2. Open with `SQLITE_OPEN_NOFOLLOW` (`O_NOFOLLOW`). Set `SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema=OFF` and `PRAGMA cell_size_check=ON`. Extension loading stays off.
+1. `lstat` the path. It must be a regular file owned by admin's user, not a symbolic link, in a directory of admin's that has the sticky bit or that nobody else can write. The `-wal` and `-shm` files, if present, must be regular files too, and a main file whose header is not in WAL mode may have neither beside it.
+2. Open with `SQLITE_OPEN_NOFOLLOW` (`O_NOFOLLOW`). Set `SQLITE_DBCONFIG_DEFENSIVE`, `PRAGMA trusted_schema=OFF` and `PRAGMA cell_size_check=ON`, switch triggers and views off, map nothing of the main file (`mmap_size=0`), and cap values at 1 MiB and each statement at 120 seconds. Extension loading stays off.
 3. Read `meta.store_schema`. A version newer than the binary is `store_too_new`. For any other version, hash `sqlite_master` (type, name, table name and SQL of every row, in a fixed order) and compare it with the hash compiled into the binary for that version. Check that `meta.realm_id` equals the file's `realm_id`.
 4. Remember `PRAGMA schema_version`.
 
-**Inside every write transaction**, right after `BEGIN IMMEDIATE`, `admin` reads `PRAGMA schema_version` again. If it changed, `admin` re-verifies the hash before writing anything.
+**Inside every transaction**, right after it begins, `admin` has SQLite parse the schema again from that transaction's snapshot and re-verifies the hash, so the schema its statements run against is the one it hashed.
 
 Any mismatch (an unexpected trigger, view, index or table, a changed column, a wrong `realm_id`, a symbolic link) puts the realm in `awaiting_finalise` (§4.3) and adds the `health` warning `store_schema_tampered` to that realm. The fix is to restore a snapshot.
 
 **Accepted residual:** a crafted database file can attack SQLite's own parser in `admin` before any of these checks runs. This is mitigated by defensive mode, the schema check, and SQLite's long fuzzing record, and it needs code execution in `front` first.
+
+**Accepted residual:** the `-shm` (the WAL index) is shared memory between `front` and `admin`, which is what lets both use a store at once. `front` can shorten it while `admin` has it mapped, which ends `admin`. A start-up that ended before `admin` was serving makes the next start bind the socket first and finish its start-up work afterwards, so this can't keep `admin` from serving.
 
 **The configuration.**
 - `admin` writes it atomically: write a temp file, fsync it, rename it over the old one, then fsync the directory. Mode 0640, group 64100.

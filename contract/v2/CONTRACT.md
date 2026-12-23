@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.3. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.4. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -71,6 +71,12 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing. While the realm's journal is held (free space low, over quota, or a full outbox), revoking a live access token revokes its whole refresh family instead, which RFC 7009 allows. `front` also drops a request body that, after a 2-second grace, arrives slower than 1 KiB/s on average.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 - §6.1: `restore.finalise` may take up to 30 seconds, as `export.snapshot` may, and the client timeout for it is 45 seconds. `restore.finalise` holds the instance configuration lock for its whole run, so `realm.apply`, `realm.tombstone`, realm creation and the finalise of other realms queue behind it; reads and other realms' member ops do not.
+
+## Changes in 2.4
+
+- §2.3, §9.2: `admin` gives `data/` and `data/realms/` the sticky bit at start-up (mode 3770), and adds it to an existing directory of its own that lacks it. A store in `data/realms/` must be a regular file owned by `admin`'s user, which §9.2 step 3's "with the data directory's ownership" already gives a put-back snapshot; a store owned by anyone else is not opened, and the realm is not ready until its ownership is corrected. `admin` builds a new store, and converts a put-back store to WAL mode, in a directory named `.admin-work.<16 hex>` that it makes inside `data/realms/` and removes when done; start-up removes any it left.
+- §2.3: `/run/niobiumm/admin` may also hold `starting`, an empty file `admin` keeps while its start-up work on the stores runs. If it is still there at the next start, `admin` binds its socket first and finishes that work afterwards.
+- §9.1: a put-back store not in WAL mode with a `-wal` or `-shm` beside it is not opened, and `restore.finalise` refuses it with `conflict` naming the file, as for a `-journal`.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

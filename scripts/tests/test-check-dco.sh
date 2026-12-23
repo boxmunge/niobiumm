@@ -53,6 +53,29 @@ git merge -q --no-ff side2 -m "merge of unsigned work" >/dev/null 2>&1
 out=$(sh scripts/check-dco.sh "$base" HEAD 2>&1); rc=$?
 [ "$rc" = 1 ] && ok "an unsigned merge of an unsigned commit fails" || bad "an unsigned merge of an unsigned commit fails (rc $rc)"
 git reset -q --hard "$base"
+# A merge counts as adding nothing only when its tree is the clean merge of its parents.
+git checkout -q -b side3
+echo side > side.txt; git add side.txt; git commit -q -m "side file" -s
+git checkout -q main
+echo main > main.txt; git add main.txt; git commit -q -m "main file" -s
+git merge -q --no-ff side3 -m "merge" >/dev/null 2>&1
+echo extra > extra.txt; git add extra.txt; git commit -q --amend --no-edit
+out=$(sh scripts/check-dco.sh "$base" HEAD 2>&1); rc=$?
+[ "$rc" = 1 ] && ok "an unsigned merge that carries its own change fails" || bad "an unsigned merge that carries its own change fails (rc $rc): $out"
+git reset -q --hard HEAD~1
+git merge -q --no-ff side3 -m "clean merge" >/dev/null 2>&1
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1 && ok "an unsigned clean merge of signed commits passes" || bad "an unsigned clean merge of signed commits passes"
+git reset -q --hard HEAD~1
+m=$(git rev-parse HEAD)
+deg=$(git commit-tree -p "$m" -p "$m~1" -m "degenerate merge" "$m^{tree}")
+sh scripts/check-dco.sh "$base" "$deg" >/dev/null 2>&1; [ "$?" = 1 ] && ok "an unsigned merge of a commit and its own ancestor fails" || bad "an unsigned merge of a commit and its own ancestor fails"
+git checkout -q -b side4 "$m~1"
+echo four > four.txt; git add four.txt; git commit -q -m "side four" -s
+s4=$(git rev-parse HEAD)
+git checkout -q main
+oct=$(git commit-tree -p "$m" -p "$(git rev-parse side3)" -p "$s4" -m "octopus" "$m^{tree}")
+sh scripts/check-dco.sh "$base" "$oct" >/dev/null 2>&1; [ "$?" = 1 ] && ok "an unsigned octopus merge fails" || bad "an unsigned octopus merge fails"
+git reset -q --hard "$base"
 sh scripts/check-dco.sh nosuchref HEAD >/dev/null 2>&1; [ "$?" = 2 ] && ok "unknown base exits 2" || bad "unknown base exits 2"
 [ "$fail" = 0 ] && echo "check-dco ok"
 exit $fail

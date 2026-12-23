@@ -43,7 +43,7 @@ The repository must never contain certain strings, such as private hostnames. Th
 
 ## Sign off your commits (DCO)
 
-Every commit must carry a `Signed-off-by` line matching its author, certifying the [Developer Certificate of Origin](https://developercertificate.org/). Use `git commit -s`. A check on every pull request (`scripts/check-dco.sh`) fails when a commit is missing it. If you forget, `git commit --amend -s` (last commit) or `git rebase --signoff <base>` fixes it before you push.
+Every commit must carry a `Signed-off-by` line matching its author, certifying the [Developer Certificate of Origin](https://developercertificate.org/). Use `git commit -s`. A check on every pull request (`scripts/check-dco.sh`) fails when a commit is missing it. A merge commit is exempt only when it is the clean merge of two parents that pass the check; a merge where you resolved a conflict needs its own sign-off (`git commit -s` when you conclude it). If you forget, `git commit --amend -s` (last commit) or `git rebase --signoff <base>` fixes it before you push.
 
 ## Style rules
 

@@ -15,7 +15,10 @@ jobs:
         with:
           fetch-depth: 0 # the base and the head
       - run: sh scripts/tests/test-check-dco.sh
-      - run: sh scripts/check-dco.sh "$BASE" "$HEAD" "$PR_LOGIN" "$PR_TYPE"
+      # The gate is the base branch's copy, so a pull request is judged by the rule it targets.
+      - run: |
+          git show "$BASE:scripts/check-dco.sh" > scripts/check-dco.sh
+          sh scripts/check-dco.sh "$BASE" "$HEAD" "$PR_LOGIN" "$PR_TYPE"
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}

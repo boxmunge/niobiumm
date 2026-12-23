@@ -97,6 +97,6 @@ pub(crate) fn intent_conflict(realm: &str) -> NbmError {
         format!(
             "An interrupted operation on realm {realm} is still being finished; it is retried automatically."
         ),
-        "Retry shortly; health shows the realm's intent_open warning until it is finished.",
+        "Retry shortly; health shows the realm's intent_open warning until it is finished. On a realm awaiting finalise, restore.finalise finishes it.",
     )
 }

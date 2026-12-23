@@ -6,6 +6,7 @@ mod replay;
 mod resume;
 mod seal;
 mod steps;
+mod supersede;
 
 pub(crate) use resume::resume;
 pub(crate) use steps::run_steps;
@@ -105,10 +106,18 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         request_id: req.id.clone(),
         system: false,
     };
-    // An open finalise intent bypasses the state check and is resumed.
+    // An open finalise intent bypasses the state check and is resumed; another op's intent
+    // on a realm awaiting finalise is taken over (see `supersede`).
     match pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await? {
         Some(rec) if rec.op == "restore.finalise" => {
             return resume::resume_call(ctx, id, &slug, &a, who, rec).await
+        }
+        Some(rec)
+            if supersede::takes_over(&rec.op)
+                && inspect_realm(ctx, id, false).await.state == RealmState::AwaitingFinalise =>
+        {
+            let (s, now) = (slug.clone(), ctx.clock.now());
+            pool(ctx, move |p| supersede::take_over(p, &id, &s, &rec, now)).await?;
         }
         Some(_) => return Err(intent_conflict(&slug)),
         None => {}
@@ -149,8 +158,14 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
             Some(Anchor::plan(&id, coverage.old, &stamp(now)?, now, actor)?)
         }
     };
+    // Accepted unflushed changes are a gap in what the journal covers, but no re-anchor:
+    // the journal itself is whole.
+    let mode = match coverage.mode {
+        Mode::Complete if coverage.unflushed => Mode::Gap,
+        m => m,
+    };
     let st = FinaliseState {
-        mode: coverage.mode,
+        mode,
         start: coverage.start.map(head_to_value),
         // Steps 6–7 are recognised by this epoch in the store: it must be new.
         restore_epoch: new_epoch(now, coverage.prior_epoch),

@@ -120,6 +120,7 @@ pub(crate) async fn flush_classified(ctx: &Ctx, id: RealmId) -> Result<Flush, Fl
                 actor: Actor::System,
             };
             commit(&mut c, &mut store, None)?;
+            crate::unflushed::settle(&paths, &id, &mut store)?;
             Ok(Flush::Done)
         })
         .await

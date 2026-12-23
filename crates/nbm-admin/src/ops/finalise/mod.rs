@@ -278,6 +278,8 @@ pub(crate) struct FinaliseState {
     /// From step 6's reset.
     pub sessions_ended: Option<u64>,
     pub keys_retired: Option<u64>,
+    /// Kept whole, in the shape the previous release writes and reads, so that release can
+    /// still resume an intent written here. Its size stays within the journal quota.
     pub rejected: Vec<u64>,
     pub revision: Option<u64>,
     pub configuration: Option<String>,

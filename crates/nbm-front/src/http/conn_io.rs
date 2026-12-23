@@ -54,7 +54,11 @@ impl<S> WriteStall<S> {
 
     /// Counts what a write took; on `Pending`, opens the backlog if needed and checks its
     /// deadline.
-    fn wrote(&mut self, cx: &mut Context<'_>, r: Poll<io::Result<usize>>) -> Poll<io::Result<usize>> {
+    fn wrote(
+        &mut self,
+        cx: &mut Context<'_>,
+        r: Poll<io::Result<usize>>,
+    ) -> Poll<io::Result<usize>> {
         if let (Poll::Ready(Ok(n)), Some((_, taken))) = (&r, self.backlog.as_mut()) {
             *taken = taken.saturating_add(u64::try_from(*n).unwrap_or(u64::MAX));
         }

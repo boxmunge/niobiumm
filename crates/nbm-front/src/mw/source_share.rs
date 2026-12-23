@@ -130,9 +130,11 @@ impl Shares {
                 users: 0,
                 bytes: 0,
             });
-            let waiting = entry
-                .users
-                .saturating_sub(self.limits.share.saturating_sub(entry.places.available_permits()));
+            let waiting = entry.users.saturating_sub(
+                self.limits
+                    .share
+                    .saturating_sub(entry.places.available_permits()),
+            );
             if entry.places.available_permits() == 0 && waiting >= self.limits.queue {
                 return None;
             }
@@ -315,7 +317,11 @@ fn wiring_bug(shares: &Shares, head: &Parts, resp: &Response, what: &'static str
         line = line.route(r.0.to_string());
     }
     shares.log.emit(line);
-    refusal(head, StatusCode::INTERNAL_SERVER_ERROR, PageCode::Unavailable)
+    refusal(
+        head,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        PageCode::Unavailable,
+    )
 }
 
 /// What a refusal needs from the request: its headers and the CSP nonce.

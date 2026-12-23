@@ -32,9 +32,14 @@ fn app(log: Logger, release: &Arc<Notify>) -> Router {
                 async move { held.notified().await }
             }),
         )
-        .route("/n/{n}", get(|axum::extract::Path(n): axum::extract::Path<usize>| async move {
-            vec![b'a'; n].into_response()
-        }))
+        .route(
+            "/n/{n}",
+            get(
+                |axum::extract::Path(n): axum::extract::Path<usize>| async move {
+                    vec![b'a'; n].into_response()
+                },
+            ),
+        )
         .route("/healthz", get(|| async { "ok" }))
         .layer(layer_with(log, LIMITS))
 }
@@ -59,7 +64,11 @@ async fn one_source_holds_only_its_share() {
     let waiting = tokio::spawn(app.clone().oneshot(from("/n/1", "192.0.2.1")));
     tokio::task::yield_now().await;
     let started = tokio::time::Instant::now();
-    let over = app.clone().oneshot(from("/n/1", "192.0.2.1")).await.unwrap();
+    let over = app
+        .clone()
+        .oneshot(from("/n/1", "192.0.2.1"))
+        .await
+        .unwrap();
     assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(over.headers()["retry-after"], "1");
     assert_eq!(started.elapsed(), Duration::ZERO);
@@ -94,9 +103,17 @@ async fn ipv6_sources_are_their_56_prefix() {
     tokio::task::yield_now().await;
     let queued = tokio::spawn(app.clone().oneshot(from("/n/1", "2001:db8:0:3::1")));
     tokio::task::yield_now().await;
-    let same = app.clone().oneshot(from("/n/1", "2001:db8:0:ff::1")).await.unwrap();
+    let same = app
+        .clone()
+        .oneshot(from("/n/1", "2001:db8:0:ff::1"))
+        .await
+        .unwrap();
     assert_eq!(same.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let other = app.clone().oneshot(from("/n/1", "2001:db8:0:100::1")).await.unwrap();
+    let other = app
+        .clone()
+        .oneshot(from("/n/1", "2001:db8:0:100::1"))
+        .await
+        .unwrap();
     assert_eq!(other.status(), StatusCode::OK);
     release.notify_waiters();
     for h in held {
@@ -109,20 +126,38 @@ async fn ipv6_sources_are_their_56_prefix() {
 async fn answer_bytes_are_counted_until_the_body_is_taken() {
     let (log, cap) = Logger::capture();
     let app = app(log, &Arc::new(Notify::new()));
-    let first = app.clone().oneshot(from("/n/80", "192.0.2.1")).await.unwrap();
+    let first = app
+        .clone()
+        .oneshot(from("/n/80", "192.0.2.1"))
+        .await
+        .unwrap();
     assert_eq!(first.status(), StatusCode::OK);
     // Another source's answer does not fit beside the untaken one.
-    let second = app.clone().oneshot(from("/n/80", "192.0.2.2")).await.unwrap();
+    let second = app
+        .clone()
+        .oneshot(from("/n/80", "192.0.2.2"))
+        .await
+        .unwrap();
     assert_eq!(second.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(cap.lines().iter().any(|l| l["event"] == "responses_full"));
-    let body = axum::body::to_bytes(first.into_body(), 1_000).await.unwrap();
+    let body = axum::body::to_bytes(first.into_body(), 1_000)
+        .await
+        .unwrap();
     assert_eq!(body.len(), 80);
-    let third = app.clone().oneshot(from("/n/80", "192.0.2.2")).await.unwrap();
+    let third = app
+        .clone()
+        .oneshot(from("/n/80", "192.0.2.2"))
+        .await
+        .unwrap();
     assert_eq!(third.headers()["content-length"], "80");
     assert_eq!(third.status(), StatusCode::OK);
     // One source's own bytes are capped below the total: 80 + 20 fits the total, not the
     // source's 90.
-    let mine = app.clone().oneshot(from("/n/20", "192.0.2.2")).await.unwrap();
+    let mine = app
+        .clone()
+        .oneshot(from("/n/20", "192.0.2.2"))
+        .await
+        .unwrap();
     assert_eq!(mine.status(), StatusCode::SERVICE_UNAVAILABLE);
     drop(third);
     let mine = app.oneshot(from("/n/20", "192.0.2.2")).await.unwrap();

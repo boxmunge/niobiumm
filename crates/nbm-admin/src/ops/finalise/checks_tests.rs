@@ -322,7 +322,10 @@ fn snapshot_attesting_the_cut_but_taken_after_it_is_refused() {
 #[test]
 fn unplaced_store_with_a_cut_is_refused_with_or_without_the_gap() {
     let r = root(false);
-    conflict_at(&with_cut(&r, r.head.seq).unwrap_err(), "/args/replay_until_seq");
+    conflict_at(
+        &with_cut(&r, r.head.seq).unwrap_err(),
+        "/args/replay_until_seq",
+    );
     let a = json!({"realm": "shop", "replay_until_seq": r.head.seq, "accept_journal_gap": true});
     let e = check(&r.paths, &r.id, "shop", &serde_json::from_value(a).unwrap()).unwrap_err();
     conflict_at(&e, "/args/replay_until_seq");

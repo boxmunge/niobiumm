@@ -6,7 +6,8 @@ use crate::paths::Paths;
 use crate::timefmt::rfc3339;
 use nbm_journal::file::MAX_LINE_BYTES;
 use nbm_journal::{
-    read_gen, read_head, witness_gen_path, Anchor, Event, History, JournalError, JournalFile, JournalLine,
+    read_gen, read_head, witness_gen_path, Anchor, Event, History, JournalError, JournalFile,
+    JournalLine,
 };
 use nbm_store::witness::{head_to_value, hex32};
 use nbm_store::{audit, meta, open_store, restore, Head, Meta, OpenMode, StoreError};
@@ -343,9 +344,8 @@ pub(crate) fn check(
         ));
     }
     let start = start.filter(|_| taken.is_some());
-    let no_head = w.is_none()
-        && history.as_ref().is_some_and(|h| h.head().seq > 0)
-        && lives_here(paths, id);
+    let no_head =
+        w.is_none() && history.as_ref().is_some_and(|h| h.head().seq > 0) && lives_here(paths, id);
     let why = match (&history, start) {
         (None, _) => Some(Why::Missing),
         (Some(_), Some((age, at))) if age > 0 => Some(Why::Superseded(at)),

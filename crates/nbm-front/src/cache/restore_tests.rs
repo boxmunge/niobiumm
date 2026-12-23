@@ -19,7 +19,12 @@ fn run(
     gen: Option<[u8; 32]>,
     head: Option<u64>,
 ) -> Result<Opened, Check> {
-    run_with(store, gen, head.map(|seq| Head { seq, hash: [0; 32] }), false)
+    run_with(
+        store,
+        gen,
+        head.map(|seq| Head { seq, hash: [0; 32] }),
+        false,
+    )
 }
 
 fn run_with(
@@ -105,7 +110,10 @@ fn head_past_the_witness_needs_an_open_commit() {
     assert_eq!(run_with(ahead(), Some([7; 32]), None, false), not);
     // The witness seq with another hash is never an open commit.
     assert_eq!(run_with(ahead(), Some([7; 32]), at(3, [1; 32]), true), not);
-    assert_eq!(Check::HeadNotWitnessed.state(), NotReadyState::AwaitingFinalise);
+    assert_eq!(
+        Check::HeadNotWitnessed.state(),
+        NotReadyState::AwaitingFinalise
+    );
 }
 
 #[test]

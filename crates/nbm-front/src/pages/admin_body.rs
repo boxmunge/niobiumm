@@ -387,7 +387,10 @@ pub(super) fn admin(view: &AdminView, ctx: &PageCtx) -> Result<Body, NbmError> {
         ("members_more", html(members_more)),
         ("search_url", text(format!("/r/{slug}/admin"))),
         ("search_label", msg(Msg::AdminMembersSearchLabel)?),
-        ("search", text(view.paging.search.clone().unwrap_or_default())),
+        (
+            "search",
+            text(view.paging.search.clone().unwrap_or_default()),
+        ),
         ("search_max", text(SEARCH_MAX.to_string())),
         ("search_button", msg(Msg::AdminMembersSearchButton)?),
         ("invite_heading", msg(Msg::AdminInviteHeading)?),

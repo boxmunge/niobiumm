@@ -221,9 +221,15 @@ async fn snapshot_of_an_unwitnessed_head_is_refused() {
     let before = l.export_names();
     let journal_before = std::fs::read(l.env.journal_path(&id)).unwrap();
     let (code, field, _) = refusal(&l.snapshot("shop").await);
-    assert_eq!((code.as_str(), field.as_deref()), ("realm_not_ready", Some("/args/realm")));
+    assert_eq!(
+        (code.as_str(), field.as_deref()),
+        ("realm_not_ready", Some("/args/realm"))
+    );
     assert_eq!(l.export_names(), before);
-    assert_eq!(std::fs::read(l.env.journal_path(&id)).unwrap(), journal_before);
+    assert_eq!(
+        std::fs::read(l.env.journal_path(&id)).unwrap(),
+        journal_before
+    );
 }
 
 #[tokio::test]

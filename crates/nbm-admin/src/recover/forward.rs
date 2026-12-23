@@ -177,7 +177,9 @@ pub(super) async fn roll_forward(
     // Before anything is written: a store head other than the witness head or the intent's
     // own last line is a rollback or a forgery, not a crash.
     let (paths, last) = (ctx.paths.clone(), rec.lines.last().map(JournalLine::head));
-    ctx.pool.run(move || rollback_guard(&paths, &id, last)).await?;
+    ctx.pool
+        .run(move || rollback_guard(&paths, &id, last))
+        .await?;
     let target = target_config(&id, &rec)?;
     if let Some(cfg) = target.clone() {
         let (paths, realms) = (ctx.paths.clone(), ctx.realms.all().0);

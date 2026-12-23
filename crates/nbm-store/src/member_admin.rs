@@ -8,14 +8,14 @@
 //! Each caller words a [`Refusal`] its own way: the socket in its contract text, the pages
 //! from the catalogue.
 use crate::error::StoreError;
-use crate::members::{
-    clear_user_access, credential_ids, delete_credentials, end_session, insert_invite,
-    live_gids, live_sids, other_active_admins, other_signable_admins,
-    pending_invite_ids_created_by, pending_invite_ids_for, revoke_family,
-    set_state, sql, tampered, user_facts, void_invite, MemberRow, NewInvite, UserFacts, UserState,
-};
 pub use crate::member_pages::InviteView;
 use crate::member_pages::{member_by_id, pending_invite};
+use crate::members::{
+    clear_user_access, credential_ids, delete_credentials, end_session, insert_invite, live_gids,
+    live_sids, other_active_admins, other_signable_admins, pending_invite_ids_created_by,
+    pending_invite_ids_for, revoke_family, set_state, sql, tampered, user_facts, void_invite,
+    MemberRow, NewInvite, UserFacts, UserState,
+};
 use nbm_types::{InviteId, RoleName, Ulid, UserId};
 use rusqlite::{params, Transaction};
 use std::collections::BTreeSet;

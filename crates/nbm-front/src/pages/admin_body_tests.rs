@@ -348,7 +348,10 @@ async fn paging_links_carry_the_last_row_and_the_search() {
         next_invites: Some(inv),
     };
     let out = html(&Page::Admin(v.clone()), &ctx(&json!({}))).await;
-    assert!(out.contains(&format!("href=\"/r/shop/admin?after={last}&amp;q=a%26b\"")), "{out}");
+    assert!(
+        out.contains(&format!("href=\"/r/shop/admin?after={last}&amp;q=a%26b\"")),
+        "{out}"
+    );
     assert!(out.contains(&format!("href=\"/r/shop/admin?invites_after={inv}\"")));
     assert!(out.contains("href=\"/r/shop/admin\">Back to the start"));
     assert!(out.contains("name=\"q\" value=\"a&amp;b\""));

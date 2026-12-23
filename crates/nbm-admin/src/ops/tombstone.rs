@@ -73,15 +73,17 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     let instance_head = match appended {
         Ok(h) => h,
         Err(e) => {
-        let p = paths.clone();
-        let removed = ctx
-            .pool
-            .run(move || remove_intent(&p.witness_dir(), &id))
-            .await;
-        if let Err(re) = removed {
-            eprintln!("admin: the intent of the refused tombstone of {id} was not removed: {re}");
-        }
-        return Err(e);
+            let p = paths.clone();
+            let removed = ctx
+                .pool
+                .run(move || remove_intent(&p.witness_dir(), &id))
+                .await;
+            if let Err(re) = removed {
+                eprintln!(
+                    "admin: the intent of the refused tombstone of {id} was not removed: {re}"
+                );
+            }
+            return Err(e);
         }
     };
     fault_point!("tombstone.commit");

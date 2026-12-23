@@ -356,7 +356,14 @@ async fn pending_page_invites_are_capped_per_admin_and_per_realm() {
     // Expired, used or socket-made invites do not count.
     invites_by(&front, &format!("admin_page:{a}"), 300, 0, old, now);
     invites_by(&front, "socket", 1_000, 1_000, old, now + 1_000);
-    invites_by(&front, &format!("admin_page:{a}"), 249, 3_000, old, now + 1_000);
+    invites_by(
+        &front,
+        &format!("admin_page:{a}"),
+        249,
+        3_000,
+        old,
+        now + 1_000,
+    );
     make(&front, &mut b, invite_req()).await;
     let (status, v, _) = act(&front, &mut b, INVITES, invite_req()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
@@ -367,7 +374,14 @@ async fn pending_page_invites_are_capped_per_admin_and_per_realm() {
     // The realm's cap counts every admin's page invites.
     let other = user(2);
     let mut c = signed_in_as(&front, &other, true, 0).await;
-    invites_by(&front, &format!("admin_page:{}", user(3)), 750, 5_000, old, now + 1_000);
+    invites_by(
+        &front,
+        &format!("admin_page:{}", user(3)),
+        750,
+        5_000,
+        old,
+        now + 1_000,
+    );
     let (status, v, _) = act(&front, &mut c, INVITES, invite_req()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "invites_full");

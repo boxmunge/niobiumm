@@ -1,6 +1,7 @@
 //! Finalise step 7: replays the journal after the snapshot's start onto the restored store
 //! (spec §4.5). A wrong replay could grant back revoked access, so every
 //! decision follows the replay rules in order: earlier rejections, the cut, then the subject.
+use super::arrivals;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nbm_journal::{Event, History, JournalLine, Origin};
@@ -10,7 +11,6 @@ use nbm_types::{ErrorCode, NbmError};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use super::arrivals;
 use std::collections::BTreeSet;
 
 /// Where the walk starts (`None`: an unknown start, nothing is walked) and the

@@ -1,5 +1,9 @@
 //! The admin pages' bounded reads: pages of members and invites, keyed reads and counts.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::arithmetic_side_effects)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod common;
 use common::*;
 use nbm_store::member_pages::*;
@@ -39,7 +43,11 @@ fn read<T: Send + 'static>(
 fn members(n: u32) -> String {
     (0..n)
         .map(|i| {
-            let name = if i % 3 == 0 { format!("Ann {i}") } else { format!("Bob {i}") };
+            let name = if i % 3 == 0 {
+                format!("Ann {i}")
+            } else {
+                format!("Bob {i}")
+            };
             member_sql(&uid(i).to_string(), &name, false, 0, i64::from(n - i / 2))
         })
         .collect()
@@ -47,16 +55,23 @@ fn members(n: u32) -> String {
 
 #[test]
 fn member_pages_walk_the_full_list_in_order() {
-    let (_d, mut store) = seeded(&(members(23) + &format!(
-        "INSERT INTO user_roles VALUES ('{}', 'z'), ('{}', 'a');",
-        uid(4),
-        uid(4)
-    )));
+    let (_d, mut store) = seeded(
+        &(members(23)
+            + &format!(
+                "INSERT INTO user_roles VALUES ('{}', 'z'), ('{}', 'a');",
+                uid(4),
+                uid(4)
+            )),
+    );
     let all = read(&mut store, list_members);
     let mut walked = Vec::new();
     let mut after = None;
     loop {
-        let q = MemberQuery { after, name: None, limit: 5 };
+        let q = MemberQuery {
+            after,
+            name: None,
+            limit: 5,
+        };
         let page = read(&mut store, move |tx| members_page(tx, &q));
         assert!(page.len() <= 5);
         let Some(last) = page.last() else { break };
@@ -73,11 +88,19 @@ fn member_pages_walk_the_full_list_in_order() {
 #[test]
 fn member_search_matches_names_ignoring_case() {
     let (_d, mut store) = seeded(&members(30));
-    let q = MemberQuery { after: None, name: Some("aNN".into()), limit: 100 };
+    let q = MemberQuery {
+        after: None,
+        name: Some("aNN".into()),
+        limit: 100,
+    };
     let page = read(&mut store, move |tx| members_page(tx, &q));
     assert_eq!(page.len(), 10);
     assert!(page.iter().all(|m| m.display_name.starts_with("Ann")));
-    let q = MemberQuery { after: Some(page[4].user_id), name: Some("ann".into()), limit: 100 };
+    let q = MemberQuery {
+        after: Some(page[4].user_id),
+        name: Some("ann".into()),
+        limit: 100,
+    };
     let rest = read(&mut store, move |tx| members_page(tx, &q));
     assert_eq!(rest, page[5..]);
 }
@@ -108,7 +131,9 @@ fn invite_pages_hold_only_pending_admin_page_invites() {
     let ids: Vec<_> = first.iter().map(|i| i.invite_id).collect();
     assert_eq!(ids, [inv(11), inv(10), inv(9), inv(8), inv(7)]);
     assert_eq!(first[0].name_hint.as_deref(), Some("Hint 11"));
-    let rest = read(&mut store, |tx| pending_invites_page(tx, NOW, Some(&inv(7)), 50));
+    let rest = read(&mut store, |tx| {
+        pending_invites_page(tx, NOW, Some(&inv(7)), 50)
+    });
     let ids: Vec<_> = rest.iter().map(|i| i.invite_id).collect();
     assert_eq!(ids, [inv(6), inv(5), inv(4), inv(2), inv(1), inv(0)]);
     assert!(read(&mut store, |tx| pending_invite(tx, NOW, &inv(50))).is_none());
@@ -126,10 +151,16 @@ fn pending_counts_and_recent_counts() {
     sql += &invite(11, "socket", 4_995, NOW + 10);
     sql += &invite(12, "admin_page:a", 4_999, NOW);
     let (_d, mut store) = seeded(&sql);
-    let counts = read(&mut store, |tx| pending_page_invite_counts(tx, NOW, "admin_page:a"));
+    let counts = read(&mut store, |tx| {
+        pending_page_invite_counts(tx, NOW, "admin_page:a")
+    });
     assert_eq!(counts, (5, 4));
-    let recent = read(&mut store, |tx| invites_created_since(tx, "admin_page:a", 4_000));
+    let recent = read(&mut store, |tx| {
+        invites_created_since(tx, "admin_page:a", 4_000)
+    });
     assert_eq!(recent, (1, Some(4_999)));
-    let recent = read(&mut store, |tx| invites_created_since(tx, "admin_page:b", 4_991));
+    let recent = read(&mut store, |tx| {
+        invites_created_since(tx, "admin_page:b", 4_991)
+    });
     assert_eq!(recent, (0, None));
 }

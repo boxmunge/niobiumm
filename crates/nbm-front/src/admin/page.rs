@@ -89,10 +89,14 @@ impl Loaded {
 /// Every member id an audit row or an invitation mentions.
 fn mentioned<'a>(audit: &'a [AuditRow], invites: &'a [InviteView]) -> Vec<UserId> {
     let in_audit = audit.iter().flat_map(|r| {
-        [r.actor_id.as_deref(), r.target.as_deref(), r.member_id.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(|id| UserId::parse(id).ok())
+        [
+            r.actor_id.as_deref(),
+            r.target.as_deref(),
+            r.member_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|id| UserId::parse(id).ok())
     });
     in_audit
         .chain(invites.iter().filter_map(|i| i.for_user_id))

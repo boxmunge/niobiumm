@@ -47,7 +47,11 @@ pub(super) fn removed(tx: &Transaction, cred: &[u8]) -> Result<(), StoreError> {
 
 /// A `user.reinvited`: the member's passkeys added so far are gone.
 pub(super) fn reinvited(tx: &Transaction, user: &str) -> Result<(), StoreError> {
-    run(tx, "DELETE FROM temp.replay_added WHERE user_id = ?1", [user])
+    run(
+        tx,
+        "DELETE FROM temp.replay_added WHERE user_id = ?1",
+        [user],
+    )
 }
 
 fn count(tx: &Transaction, sql: &str) -> Result<u64, StoreError> {

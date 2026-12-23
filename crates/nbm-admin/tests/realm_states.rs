@@ -79,16 +79,23 @@ async fn store_head_the_witness_never_recorded_is_awaiting_finalise() {
             seq: w.seq + ahead,
             hash: [1; 32],
         };
-        let mut store =
-            nbm_store::open_store(&env.store_path(slug), &rid(slug), nbm_store::OpenMode::Admin)
-                .unwrap();
+        let mut store = nbm_store::open_store(
+            &env.store_path(slug),
+            &rid(slug),
+            nbm_store::OpenMode::Admin,
+        )
+        .unwrap();
         store
             .write_tx(|tx| nbm_store::meta::set_journal_head(tx, head))
             .unwrap();
     }
     let admin = env.start_admin(LONG).await;
     for slug in ["shop", "blog"] {
-        assert_eq!(status_of(&admin, slug).await["state"], "awaiting_finalise", "{slug}");
+        assert_eq!(
+            status_of(&admin, slug).await["state"],
+            "awaiting_finalise",
+            "{slug}"
+        );
     }
 }
 

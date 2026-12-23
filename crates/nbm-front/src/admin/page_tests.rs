@@ -267,7 +267,11 @@ async fn admin_page_lists_members_and_invites_a_page_at_a_time() {
     let front = Front::new();
     let mut b = signed_in_as(&front, &user(1), true, 0).await;
     for n in 2..=70u8 {
-        let name = if n % 10 == 0 { format!("Zed {n}") } else { format!("Member {n}") };
+        let name = if n % 10 == 0 {
+            format!("Zed {n}")
+        } else {
+            format!("Member {n}")
+        };
         seed(&front, &user(n), &name, false, 0);
     }
     for _ in 0..55 {
@@ -282,7 +286,10 @@ async fn admin_page_lists_members_and_invites_a_page_at_a_time() {
     let (_, second, _) = b.get(&next).await;
     assert_eq!(member_rows(&second), 20);
     assert!(link_to(&second, "More members").is_none());
-    assert_eq!(link_to(&second, "Back to the start").as_deref(), Some(ADMIN));
+    assert_eq!(
+        link_to(&second, "Back to the start").as_deref(),
+        Some(ADMIN)
+    );
     let more = link_to(&first, "More invitations").expect("a next page of invitations");
     let (_, invites, _) = b.get(&more).await;
     assert_eq!(invites.matches("data-action=\"revoke\"").count(), 5);
@@ -292,9 +299,17 @@ async fn admin_page_lists_members_and_invites_a_page_at_a_time() {
     assert!(found.contains("value=\"zed\""));
     let (_, none, _) = b.get(&format!("{ADMIN}?q=nobody")).await;
     assert_eq!(member_rows(&none), 0);
-    assert!(none.contains("No member&#39;s name matches that search."), "{none}");
+    assert!(
+        none.contains("No member&#39;s name matches that search."),
+        "{none}"
+    );
     // A malformed or repeated window is refused.
-    for q in ["after=nonsense", "q=a&q=b", "page=2", &format!("q={}", "a".repeat(65))] {
+    for q in [
+        "after=nonsense",
+        "q=a&q=b",
+        "page=2",
+        &format!("q={}", "a".repeat(65)),
+    ] {
         let (status, _, _) = b.get(&format!("{ADMIN}?{q}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{q}");
     }

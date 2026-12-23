@@ -196,9 +196,11 @@ pub fn pending_invite(
     now: i64,
     id: &InviteId,
 ) -> Result<Option<InviteView>, StoreError> {
-    Ok(invites_where(tx, "AND invite_id = ?2", &[&now, &id.to_string()])?
-        .into_iter()
-        .next())
+    Ok(
+        invites_where(tx, "AND invite_id = ?2", &[&now, &id.to_string()])?
+            .into_iter()
+            .next(),
+    )
 }
 
 /// The oldest invite pending at `now` that was made for `user` (a new invitation for an

@@ -40,13 +40,21 @@ pub(crate) const MAKE_WINDOW: i64 = 600;
 
 /// Whether `creator` may make another invitation at `now`: under its pace, its own share of
 /// pending invitations and the realm's.
-fn may_make(tx: &rusqlite::Transaction, creator: &str, now: i64) -> Result<Option<Deny>, StoreError> {
+fn may_make(
+    tx: &rusqlite::Transaction,
+    creator: &str,
+    now: i64,
+) -> Result<Option<Deny>, StoreError> {
     let since = now.saturating_sub(MAKE_WINDOW).saturating_add(1);
     let (made, oldest) = member_pages::invites_created_since(tx, creator, since)?;
     if made >= MADE_PER_WINDOW {
         // `oldest` is set whenever `made` is not zero; it leaves the window at `oldest + 600`.
-        let left = oldest.map_or(MAKE_WINDOW, |o| o.saturating_add(MAKE_WINDOW).saturating_sub(now));
-        return Ok(Some(Deny::Throttled(u64::try_from(left).unwrap_or(1).max(1))));
+        let left = oldest.map_or(MAKE_WINDOW, |o| {
+            o.saturating_add(MAKE_WINDOW).saturating_sub(now)
+        });
+        return Ok(Some(Deny::Throttled(
+            u64::try_from(left).unwrap_or(1).max(1),
+        )));
     }
     let (realm, own) = member_pages::pending_page_invite_counts(tx, now, creator)?;
     if realm >= PENDING_PER_REALM || own >= PENDING_PER_ADMIN {

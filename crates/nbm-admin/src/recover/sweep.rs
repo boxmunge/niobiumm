@@ -144,9 +144,13 @@ impl Sweep {
         if !audit || ended.is_empty() {
             return Ok(());
         }
-        let mut details = ended.details();
-        details["user_id"] = json!(self.user.to_string());
-        details["reason"] = json!(end_reason(self.op));
+        let details = json!({
+            "user_id": self.user.to_string(),
+            "reason": end_reason(self.op),
+            "sessions_ended": ended.sessions_ended,
+            "families_revoked": ended.families_revoked,
+            "invites_voided": ended.invites_voided,
+        });
         let entry = AuditEntry {
             at: now,
             actor_kind: "system".into(),

@@ -84,9 +84,12 @@ fn run(job: &MemberOp, ttl: i64) -> Result<Value, NbmError> {
     let hook = |tx: &Transaction| -> Result<Value, StoreError> {
         let (e, removed) = reinvite(tx, &user, &rows, now)?;
         counts.set((removed, e.sessions_ended, e.families_revoked));
-        let mut details = e.details();
-        details["passkeys_removed"] = json!(removed);
-        Ok(details)
+        Ok(json!({
+            "sessions_ended": e.sessions_ended,
+            "families_revoked": e.families_revoked,
+            "invites_voided": e.invites_voided,
+            "passkeys_removed": removed,
+        }))
     };
     let details = json!({"user_id": user.to_string(), "invite_id": invite_id.to_string()});
     job.commit(

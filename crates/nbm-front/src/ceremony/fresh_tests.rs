@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    clippy::string_slice
+)]
 use super::MAX_LIVE_SESSIONS_PER_MEMBER;
 use crate::ceremony::harness::{enrol_member, Front};
 use nbm_testkit::passkey::{Knobs, TestAuthenticator};
@@ -34,7 +40,11 @@ async fn sign_in(front: &Front, auth: &mut TestAuthenticator) {
 async fn a_member_holds_at_most_the_session_limit() {
     let front = Front::new();
     let mut auth = TestAuthenticator::new();
-    let user = enrol_member(&front, &mut auth, 1, &Knobs::default()).await;
+    enrol_member(&front, &mut auth, 1, &Knobs::default()).await;
+    let user: String = rusqlite::Connection::open(front.store_path())
+        .unwrap()
+        .query_row("SELECT user_id FROM users", [], |r| r.get(0))
+        .unwrap();
     let max = i64::try_from(MAX_LIVE_SESSIONS_PER_MEMBER).unwrap();
     let live =
         format!("SELECT COUNT(*) FROM sessions WHERE user_id = '{user}' AND ended_at IS NULL");
@@ -45,10 +55,10 @@ async fn a_member_holds_at_most_the_session_limit() {
         c.execute(
             "INSERT INTO sessions (session_hash, public_sid, user_id, created_at, last_seen_at, \
              idle_expires_at, absolute_expires_at, auth_time, credential_id, amr) \
-             VALUES (randomblob(32), ?1, ?2, ?3, ?3, 99999999999, 99999999999, ?3, NULL, 'x')",
+             VALUES (randomblob(32), ?1, ?2, ?3, ?3, 99999999999, 99999999999, ?3, NULL, '[\"hwk\"]')",
             rusqlite::params![format!("01jf77{i:020}"), user, i],
         )
-        .unwrap();
+        .expect("seed a session");
     }
     drop(c);
     assert_eq!(front.query_i64(&live), max);

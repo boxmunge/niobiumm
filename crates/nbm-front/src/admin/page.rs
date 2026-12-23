@@ -6,6 +6,7 @@ use crate::ceremony::ADMIN_JS;
 use crate::cookies::{BoundCookie, FormPurpose, FormToken};
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
+use crate::mw::source_share::ShareTicket;
 use crate::pages::activity::lines;
 use crate::pages::msg::Msg;
 use crate::pages::{respond, AdminMemberView, AdminPaging, AdminTokens, AdminView, Page, PageCtx};
@@ -13,7 +14,8 @@ use crate::realm_ctx::RealmCtx;
 use crate::session::SessionCtx;
 use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
+use axum::Extension;
 use nbm_store::audit::{self, AuditRow};
 use nbm_store::config::RoleState;
 use nbm_store::member_pages::{self, InviteView, MemberQuery};
@@ -238,6 +240,16 @@ fn not_admin(realm: &RealmCtx, ctx: &PageCtx) -> Response {
     respond(&page, ctx, &realm.logger)
 }
 
+/// Counts the largest answer against the request's share before a page is built, once the
+/// member is known to be an admin; `Some` (any answer: the share layer replaces it with `503`)
+/// when the answer bytes are taken.
+fn reserve(ticket: &ShareTicket) -> Option<Response> {
+    ticket
+        .reserve_largest_answer()
+        .is_err()
+        .then(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
+}
+
 fn active_roles(realm: &RealmCtx) -> Vec<RoleName> {
     realm
         .config
@@ -260,6 +272,7 @@ pub(super) async fn page(
     State(state): State<AppState>,
     Path((_realm,)): Path<(String,)>,
     RawQuery(query): RawQuery,
+    Extension(ticket): Extension<ShareTicket>,
     realm: RealmCtx,
     session: SessionCtx,
     ctx: PageCtx,
@@ -274,6 +287,9 @@ pub(super) async fn page(
     };
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
+    }
+    if let Some(busy) = reserve(&ticket) {
+        return busy;
     }
     let names: BTreeMap<String, String> = loaded
         .names
@@ -316,6 +332,7 @@ pub(super) async fn page(
 pub(super) async fn member_page(
     State(state): State<AppState>,
     Path((_realm, user_id)): Path<(String, String)>,
+    Extension(ticket): Extension<ShareTicket>,
     realm: RealmCtx,
     session: SessionCtx,
     ctx: PageCtx,
@@ -330,6 +347,9 @@ pub(super) async fn member_page(
     };
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
+    }
+    if let Some(busy) = reserve(&ticket) {
+        return busy;
     }
     let (Some(user), Some(member)) = (user, loaded.members.into_iter().next()) else {
         return not_found();

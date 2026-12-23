@@ -21,7 +21,8 @@
 //!   unread answer waits in front, where those bounds see it.
 //! - Each client address, and each authenticated app client, holds only a small share of
 //!   front's requests at once (`mw::source_share`), so one cannot take every body place,
-//!   request place or connection.
+//!   request place or connection; an address's requests with a body have their own, smaller
+//!   share, so filling the body places takes many addresses.
 //! - When every connection place is taken, the [`WIND_DOWN_BATCH`] oldest connections are
 //!   asked to close once idle, and a new connection waits up to [`PLACE_WAIT`] for a place,
 //!   rather than idle ones crowding out new work.

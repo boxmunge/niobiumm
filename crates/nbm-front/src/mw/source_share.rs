@@ -5,9 +5,11 @@
 //! address, or the IPv6 `/56` prefix. Each share bounds the requests between this layer and
 //! the end of their answers (a body being read, a request waiting for or holding a place, an
 //! answer being written); a few more wait up to [`SOURCE_WAIT`] for one of those, and the rest
-//! get `503` with `Retry-After` at once. There are three kinds of share:
-//! - a source's share for ordinary requests: [`SOURCE_SHARE`] at once, [`SOURCE_QUEUE`]
-//!   waiting;
+//! get `503` with `Retry-After` at once. There are four kinds of share:
+//! - a source's share for requests with a body: [`BODY_SHARE`] at once, [`BODY_QUEUE`]
+//!   waiting, so a source holds only a small part of the body places;
+//! - a source's share for ordinary requests without a body: [`SOURCE_SHARE`] at once,
+//!   [`SOURCE_QUEUE`] waiting;
 //! - a source's share for light requests, `GET`s with no body whose small answers take about
 //!   a millisecond (the gate check, discovery and JWKS): [`LIGHT_SHARE`] at once,
 //!   [`LIGHT_QUEUE`] waiting, so a page loading many gated assets at once, or an office behind
@@ -19,12 +21,18 @@
 //!   as one browser, and a request that does not authenticate stays in its source's share.
 //!
 //! Every share is small next to front's own budgets, so one source cannot hold every body
-//! place, request place or connection.
+//! place, request place or connection: filling the body places takes
+//! `BODY_PLACES / BODY_SHARE` sources.
 //!
 //! An answer's bytes are counted from the moment it leaves the handler until the connection
 //! has taken its last byte, against [`SOURCE_RESPONSE_BYTES`] for its share and
 //! [`RESPONSE_BYTES`] for all shares together. A request is admitted only while both are
-//! under their budget; over either it gets `503` before its handler runs. An answer the
+//! under their budget; over either it gets `503` before its handler runs. A handler about to
+//! build one of the largest answers (the admin pages, once the member is known to be a realm
+//! admin) reserves [`MAX_RESPONSE`] first ([`ShareTicket::reserve_largest_answer`]), so a
+//! burst of them is held to the budget before any is built. Bytes are only ever counted
+//! against a request that holds its place, and given back when that hold goes, whichever way
+//! the request ends. An answer the
 //! handler has built is always sent, and counted, even when it takes the bytes past the
 //! budget: it may record a change already committed (a rotated refresh token, a new session),
 //! so it is never dropped. The answer is handed over in pieces of at most [`CHUNK`], so the
@@ -57,6 +65,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_layer::Layer;
 use tower_service::Service;
 
+/// The most requests with a body one source has in front at once.
+pub const BODY_SHARE: usize = 8;
+/// The most requests with a body of one source waiting for its share.
+pub const BODY_QUEUE: usize = 8;
 /// The most ordinary requests one source has in front at once.
 pub const SOURCE_SHARE: usize = 16;
 /// The most ordinary requests of one source waiting for its share; more are refused at once.
@@ -99,6 +111,7 @@ impl Source {
 enum Key {
     Ordinary(Source),
     Light(Source),
+    Body(Source),
     Client(RealmId, ClientId),
 }
 
@@ -114,6 +127,7 @@ pub(crate) struct Places {
 pub(crate) struct ShareLimits {
     pub ordinary: Places,
     pub light: Places,
+    pub body: Places,
     pub client: Places,
     pub wait: Duration,
     pub response_bytes: usize,
@@ -131,6 +145,10 @@ impl ShareLimits {
             share: LIGHT_SHARE,
             queue: LIGHT_QUEUE,
         },
+        body: Places {
+            share: BODY_SHARE,
+            queue: BODY_QUEUE,
+        },
         client: Places {
             share: CLIENT_SHARE,
             queue: CLIENT_QUEUE,
@@ -145,6 +163,7 @@ impl ShareLimits {
         match key {
             Key::Ordinary(_) => self.ordinary,
             Key::Light(_) => self.light,
+            Key::Body(_) => self.body,
             Key::Client(..) => self.client,
         }
     }
@@ -197,10 +216,11 @@ impl Shares {
             .is_none_or(|e| e.bytes < self.limits.source_bytes)
     }
 
-    /// One of `key`'s places, waiting for it up to the limit, with `reserve` answer bytes
-    /// counted from admission; `None` when the share's queue is full, its answer bytes are, or
-    /// the wait ran out.
-    async fn take(self: &Arc<Self>, key: Key, reserve: usize) -> Option<Held> {
+    /// One of `key`'s places, waiting for it up to the limit; `None` when the share's queue is
+    /// full, its answer bytes are, or the wait ran out. Nothing but the user count is changed
+    /// before the wait, and the user count goes with `User`, so dropping the wait leaves
+    /// nothing behind.
+    async fn take(self: &Arc<Self>, key: Key) -> Option<Held> {
         let places = {
             let mut table = self.table();
             if !self.bytes_allow(&table, &key) {
@@ -218,27 +238,22 @@ impl Shares {
                 return None;
             }
             entry.users = entry.users.saturating_add(1);
-            entry.bytes = entry.bytes.saturating_add(reserve);
-            let places = Arc::clone(&entry.places);
-            table.bytes = table.bytes.saturating_add(reserve);
-            places
+            Arc::clone(&entry.places)
         };
         let user = User {
             shares: Arc::clone(self),
             key,
         };
         let wait = crate::deadline::bounded(self.limits.wait);
-        match tokio::time::timeout(wait, places.acquire_owned()).await {
-            Ok(Ok(place)) => Some(Held {
-                bytes: reserve,
-                _place: place,
-                user,
-            }),
-            _ => {
-                self.release(&key, reserve);
-                None
-            }
-        }
+        let place = tokio::time::timeout(wait, places.acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        Some(Held {
+            bytes: 0,
+            _place: place,
+            user,
+        })
     }
 
     /// Lets go of `n` answer bytes counted against `key`'s share and the total.
@@ -260,11 +275,24 @@ struct User {
 impl Drop for User {
     fn drop(&mut self) {
         let mut table = self.shares.table();
-        if let Some(entry) = table.entries.get_mut(&self.key) {
-            entry.users = entry.users.saturating_sub(1);
-            if entry.users == 0 {
-                table.entries.remove(&self.key);
-            }
+        let Some(entry) = table.entries.get_mut(&self.key) else {
+            return;
+        };
+        entry.users = entry.users.saturating_sub(1);
+        if entry.users > 0 {
+            return;
+        }
+        let left = entry.bytes;
+        table.entries.remove(&self.key);
+        if left > 0 {
+            // Every hold gives its bytes back before its user goes, so this is a counting bug:
+            // logged, and the total corrected so it cannot outlive the share.
+            table.bytes = table.bytes.saturating_sub(left);
+            drop(table);
+            let what = "a share went with answer bytes still counted against it";
+            self.shares
+                .log
+                .emit(Line::new(Level::Error, "wiring_bug", what).status(500));
         }
     }
 }
@@ -314,6 +342,11 @@ pub struct ShareTicket {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientShareFull;
 
+/// The answer bytes are taken; the request is answered `503` with `Retry-After` (this layer
+/// writes that answer, whatever the handler returns).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnswerBytesFull;
+
 impl ShareTicket {
     fn slot(&self) -> MutexGuard<'_, Option<Held>> {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
@@ -343,8 +376,38 @@ impl ShareTicket {
             }
             *slot = None;
         }
-        let held = self.shares.take(key, 0).await.ok_or(ClientShareFull)?;
+        let held = self.shares.take(key).await.ok_or(ClientShareFull)?;
         *self.slot() = Some(held);
+        Ok(())
+    }
+
+    /// Counts the largest answer ([`MAX_RESPONSE`]) against the request's share and the total
+    /// before the handler builds an answer that may be that large; the answer's own size
+    /// replaces it once built. Call it only once the request is known to need it (the realm
+    /// admin pages, after the admin check), so a request nobody has authenticated never holds
+    /// answer bytes.
+    ///
+    /// # Errors
+    /// [`AnswerBytesFull`] when the share's or the total's answer bytes are at their budget;
+    /// the request lets go of its place and is answered `503`.
+    pub fn reserve_largest_answer(&self) -> Result<(), AnswerBytesFull> {
+        let mut slot = self.slot();
+        let Some(held) = slot.as_mut() else {
+            return Err(AnswerBytesFull);
+        };
+        let n = self.shares.limits.max_response;
+        let mut table = self.shares.table();
+        if !self.shares.bytes_allow(&table, &held.user.key) {
+            drop(table);
+            // Its hold gives back what it counted; the slot lock is held, the table's is not.
+            *slot = None;
+            return Err(AnswerBytesFull);
+        }
+        table.bytes = table.bytes.saturating_add(n);
+        if let Some(entry) = table.entries.get_mut(&held.user.key) {
+            entry.bytes = entry.bytes.saturating_add(n);
+        }
+        held.bytes = held.bytes.saturating_add(n);
         Ok(())
     }
 }
@@ -405,17 +468,17 @@ fn is_light(parts: &Parts) -> bool {
             .is_some_and(|(_, tail)| matches!(tail, "jwks" | ".well-known/openid-configuration"))
 }
 
-/// A `GET` of the realm admin page or one of its member pages: the largest answers front
-/// builds, up to [`MAX_RESPONSE`]. Their bytes are counted from admission, so a burst of
-/// them is held to the answer budget before any is built.
-fn is_admin_page(parts: &Parts) -> bool {
-    parts.method == Method::GET
-        && parts
-            .uri
-            .path()
-            .strip_prefix("/r/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, tail)| tail == "admin" || tail.starts_with("admin/"))
+/// The share a request is held under: a request with a body still to be read is held under
+/// its source's body share whatever its route, so a light place is only ever held by a `GET`
+/// with no body.
+fn key_for(parts: &Parts, bodiless: bool, source: Source) -> Key {
+    if !bodiless {
+        Key::Body(source)
+    } else if is_light(parts) {
+        Key::Light(source)
+    } else {
+        Key::Ordinary(source)
+    }
 }
 
 async fn middleware(State(shares): State<Arc<Shares>>, req: Request, next: Next) -> Response {
@@ -433,18 +496,8 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
         let what = "the client address is missing: the client-IP layer must run outside the source-share layer";
         return wiring_bug(&shares, &head, None, what);
     };
-    let source = Source::of(ip);
-    let key = if is_light(&parts) {
-        Key::Light(source)
-    } else {
-        Key::Ordinary(source)
-    };
-    let reserve = if is_admin_page(&parts) {
-        shares.limits.max_response
-    } else {
-        0
-    };
-    let Some(held) = shares.take(key, reserve).await else {
+    let key = key_for(&parts, body.is_end_stream(), Source::of(ip));
+    let Some(held) = shares.take(key).await else {
         return busy(&head);
     };
     let ticket = ShareTicket {
@@ -457,7 +510,8 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
     let held = ticket.slot().take();
     match held {
         Some(held) => count_answer(&shares, &head, held, resp).await,
-        // The handler moved the request to a client share that had no place for it.
+        // The handler moved the request to a client share that had no place for it, or found
+        // the answer bytes taken.
         None => busy(&head),
     }
 }

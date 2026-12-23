@@ -2,7 +2,8 @@
 //! [`BODY_TIMEOUT`], and at no less than [`BODY_MIN_RATE`] once [`BODY_GRACE`] has passed;
 //! the body is read whole here, before admission and any handler. At most
 //! [`BODY_PLACES`] requests with a body are read or held at once: a request waits up to
-//! [`IN_FLIGHT_WAIT`] for a place, then gets `503`. A request without a body takes no place.
+//! [`IN_FLIGHT_WAIT`] for a place, then gets `503`. A request without a body takes no place,
+//! and a `GET` or `HEAD` with one gets `400` at once: no such route reads a body.
 use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
 use crate::http::serve::{BODY_GRACE, BODY_MIN_RATE, BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
@@ -12,7 +13,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use axum::http::request::Parts;
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::Route;
@@ -112,6 +113,9 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
     }
     if body.is_end_stream() {
         return next.run(Request::from_parts(parts, body)).await;
+    }
+    if parts.method == Method::GET || parts.method == Method::HEAD {
+        return refuse(StatusCode::BAD_REQUEST);
     }
     // Held until the response, so the bodies in memory never outnumber the places.
     let wait = crate::deadline::bounded(places.wait);
@@ -229,6 +233,33 @@ mod tests {
         assert_eq!(text(held).await, "20480");
         let ok = HttpRequest::post("/p").body(Body::from("abc")).unwrap();
         assert_eq!(app.oneshot(ok).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_body_on_a_get_or_head_is_refused_without_a_place() {
+        let app = Router::new()
+            .route("/p", post(echo_len))
+            .route("/g", axum::routing::get(|| async { "ok" }))
+            .layer(layer_with(1, Duration::from_secs(5)));
+        // Every body place is taken.
+        let held = tokio::spawn(app.clone().oneshot(drip(2048, Duration::from_secs(1), 4)));
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        for m in [axum::http::Method::GET, axum::http::Method::HEAD] {
+            let req = HttpRequest::builder()
+                .method(m.clone())
+                .uri("/g")
+                .header("content-length", "10")
+                .body(Body::new(Stalled))
+                .unwrap();
+            let r = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{m}");
+        }
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // A GET without a body is served as before.
+        let get = HttpRequest::get("/g").body(Body::empty()).unwrap();
+        assert_eq!(app.oneshot(get).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(held.await.unwrap().unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]

@@ -1,7 +1,9 @@
 //! The signer audit's files (spec §2.4): the current file and numbered older generations
 //! (`.1` newest). Retention is by time, not by volume: a generation is discarded only once its
 //! newest record is older than the retention window, and when the size budget is reached
-//! inside that window the audit refuses the write instead of discarding records.
+//! inside that window a write is refused instead of discarding records. The last
+//! [`RESERVED_GENERATIONS`] files of the budget are reserved: per-signature detail stops
+//! short of them, so the compact count lines written instead always have room.
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -15,11 +17,15 @@ pub const MAX_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_GENERATIONS: u32 = 63;
 /// No record younger than this is ever discarded.
 pub const RETAIN_SECS: i64 = 7 * 86_400;
+/// Generations only [`Share::Reserved`] writes may rotate into (70 MiB of the 640 MiB).
+pub const RESERVED_GENERATIONS: u32 = 7;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Policy {
     pub max_bytes: u64,
     pub max_generations: u32,
+    /// How many of `max_generations` only [`Share::Reserved`] writes may use.
+    pub reserved_generations: u32,
     pub retain_secs: i64,
 }
 
@@ -27,8 +33,18 @@ impl Policy {
     pub const DEFAULT: Self = Self {
         max_bytes: MAX_BYTES,
         max_generations: MAX_GENERATIONS,
+        reserved_generations: RESERVED_GENERATIONS,
         retain_secs: RETAIN_SECS,
     };
+}
+
+/// Which part of the budget a write may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Share {
+    /// Per-signature lines: every generation but the reserved ones.
+    Detail,
+    /// Count lines and the audit's own notes: the whole budget.
+    Reserved,
 }
 
 #[derive(Debug)]
@@ -95,8 +111,10 @@ fn span(path: &Path) -> io::Result<Span> {
 pub struct Files {
     path: PathBuf,
     policy: Policy,
-    /// While set, the budget is full until this time: writes are refused without touching disk.
-    full_until: Option<i64>,
+    /// While set, the share is full until this time: its writes are refused without
+    /// touching disk.
+    detail_full_until: Option<i64>,
+    reserved_full_until: Option<i64>,
 }
 
 impl Files {
@@ -104,7 +122,8 @@ impl Files {
         Self {
             path,
             policy,
-            full_until: None,
+            detail_full_until: None,
+            reserved_full_until: None,
         }
     }
 
@@ -114,22 +133,29 @@ impl Files {
         PathBuf::from(p)
     }
 
-    /// Whether writes are refused at `now` because the budget is full.
-    pub fn refusing(&self, now: i64) -> bool {
-        self.full_until.is_some_and(|u| now < u)
+    fn full_until(&self, share: Share) -> Option<i64> {
+        match share {
+            Share::Detail => self.detail_full_until,
+            Share::Reserved => self.reserved_full_until,
+        }
     }
 
-    /// `Full` while the budget is used up at `now`, without touching disk.
-    pub fn check_room(&self, now: i64) -> Result<(), AuditError> {
-        match self.full_until {
+    /// Whether `share`'s writes are refused at `now` because its part of the budget is full.
+    pub fn refusing(&self, share: Share, now: i64) -> bool {
+        self.full_until(share).is_some_and(|u| now < u)
+    }
+
+    /// `Full` while `share`'s part of the budget is used up at `now`, without touching disk.
+    pub fn check_room(&self, share: Share, now: i64) -> Result<(), AuditError> {
+        match self.full_until(share) {
             Some(until) if now < until => Err(AuditError::Full { until }),
             _ => Ok(()),
         }
     }
 
     /// Appends `bytes` (one or more whole lines), rotating first if the file would pass its cap.
-    pub fn append(&mut self, now: i64, bytes: &[u8]) -> Result<(), AuditError> {
-        self.check_room(now)?;
+    pub fn append(&mut self, now: i64, share: Share, bytes: &[u8]) -> Result<(), AuditError> {
+        self.check_room(share, now)?;
         let size = match fs::metadata(&self.path) {
             Ok(m) => m.len(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
@@ -137,7 +163,7 @@ impl Files {
         };
         let projected = size.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
         if size > 0 && projected > self.policy.max_bytes {
-            self.rotate(now)?;
+            self.rotate(now, share)?;
         }
         let mut f = OpenOptions::new()
             .create(true)
@@ -158,7 +184,7 @@ impl Files {
             .unwrap_or(u32::MAX)
     }
 
-    fn rotate(&mut self, now: i64) -> Result<(), AuditError> {
+    fn rotate(&mut self, now: i64, share: Share) -> Result<(), AuditError> {
         let floor = now.saturating_sub(self.policy.retain_secs);
         let mut k = self.generations();
         // Oldest first: a generation goes only once its newest record has left the window.
@@ -179,23 +205,45 @@ impl Files {
             fs::remove_file(&old)?;
             k = k.saturating_sub(1);
         }
-        if k >= self.policy.max_generations {
+        let limit = match share {
+            Share::Detail => self
+                .policy
+                .max_generations
+                .saturating_sub(self.policy.reserved_generations),
+            Share::Reserved => self.policy.max_generations,
+        };
+        if k >= limit {
             let s = span(&self.generation(k))?;
             let until = s
                 .last
                 .saturating_add(self.policy.retain_secs)
                 .saturating_add(1);
-            self.full_until = Some(until);
+            let what = match share {
+                Share::Detail => {
+                    self.detail_full_until = Some(until);
+                    "per-signature detail is paused and signatures are counted instead \
+                     (signing continues)"
+                }
+                Share::Reserved => {
+                    self.reserved_full_until = Some(until);
+                    "the reserved files are full too: counts are held in memory and written \
+                     once there is room (signing continues)"
+                }
+            };
             eprintln!(
-                "signer: audit: refusing to sign: {} files are full and the oldest has records \
-                 until {}, inside the {}-second retention; signing resumes at {until}",
+                "signer: audit: {} files are full and the oldest has records until {}, inside \
+                 the {}-second retention; {what} until {until}",
                 k.saturating_add(1),
                 s.last,
                 self.policy.retain_secs
             );
             return Err(AuditError::Full { until });
         }
-        self.full_until = None;
+        // Room for detail is room for everything.
+        if share == Share::Detail {
+            self.detail_full_until = None;
+        }
+        self.reserved_full_until = None;
         for n in (1..=k).rev() {
             fs::rename(self.generation(n), self.generation(n.saturating_add(1)))?;
         }
@@ -211,8 +259,10 @@ mod tests {
     const POLICY: Policy = Policy {
         max_bytes: 70,
         max_generations: 3,
+        reserved_generations: 0,
         retain_secs: 1_000,
     };
+    const D: Share = Share::Detail;
 
     fn line(at: i64) -> Vec<u8> {
         format!("{{\"at\":{at},\"pad\":\"xxxxxxxxxxxxxxx\"}}\n").into_bytes()
@@ -233,23 +283,23 @@ mod tests {
         let mut f = Files::new(d.path().join("a.jsonl"), POLICY);
         // Two lines per file: the current file and three generations hold eight lines.
         for at in 0..8 {
-            f.append(at, &line(at)).unwrap();
+            f.append(at, D, &line(at)).unwrap();
         }
         assert_eq!(
             names(d.path()),
             ["a.jsonl", "a.jsonl.1", "a.jsonl.2", "a.jsonl.3"]
         );
-        let refused = f.append(8, &line(8));
+        let refused = f.append(8, D, &line(8));
         assert!(
             matches!(refused, Err(AuditError::Full { until: 1_002 })),
             "{refused:?}"
         );
-        assert!(f.refusing(1_001));
+        assert!(f.refusing(D, 1_001));
         assert_eq!(span(&f.generation(3)).unwrap().first, 0);
         // Nothing on disk changed, and the refusal holds without reading the files again.
         fs::write(f.generation(3), "not json\n").unwrap();
         assert!(matches!(
-            f.append(1_001, &line(1_001)),
+            f.append(1_001, D, &line(1_001)),
             Err(AuditError::Full { .. })
         ));
     }
@@ -259,11 +309,11 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut f = Files::new(d.path().join("a.jsonl"), POLICY);
         for at in 0..8 {
-            f.append(at, &line(at)).unwrap();
+            f.append(at, D, &line(at)).unwrap();
         }
         // At 1_004 the two oldest generations (newest records 1 and 3) are past the window.
-        f.append(1_004, &line(1_004)).unwrap();
-        assert!(!f.refusing(1_004));
+        f.append(1_004, D, &line(1_004)).unwrap();
+        assert!(!f.refusing(D, 1_004));
         assert_eq!(names(d.path()), ["a.jsonl", "a.jsonl.1", "a.jsonl.2"]);
         assert_eq!(span(&f.generation(2)).unwrap().first, 4);
         assert_eq!(span(&f.generation(1)).unwrap().first, 6);
@@ -275,12 +325,44 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let mut f = Files::new(d.path().join("a.jsonl"), POLICY);
         for at in 0..8 {
-            f.append(at, &line(at)).unwrap();
+            f.append(at, D, &line(at)).unwrap();
         }
         fs::write(f.generation(3), "not json\n").unwrap();
         assert!(matches!(
-            f.append(5_000, &line(5_000)),
+            f.append(5_000, D, &line(5_000)),
             Err(AuditError::Io(_))
         ));
+    }
+
+    #[test]
+    fn detail_stops_short_of_the_reserved_files() {
+        let d = tempfile::tempdir().unwrap();
+        let policy = Policy {
+            reserved_generations: 2,
+            ..POLICY
+        };
+        let mut f = Files::new(d.path().join("a.jsonl"), policy);
+        // Detail may fill the current file and one generation: four lines.
+        for at in 0..4 {
+            f.append(at, D, &line(at)).unwrap();
+        }
+        assert!(matches!(
+            f.append(4, D, &line(4)),
+            Err(AuditError::Full { until: 1_002 })
+        ));
+        assert!(f.refusing(D, 4));
+        assert!(!f.refusing(Share::Reserved, 4));
+        // The reserved writes still have two more files.
+        for at in 4..8 {
+            f.append(at, Share::Reserved, &line(at)).unwrap();
+        }
+        assert!(matches!(
+            f.append(8, Share::Reserved, &line(8)),
+            Err(AuditError::Full { .. })
+        ));
+        assert_eq!(
+            names(d.path()),
+            ["a.jsonl", "a.jsonl.1", "a.jsonl.2", "a.jsonl.3"]
+        );
     }
 }

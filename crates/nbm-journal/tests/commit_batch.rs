@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use nbm_journal::{
-    commit, read_intent, write_intent, Event, IntentExtra, IntentRecord, JournalFile, OpCommit,
-    OUTBOX_BATCH, OUTBOX_BATCH_BYTES,
+    commit, commit_commuting, read_intent, write_intent, Event, IntentExtra, IntentRecord,
+    JournalFile, OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES,
 };
 use nbm_store::{outbox, Store};
 use serde_json::{json, Value};
@@ -179,17 +179,7 @@ fn an_op_with_its_own_open_intent_and_a_large_outbox_is_refused_untouched() {
     let (mut jf, mut store) = env.create_realm();
     let n = ROWS_PER_COMMIT + 1;
     stage_many(&mut store, &(0..n).map(role).collect::<Vec<_>>());
-    let open = IntentRecord {
-        op: "keys.rotate".into(),
-        args_redacted: json!({}),
-        target_config: None,
-        head_before: jf.head(),
-        lines: Vec::new(),
-        staging_ids: Vec::new(),
-        step: "intent".into(),
-        kids: Vec::new(),
-        rows: None,
-    };
+    let open = own_open_intent(&jf);
     write_intent(&env.witness, &env.rid, &open).unwrap();
     let hook = || Ok(());
     let clock = FixedClock(NOW);
@@ -203,4 +193,55 @@ fn an_op_with_its_own_open_intent_and_a_large_outbox_is_refused_untouched() {
     assert_eq!(jf.head().seq, 2);
     assert_eq!(read_intent(&env.witness, &env.rid).unwrap(), Some(open));
     assert_eq!(outbox_len(&mut store), n);
+}
+
+fn own_open_intent(jf: &JournalFile) -> IntentRecord {
+    IntentRecord {
+        op: "keys.rotate".into(),
+        args_redacted: json!({}),
+        target_config: None,
+        head_before: jf.head(),
+        lines: Vec::new(),
+        staging_ids: Vec::new(),
+        step: "intent".into(),
+        kids: Vec::new(),
+        rows: None,
+    }
+}
+
+#[test]
+fn a_key_change_with_its_own_open_intent_commits_over_a_large_outbox() {
+    let env = Env::new();
+    let (mut jf, mut store) = env.create_realm();
+    let n = 2 * ROWS_PER_COMMIT + 3;
+    stage_many(&mut store, &(0..n).map(role).collect::<Vec<_>>());
+    write_intent(&env.witness, &env.rid, &own_open_intent(&jf)).unwrap();
+    let hook = || Ok(());
+    let clock = FixedClock(NOW);
+    let head = commit_commuting(
+        &mut ctx(&env, &mut jf, &clock),
+        &mut store,
+        op_with_hook(&hook),
+    )
+    .unwrap();
+    // One batch ahead of the op's line; the rest waits for the next flush, in order.
+    assert_eq!(head.seq, 2 + u64::try_from(ROWS_PER_COMMIT).unwrap() + 1);
+    assert_eq!(
+        read_lines(&env.journal).last().unwrap()["event"],
+        "keys.rotated"
+    );
+    assert!(read_intent(&env.witness, &env.rid).unwrap().is_none());
+    assert_eq!(outbox_len(&mut store), n - ROWS_PER_COMMIT);
+    flush(&env, &mut jf, &mut store, NOW);
+    assert_eq!(outbox_len(&mut store), 0);
+    let lines = read_lines(&env.journal);
+    let roles: Vec<&Value> = lines[2..]
+        .iter()
+        .filter(|l| l["event"] == "role.assigned")
+        .map(|l| &l["subject"]["role"])
+        .collect();
+    assert_eq!(roles.len(), n);
+    for (i, r) in roles.iter().enumerate() {
+        assert_eq!(**r, format!("r{i}"));
+    }
 }

@@ -21,7 +21,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use nbm_store::families;
-use nbm_store::members::{self, UserState};
+use nbm_store::members::{self, UserFacts, UserState};
 use nbm_store::{deny, refresh, sessions, StoreError};
 use nbm_types::{NbmError, RoleName};
 use serde_json::{json, Value};
@@ -99,21 +99,24 @@ struct Live {
     roles: Vec<RoleName>,
 }
 
-/// The one store read: the live re-checks, then the live name and roles. `Err(reason)` is a
-/// refusal.
-fn recheck(
+/// Whether the verified access token `c` is still live at `now`: not on the deny list, its
+/// user active, its family live and this client's and this user's, its passkey present and, for
+/// a session-bound token, its session still the family's. `Err(reason)` names the first rule
+/// that fails. `/revoke` uses the same rules: only a live token goes on the deny list.
+pub(super) fn live(
     tx: &rusqlite::Transaction,
-    ask: &Ask,
-) -> Result<Result<Live, &'static str>, StoreError> {
-    let c = &ask.claims;
-    if deny::is_denied(tx, &c.jti, ask.now)? {
+    c: &bearer::AccessClaims,
+    now: i64,
+    epoch: Option<i64>,
+) -> Result<Result<UserFacts, &'static str>, StoreError> {
+    if deny::is_denied(tx, &c.jti, now)? {
         return Ok(Err("denied"));
     }
     let facts = match members::user_facts(tx, &c.sub)? {
         Some(f) if f.state == UserState::Active => f,
         _ => return Ok(Err("user_inactive")),
     };
-    let Some(family) = refresh::live_family(tx, &c.gid, ask.now, ask.epoch)? else {
+    let Some(family) = refresh::live_family(tx, &c.gid, now, epoch)? else {
         return Ok(Err("family_not_live"));
     };
     if family.client_id != c.aud || family.user_id != c.sub {
@@ -129,7 +132,7 @@ fn recheck(
     }
     let bound = match (&c.sid, family.offline) {
         (Some(sid), false) => {
-            sessions::live_by_sid(tx, sid, ask.now, ask.epoch)? == Some(family.session_hash)
+            sessions::live_by_sid(tx, sid, now, epoch)? == Some(family.session_hash)
         }
         (None, true) => true,
         _ => false,
@@ -137,6 +140,20 @@ fn recheck(
     if !bound {
         return Ok(Err("session_not_live"));
     }
+    Ok(Ok(facts))
+}
+
+/// The one store read: the live re-checks, then the live name and roles. `Err(reason)` is a
+/// refusal.
+fn recheck(
+    tx: &rusqlite::Transaction,
+    ask: &Ask,
+) -> Result<Result<Live, &'static str>, StoreError> {
+    let c = &ask.claims;
+    let facts = match live(tx, c, ask.now, ask.epoch)? {
+        Ok(f) => f,
+        Err(why) => return Ok(Err(why)),
+    };
     let profile = c.scope.split(' ').any(|v| v == "profile");
     Ok(Ok(Live {
         name: profile.then_some(facts.display_name),

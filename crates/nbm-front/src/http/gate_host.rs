@@ -75,6 +75,32 @@ pub async fn resolve(
     let Some(realm_id) = registry.gate_hosts.get(host).copied() else {
         return Err(Unresolved::UnknownHost);
     };
+    // A host is one realm's gate host and nothing else: any other claim on it (an auth host,
+    // or another realm's configuration listing it) is ambiguous, and an ambiguous host is refused.
+    let claimed_elsewhere = registry.slugs.values().any(|e| &e.auth_host == host)
+        || registry
+            .slugs
+            .values()
+            .filter(|e| e.realm_id != realm_id)
+            .any(|e| {
+                state
+                    .configs()
+                    .get(&e.realm_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|c| c.gate_routes.iter().any(|r| &r.host == host))
+            });
+    if claimed_elsewhere {
+        state.logger().emit_coalesced(
+            &format!("gate_host_ambiguous {host}"),
+            line(
+                Level::Error,
+                "registry_disagrees",
+                format!("the gate host {host} is claimed by more than one realm or is an auth host; it answers 503 until admin rewrites the registry"),
+            ),
+        );
+        return Err(Unresolved::Unavailable);
+    }
     let Some((slug, entry)) = registry.slugs.iter().find(|(_, e)| e.realm_id == realm_id) else {
         state.logger().emit_coalesced(
             &format!("gate_without_slug {realm_id}"),

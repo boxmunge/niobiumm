@@ -133,18 +133,20 @@ pub(crate) fn unsigned_now(now: i64) -> Result<u64, NbmError> {
     })
 }
 
-/// The gate hosts of the other realms. When one of them can't be determined, only a
-/// request that lists gate routes is refused: nothing else can claim a host.
+/// The hosts the other realms hold. When they can't be determined, only a request that lists
+/// gate routes, or creates a realm (whose auth host is checked against them), is refused.
 pub(crate) fn others_for(
     paths: &Paths,
     realms: &BTreeMap<RealmId, RealmEntry>,
     except: Option<&RealmId>,
     a: &ApplyArgs,
-) -> Result<BTreeMap<nbm_types::Host, nbm_types::RealmSlug>, NbmError> {
-    match crate::registry::other_gate_hosts(paths, realms, except) {
+) -> Result<crate::registry::Claims, NbmError> {
+    match crate::registry::other_claims(paths, realms, except) {
         Ok(m) => Ok(m),
-        Err(_) if a.spec.clients.0.iter().all(|c| c.gate_routes.0.is_empty()) => {
-            Ok(BTreeMap::new())
+        Err(_)
+            if except.is_some() && a.spec.clients.0.iter().all(|c| c.gate_routes.0.is_empty()) =>
+        {
+            Ok(crate::registry::Claims::default())
         }
         Err(e) => Err(e.at("/args/spec/clients")),
     }

@@ -191,7 +191,11 @@ pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
 /// by the next call.
 pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> {
     let intent = witness_intent_path(&ctx.paths.witness_dir(), &id);
-    match ctx.pool.run(move || std::fs::symlink_metadata(intent)).await {
+    match ctx
+        .pool
+        .run(move || std::fs::symlink_metadata(intent))
+        .await
+    {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         // Present, or unknown: `recover_one` reads it under the locks and reports any error.
         _ => {}

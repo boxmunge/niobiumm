@@ -66,7 +66,10 @@ async fn the_tick_refreshes_the_registry_under_the_configuration_lock() {
         tokio::spawn(async move { run_tick_once(&ctx).await })
     };
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(!tick.is_finished(), "the tick refreshed the registry without the lock");
+    assert!(
+        !tick.is_finished(),
+        "the tick refreshed the registry without the lock"
+    );
     drop(held);
     tokio::time::timeout(Duration::from_secs(30), tick)
         .await

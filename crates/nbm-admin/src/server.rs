@@ -232,10 +232,19 @@ impl Server {
         // A crash after an op's last commit step but before its registry rebuild leaves no
         // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
         // instance with no registry file keeps none). A too-new instance journal leaves the
-        // registry as the only realm set admin has, so it is never rewritten then.
+        // registry as the only realm set admin has, so it is not rebuilt then: every realm
+        // in it is marked journal_too_new instead.
         let (reg_paths, (reg_realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
         let has_registry = reg_paths.config_dir().join("registry.json").exists();
-        if !too_new && (!reg_realms.is_empty() || has_registry) {
+        if too_new {
+            let marked = ctx
+                .pool
+                .run(move || crate::registry::mark_all_too_new(&reg_paths))
+                .await;
+            if let Err(e) = marked {
+                eprintln!("admin: the registry could not mark every realm journal_too_new: {e}");
+            }
+        } else if !reg_realms.is_empty() || has_registry {
             ctx.pool
                 .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
                 .await;

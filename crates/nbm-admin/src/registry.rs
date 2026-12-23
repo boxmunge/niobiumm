@@ -8,6 +8,21 @@ use nbm_store::{read_config, PendingRealm, RealmConfig, Registry, RegistryState}
 use nbm_types::{ErrorCode, Host, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
 
+/// The registry for the known realms: configured realms take the state
+/// [`crate::state::registry_state`] derives, the others their pending state.
+fn derive(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<Registry, NbmError> {
+    let (configs, pending) = known(paths, realms, None)?;
+    let mut reg = Registry::build(&configs, &pending)?;
+    for c in &configs {
+        let id = c.realm.realm_id;
+        let state = crate::state::registry_state(paths, &id);
+        if state != RegistryState::Ready {
+            reg.set_state(&id, state);
+        }
+    }
+    Ok(reg)
+}
+
 /// What the configuration directory (and, for realms without a file, the journal) says
 /// about every known realm.
 ///
@@ -155,9 +170,11 @@ fn add_config(claims: &mut Claims, c: &RealmConfig) {
 /// `conflict` when two realms claim a slug or gate host (the old registry is kept), or
 /// `internal` when the file can't be written.
 pub fn rebuild(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<(), NbmError> {
-    let (configs, pending) = known(paths, realms, None)?;
-    let reg = Registry::build(&configs, &pending)?;
-    nbm_store::write_registry(&paths.config_dir(), &reg).map_err(|e| {
+    write(paths, &derive(paths, realms)?)
+}
+
+fn write(paths: &Paths, reg: &Registry) -> Result<(), NbmError> {
+    nbm_store::write_registry(&paths.config_dir(), reg).map_err(|e| {
         NbmError::new(
             ErrorCode::Internal,
             None,
@@ -167,18 +184,33 @@ pub fn rebuild(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<
     })
 }
 
+/// With an instance journal too new for this binary, the existing registry is the only
+/// realm set admin has: every realm in it is marked `journal_too_new`, so front serves none
+/// of them. No registry file is left as it is.
+///
+/// # Errors
+/// `internal` when the registry exists but can't be read or written.
+pub fn mark_all_too_new(paths: &Paths) -> Result<(), NbmError> {
+    let dir = paths.config_dir();
+    if !dir.join("registry.json").exists() {
+        return Ok(());
+    }
+    let mut reg = nbm_store::read_registry(&dir)?;
+    reg.set_all(RegistryState::JournalTooNew);
+    write(paths, &reg)
+}
+
 /// The tick's registry check (spec §2.6): rebuilds `registry.json` when it differs from what
 /// the configuration files say, or can't be read. Returns whether it was rewritten.
 ///
 /// # Errors
 /// As [`rebuild`].
 pub fn refresh(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<bool, NbmError> {
-    let (configs, pending) = known(paths, realms, None)?;
-    let want = Registry::build(&configs, &pending)?;
+    let want = derive(paths, realms)?;
     if nbm_store::read_registry(&paths.config_dir()).is_ok_and(|have| have == want) {
         return Ok(false);
     }
-    rebuild(paths, realms).map(|()| true)
+    write(paths, &want).map(|()| true)
 }
 
 /// Rebuilds the registry after an op that already happened: a failure is logged, never

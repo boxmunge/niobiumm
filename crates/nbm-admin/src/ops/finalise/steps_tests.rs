@@ -93,6 +93,7 @@ fn state_round_trips_and_refuses_unknown_fields() {
 fn a_cut_is_always_recorded_and_its_rejections_split_into_bounded_lines() {
     use crate::ops::finalise::seal::{rejected_lines, REJECTED_PER_LINE};
     let mut st = state(true);
+    st.start = Some(serde_json::json!({"seq": 5, "hash": hex32(&[3; 32])}));
     assert!(rejected_lines(&st).is_empty(), "no cut, no line");
     st.until = Some(7);
     let one = rejected_lines(&st);
@@ -116,4 +117,12 @@ fn a_cut_is_always_recorded_and_its_rejections_split_into_bounded_lines() {
         assert_eq!(subject["after_seq"], 7);
         assert!(subject.to_string().len() < 128 * 1024);
     }
+}
+
+#[test]
+fn a_cut_without_a_walked_start_is_not_recorded() {
+    use crate::ops::finalise::seal::rejected_lines;
+    let mut st = state(true);
+    st.until = Some(7);
+    assert!(rejected_lines(&st).is_empty());
 }

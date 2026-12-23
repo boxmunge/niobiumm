@@ -34,7 +34,8 @@ async fn snapshots_taken_after_a_cut_are_refused() {
         .to_owned();
     sql(&l.env, &id, &member_sql(U, "Una", false, 1, 1));
     let before = snapshot(&l, "shop").await;
-    let cut = attested_seq(&before);
+    // The cut is the snapshot's own `snapshot.taken` line, right after the head it attests.
+    let cut = attested_seq(&before) + 1;
     // After the cut `front` makes U a realm admin, and a snapshot is taken.
     let grant = staged_sql("realm_admin.granted", &json!({"user_id": U}), common::NOW);
     let q = format!("UPDATE users SET realm_admin = 1 WHERE user_id = '{U}';{grant}");

@@ -293,18 +293,64 @@ fn with_cut(r: &Root, until: u64) -> Result<Coverage, NbmError> {
     check(&r.paths, &r.id, "shop", &serde_json::from_value(a).unwrap())
 }
 
+fn conflict_at(e: &NbmError, field: &str) {
+    assert_eq!(
+        (e.code, e.field.as_deref()),
+        (ErrorCode::Conflict, Some(field)),
+        "{}",
+        e.message
+    );
+}
+
 #[test]
 fn snapshot_after_the_cut_is_refused() {
     let r = root(true);
     let e = with_cut(&r, r.attested.seq - 1).unwrap_err();
-    assert_eq!(
-        (e.code, e.field.as_deref()),
-        (ErrorCode::Conflict, Some("/args/replay_until_seq"))
-    );
-    assert_eq!(
-        with_cut(&r, r.attested.seq).unwrap().start,
-        Some(r.attested)
-    );
+    conflict_at(&e, "/args/replay_until_seq");
+    // The snapshot.taken line (`r.head`) places the copy, not the head it attests.
+    assert_eq!(with_cut(&r, r.head.seq).unwrap().start, Some(r.attested));
+}
+
+#[test]
+fn snapshot_attesting_the_cut_but_taken_after_it_is_refused() {
+    let r = root(true);
+    let e = with_cut(&r, r.attested.seq).unwrap_err();
+    conflict_at(&e, "/args/replay_until_seq");
+    assert!(e.message.contains("taken at entry 3"), "{}", e.message);
+}
+
+#[test]
+fn unplaced_store_with_a_cut_is_refused_with_or_without_the_gap() {
+    let r = root(false);
+    conflict_at(&with_cut(&r, r.head.seq).unwrap_err(), "/args/replay_until_seq");
+    let a = json!({"realm": "shop", "replay_until_seq": r.head.seq, "accept_journal_gap": true});
+    let e = check(&r.paths, &r.id, "shop", &serde_json::from_value(a).unwrap()).unwrap_err();
+    conflict_at(&e, "/args/replay_until_seq");
+}
+
+#[test]
+fn unplaced_store_after_an_earlier_cut_needs_the_last_sealed_generation() {
+    let r = root(false);
+    let rejected = json!({"after_seq": 1, "rejected": []});
+    append(&r, vec![(Event::JournalRejected, rejected)]);
+    conflict_at(&run(&r, true).unwrap_err(), "/args/realm");
+    // The raw copy carries generation [1; 32]: the one the witness recorded at the last seal.
+    nbm_journal::write_gen(&r.paths.witness_dir(), &r.id, [1; 32]).unwrap();
+    assert_eq!(run(&r, true).unwrap().mode, Mode::Gap);
+}
+
+#[test]
+fn missing_witness_head_beside_the_realms_files_is_a_gap() {
+    let r = root(true);
+    let head = nbm_journal::witness_head_path(&r.paths.witness_dir(), &r.id);
+    std::fs::remove_file(head).unwrap();
+    // A rebuilt box: no witness files at all.
+    assert_eq!(run(&r, false).unwrap().mode, Mode::Complete);
+    nbm_journal::write_gen(&r.paths.witness_dir(), &r.id, [1; 32]).unwrap();
+    let (msg, _) = refusal(&r);
+    assert!(msg.contains("witness head of shop is missing"), "{msg}");
+    let c = run(&r, true).unwrap();
+    assert_eq!((c.mode, c.start), (Mode::Gap, Some(r.attested)));
 }
 
 #[test]
@@ -322,9 +368,17 @@ fn snapshot_between_an_earlier_cut_and_its_seal_is_refused() {
 }
 
 #[test]
-fn snapshot_at_an_earlier_cut_is_accepted() {
+fn snapshot_taken_at_an_earlier_cut_is_accepted() {
+    let r = root(true);
+    let rejected = json!({"after_seq": r.head.seq, "rejected": []});
+    append(&r, vec![(Event::JournalRejected, rejected)]);
+    assert_eq!(run(&r, false).unwrap().start, Some(r.attested));
+}
+
+#[test]
+fn snapshot_attesting_an_earlier_cut_but_taken_after_it_is_refused() {
     let r = root(true);
     let rejected = json!({"after_seq": r.attested.seq, "rejected": []});
     append(&r, vec![(Event::JournalRejected, rejected)]);
-    assert_eq!(run(&r, false).unwrap().start, Some(r.attested));
+    conflict_at(&run(&r, false).unwrap_err(), "/args/realm");
 }

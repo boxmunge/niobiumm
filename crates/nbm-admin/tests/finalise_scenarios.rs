@@ -326,7 +326,8 @@ async fn replay_until_seq_rejects_front_grants_and_sticks() {
         .concat(),
     );
     let snap = snapshot(&l, "shop").await;
-    let h = attested_seq(&snap);
+    // The cut is the snapshot's own `snapshot.taken` line, right after the head it attests.
+    let h = attested_seq(&snap) + 1;
     // After the snapshot: a front grant, an admin disable and a front passkey removal.
     let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
     let q = format!("SELECT credential_id FROM credentials WHERE user_id = '{W}'");

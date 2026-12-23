@@ -6,7 +6,7 @@ Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It chang
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
 
-Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind (see "Changes in 2.3"). Additive schema changes only (two new health warning codes); the image label and `health.contract` stay `2`.
+Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind, a journal quota, and restore refinements (see "Changes in 2.3"). Additive schema changes only (two new health warning codes); the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -60,6 +60,11 @@ Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.cont
 - §6.10: `revoke_previous: true` also voids every outstanding enrolment the client created.
 - §6.15: `retire_previous_now: true` also retires any key still `retiring` from an earlier rotation, and deletes its private key, so only the two new keys remain in JWKS.
 - §2.3, §6.16: a realm journal has a quota. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
+- §6.20, §9.3 check 3: `restore.finalise` refuses with `conflict` a snapshot whose attested head is after `replay_until_seq` (field `/args/replay_until_seq`), and a snapshot whose attested head is after the cut of an earlier `journal.rejected` but before that entry (field `/args/realm`). Such a snapshot already holds what was written after the cut. Restore an older snapshot, or one taken after that finalise.
+- §6.20, §9.3 check 3: changes staged in the replaced store that may not have reached the journal are a gap. Without `accept_journal_gap`, finalise refuses with `conflict` at `/args/accept_journal_gap`; with it, the result says `journal: "gap"` and the journal is not re-anchored.
+- §9.2: before stopping the containers, the control plane calls `journal.export` (which flushes) and checks that `health.realms[].journal_pending` is 0 for the realm, so nothing staged is left behind with the replaced store.
+- §9.3 step 4: an interrupted operation other than a finalise, a tombstone or a realm creation, left open on a realm awaiting finalise, no longer blocks `restore.finalise`. Finalise appends the operation's recorded journal lines when they still chain onto the journal, so step 7 replays them, and keeps its record beside the intent as `<realm_id>.intent.superseded-<UTC stamp>`.
+- §9.3 steps 7 and 11: with `replay_until_seq`, finalise always appends `journal.rejected`, with an empty `rejected` list when nothing was rejected, and splits a long list over several `journal.rejected` entries with the same `after_seq`. A replay already reads every `journal.rejected`, so readers see no difference.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

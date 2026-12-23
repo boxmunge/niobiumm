@@ -22,8 +22,9 @@ fn store() -> (tempfile_dir::Dir, nbm_store::Store) {
     s.write_tx(|tx| {
         tx.execute_batch(
             &[
-                member_sql(A, "Ann", false, 0, 1),
-                member_sql(B, "Bob", false, 0, 2),
+                // One passkey each: A's is credential row 1, B's row 2.
+                member_sql(A, "Ann", false, 1, 1),
+                member_sql(B, "Bob", false, 1, 2),
             ]
             .concat(),
         )
@@ -42,7 +43,7 @@ fn new(h: u8, sid: &str, user: &str, now: i64) -> NewSession {
         now,
         idle_seconds: 100,
         absolute_seconds: 1000,
-        credential_row: 5,
+        credential_row: if user == A { 1 } else { 2 },
         amr: amr_for(true),
     }
 }
@@ -72,7 +73,7 @@ fn create_sets_times_and_live_reads_them() {
     assert_eq!(live.public_sid, Ulid::parse(SID).unwrap());
     assert_eq!(live.user_id, uid(A));
     assert_eq!(live.auth_time, 50);
-    assert_eq!(live.credential_row, Some(5));
+    assert_eq!(live.credential_row, Some(1));
     assert_eq!(live.absolute_expires_at, 1050);
 }
 
@@ -141,6 +142,36 @@ fn live_requires_all_conditions() {
 }
 
 #[test]
+fn live_requires_the_sessions_passkey() {
+    let (_d, mut s) = store();
+    s.write_tx(|tx| {
+        create(tx, &new(1, "01jf5500000000000000000071", A, 50))?;
+        // A session pointing at another member's passkey is not live either.
+        let mut other = new(2, "01jf5500000000000000000072", A, 50);
+        other.credential_row = 2;
+        create(tx, &other)
+    })
+    .unwrap();
+    let sid = Ulid::parse("01jf5500000000000000000071").unwrap();
+    let at = |s: &mut nbm_store::Store, h: u8| {
+        s.read_tx(|tx| live(tx, &hash(h), 60, None))
+            .unwrap()
+            .is_some()
+    };
+    assert!(at(&mut s, 1));
+    assert!(!at(&mut s, 2));
+    s.write_tx(|tx| {
+        tx.execute("DELETE FROM credentials WHERE id = 1", [])
+            .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(!at(&mut s, 1));
+    let by_sid = s.read_tx(|tx| live_by_sid(tx, &sid, 60, None)).unwrap();
+    assert!(by_sid.is_none());
+}
+
+#[test]
 fn touch_at_most_once_a_minute() {
     let (_d, mut s) = store();
     s.write_tx(|tx| create(tx, &new(1, SID, A, 100))).unwrap();
@@ -172,7 +203,7 @@ fn set_auth_time_updates_and_missing_is_tampered() {
         .unwrap();
     assert_eq!(l.auth_time, 150);
     assert_eq!(l.amr, amr_for(true));
-    assert_eq!(l.credential_row, Some(5));
+    assert_eq!(l.credential_row, Some(1));
     let err = s
         .write_tx(|tx| set_auth_time(tx, &hash(9), 150, amr_for(true)))
         .unwrap_err();

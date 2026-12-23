@@ -107,6 +107,14 @@ pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
         let id = RealmId::parse(&name)
             .ok()
             .filter(|id| known.contains_key(id));
+        if let Some(id) = id {
+            // The evidence that rows wait outlives the marker (see `unflushed`).
+            let p = ctx.paths.clone();
+            if let Err(e) = ctx.pool.run(move || crate::unflushed::mark(&p, &id)).await {
+                eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
+                continue;
+            }
+        }
         let d = dir.clone();
         let n = name.clone();
         ctx.pool.run(move || delete_marker(&d, &n)).await;

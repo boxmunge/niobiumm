@@ -88,3 +88,32 @@ fn state_round_trips_and_refuses_unknown_fields() {
     extra["secret"] = json!("x");
     assert!(serde_json::from_value::<FinaliseState>(extra).is_err());
 }
+
+#[test]
+fn a_cut_is_always_recorded_and_its_rejections_split_into_bounded_lines() {
+    use crate::ops::finalise::seal::{rejected_lines, REJECTED_PER_LINE};
+    let mut st = state(true);
+    assert!(rejected_lines(&st).is_empty(), "no cut, no line");
+    st.until = Some(7);
+    let one = rejected_lines(&st);
+    assert_eq!(one.len(), 1);
+    assert_eq!(
+        one[0].1,
+        serde_json::json!({"after_seq": 7, "rejected": []})
+    );
+    let per_line = u64::try_from(REJECTED_PER_LINE).unwrap();
+    st.rejected = (8..8 + 2 * per_line + 1).collect();
+    let lines = rejected_lines(&st);
+    assert_eq!(lines.len(), 3);
+    let listed: Vec<u64> = lines
+        .iter()
+        .flat_map(|l| l.1["rejected"].as_array().unwrap().clone())
+        .map(|v| v.as_u64().unwrap())
+        .collect();
+    assert_eq!(listed, st.rejected);
+    for (event, subject, _) in &lines {
+        assert_eq!(*event, nbm_journal::Event::JournalRejected);
+        assert_eq!(subject["after_seq"], 7);
+        assert!(subject.to_string().len() < 128 * 1024);
+    }
+}

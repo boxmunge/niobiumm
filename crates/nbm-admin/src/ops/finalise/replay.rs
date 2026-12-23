@@ -110,9 +110,14 @@ impl Walk<'_> {
     fn step(&mut self, l: &JournalLine) -> Result<bool, NbmError> {
         use Event::*;
         let (user, role) = (text(l, "user_id"), text(l, "role"));
-        let cred = || {
-            let id = URL_SAFE_NO_PAD.decode(text(l, "credential_id")?);
-            id.map_err(|e| bad(l.seq, &e.to_string()))
+        // A front-origin id that doesn't decode names no stored passkey: skipped and counted,
+        // so one such line can't stop every later replay. Admin's own lines fail closed.
+        let cred = || -> Result<Option<Vec<u8>>, NbmError> {
+            match URL_SAFE_NO_PAD.decode(text(l, "credential_id")?) {
+                Ok(id) => Ok(Some(id)),
+                Err(_) if l.origin == Origin::Front => Ok(None),
+                Err(e) => Err(bad(l.seq, &e.to_string())),
+            }
         };
         let effect = match l.event {
             UserDisabled | UserEnabled => Effect::SetActive {
@@ -125,7 +130,9 @@ impl Walk<'_> {
                 Effect::DeleteCredentials { user }
             }
             CredentialRemoved => {
-                let id = cred()?;
+                let Some(id) = cred()? else {
+                    return Ok(false);
+                };
                 self.added.remove(&id);
                 let user = user?;
                 let e = Effect::DeleteCredential {
@@ -169,7 +176,10 @@ impl Walk<'_> {
                 return Ok(true);
             }
             CredentialAdded => {
-                self.added.insert(cred()?, user?.to_owned());
+                let Some(id) = cred()? else {
+                    return Ok(false);
+                };
+                self.added.insert(id, user?.to_owned());
                 return Ok(true);
             }
             // Detection-only and bookkeeping entries: listed, so a new event needs a decision.

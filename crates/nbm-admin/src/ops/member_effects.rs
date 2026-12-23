@@ -397,9 +397,11 @@ pub(crate) fn recover_line(
 }
 
 /// Re-applies the rows `op` recorded in its intent (idempotent): for `member.reinvite`,
-/// deletes exactly the recorded passkeys of the invite's user (one enrolled after a crash
-/// survives) and inserts the new bound invite. The invite must be bound to the user of the
-/// op's `user.reinvited` line in `lines`.
+/// deletes the invite's user's passkeys and inserts the new bound invite. When the op's own
+/// store transaction `committed`, only the recorded passkeys go: one enrolled since came
+/// through the new invite. When it never committed, the new invite was never in the store,
+/// so every passkey the member holds now is one the reinvite must remove. The invite must be
+/// bound to the user of the op's `user.reinvited` line in `lines`.
 ///
 /// # Errors
 /// `Tampered` when `member.reinvite`'s rows are missing or malformed, its invite is bound
@@ -410,6 +412,7 @@ pub(crate) fn recover_rows(
     op: &str,
     rows: Option<&Value>,
     lines: &[JournalLine],
+    committed: bool,
 ) -> Result<(), StoreError> {
     let Some(rows) = parse_rows(op, rows)? else {
         return Ok(());
@@ -431,7 +434,12 @@ pub(crate) fn recover_rows(
             "names a different member from the intent's invite",
         ));
     }
-    delete_credentials(tx, &user, &rows.ids()?)?;
+    let ids = if committed {
+        rows.ids()?
+    } else {
+        credential_ids(tx, &user)?
+    };
+    delete_credentials(tx, &user, &ids)?;
     insert_invite(tx, &rows.invite)
 }
 

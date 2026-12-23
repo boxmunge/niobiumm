@@ -37,9 +37,10 @@
 //! member changes: `user.disabled` and `user.enabled` set the state, `user.disabled` and
 //! `user.reinvited` clear the member's access, `session.ended` ends that session with the
 //! op's reason and `invite.voided` voids that invite. Rows the lines can't carry come from
-//! the intent's `rows` (hashes only): `member.reinvite` deletes exactly the passkeys it
-//! recorded (ids only, so one enrolled after the crash survives) and inserts its new bound
-//! invite, which must be bound to the user of its `user.reinvited` line. The live reinvite
+//! the intent's `rows` (hashes only): `member.reinvite` deletes the passkeys it recorded (ids
+//! only) and inserts its new bound invite. When its own store transaction never committed,
+//! the new invite was never usable, so every passkey the member holds is deleted, one
+//! enrolled after the crash included, which must be bound to the user of its `user.reinvited` line. The live reinvite
 //! deletes the passkeys after the lines, as recovery does, though the effects commute. Line
 //! effects take the line's own time. They run on every roll-forward, so a store head forged
 //! by `front` can't make recovery skip a revocation. The audit record is the one

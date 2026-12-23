@@ -28,6 +28,7 @@ pub mod state;
 pub mod tick;
 mod tick_keys;
 mod timefmt;
+mod unflushed;
 
 use nbm_types::NbmError;
 use std::path::PathBuf;

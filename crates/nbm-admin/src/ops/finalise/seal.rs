@@ -117,6 +117,7 @@ pub(crate) fn finish_recorded(
     let dir = paths.witness_dir();
     write_head(&dir, id, last).map_err(|e| witness_io(&dir, &e))?;
     write_gen(&dir, id, generation).map_err(|e| witness_io(&dir, &e))?;
+    crate::unflushed::clear(paths, id)?;
     Ok(remove_rec(paths, id)?)
 }
 
@@ -139,11 +140,7 @@ pub(crate) fn seal(
 ) -> Result<Head, Fail> {
     let generation = parse_hex32(&st.generation).ok_or_else(|| bad_intent("generation"))?;
     let snapshot_head = st.start.clone().unwrap_or_else(|| head_to_value(ZERO_HEAD));
-    let mut lines = Vec::new();
-    if !st.rejected.is_empty() {
-        let subject = json!({"after_seq": st.until, "rejected": st.rejected});
-        lines.push((Event::JournalRejected, subject, json!({})));
-    }
+    let mut lines = rejected_lines(st);
     let applied = json!({"revision": target.realm.revision, "config": target.journal_view()?});
     let skeleton = st.configuration.as_deref() == Some(super::replay::REQUIRES_APPLY);
     let marker = skeleton.then(|| json!({"configuration": super::replay::REQUIRES_APPLY}));
@@ -200,8 +197,31 @@ pub(crate) fn seal(
     let head = commit(&mut ctx, &mut store, Some(op))?;
     fault_point!("finalise.sealed");
     write_gen(&witness_dir, id, generation).map_err(|e| witness_io(&witness_dir, &e))?;
+    // The store that may have held unjournaled rows is gone, and the operator accepted it.
+    crate::unflushed::clear(paths, id)?;
     fault_point!("finalise.gen_written");
     Ok(head)
+}
+
+/// Most seqs one `journal.rejected` line lists, so every line stays far below the journal's
+/// line limit however many entries a cut rejects.
+pub(super) const REJECTED_PER_LINE: usize = 4096;
+
+/// With a cut, the `journal.rejected` lines: always at least one, so the cut itself is on
+/// record even when it rejected nothing, each listing at most [`REJECTED_PER_LINE`] seqs.
+/// Every later replay unions the lists, so splitting them changes nothing a reader sees.
+pub(super) fn rejected_lines(st: &FinaliseState) -> Vec<(Event, Value, Value)> {
+    let Some(until) = st.until else {
+        return Vec::new();
+    };
+    let line = |chunk: &[u64]| {
+        let subject = json!({"after_seq": until, "rejected": chunk});
+        (Event::JournalRejected, subject, json!({}))
+    };
+    if st.rejected.is_empty() {
+        return vec![line(&[])];
+    }
+    st.rejected.chunks(REJECTED_PER_LINE).map(line).collect()
 }
 
 /// The result's counts and kinds; also the audit record's details.

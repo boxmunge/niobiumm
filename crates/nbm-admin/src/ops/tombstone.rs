@@ -138,6 +138,7 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
         witness_head_path(&witness, id),
         witness_gen_path(&witness, id),
         nbm_store::witness::witness_journal_full_path(&witness, id),
+        crate::unflushed::record(paths, id),
     ];
     let mut first_error: Option<NbmError> = None;
     let mut note = |e: NbmError| {

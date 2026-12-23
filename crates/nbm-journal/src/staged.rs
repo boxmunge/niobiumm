@@ -4,6 +4,8 @@
 //! refused with a short fixed reason and recorded by `journal.refused`.
 use crate::line::Event;
 use crate::subject::{check, Scope};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use nbm_types::{ClientId, Ulid};
 use serde_json::{json, Value};
 
@@ -66,6 +68,15 @@ fn valid_claimed_actor(v: &Value) -> bool {
     }
 }
 
+/// A staged `credential_id` must be what replay can decode: canonical base64url without
+/// padding of a 1-1023 byte WebAuthn id. The chain check stays at the contract's alphabet
+/// and length rule, so a journal that already holds a looser id still opens.
+fn canonical_credential_id(subject: &Value) -> bool {
+    let id = subject.get("credential_id").and_then(Value::as_str);
+    id.and_then(|s| URL_SAFE_NO_PAD.decode(s).ok())
+        .is_some_and(|b| (1..=1023).contains(&b.len()))
+}
+
 const ENVELOPE: [&str; 4] = ["event", "subject", "claimed_at", "claimed_actor"];
 
 impl StagedEvent {
@@ -96,6 +107,10 @@ impl StagedEvent {
         }
         let subject = m.get("subject").cloned().unwrap_or(Value::Null);
         check(Scope::Realm, event, &subject).map_err(|_| Refusal::BadSubject)?;
+        let credential = matches!(event, Event::CredentialAdded | Event::CredentialRemoved);
+        if credential && !canonical_credential_id(&subject) {
+            return Err(Refusal::BadSubject);
+        }
         let claimed_actor = m.get("claimed_actor").cloned().unwrap_or(Value::Null);
         if !valid_claimed_actor(&claimed_actor) {
             return Err(Refusal::BadClaim);

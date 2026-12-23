@@ -123,6 +123,7 @@ fn verified_head_in_current_file_is_complete() {
         old: Some(r.head),
         prior_epoch: None,
         generation: SNAP_GEN,
+        unflushed: false,
     };
     assert_eq!(run(&r, false).unwrap(), want);
     assert_eq!(Mode::Complete.as_str(), "complete");
@@ -140,6 +141,7 @@ fn verified_head_in_superseded_file_is_gap_with_start() {
         old: Some(anchored),
         prior_epoch: None,
         generation: SNAP_GEN,
+        unflushed: false,
     };
     assert_eq!(run(&r, true).unwrap(), want);
     let t = rfc3339(NOW).unwrap();
@@ -156,6 +158,7 @@ fn raw_copy_is_gap_without_start() {
         old: Some(r.head),
         prior_epoch: None,
         generation: [1; 32],
+        unflushed: false,
     };
     assert_eq!(run(&r, true).unwrap(), want);
     let msg = "The restored store of shop has no attested journal head (a raw copy, not an export.snapshot).";
@@ -178,6 +181,7 @@ fn no_current_file_is_missing() {
         old: None,
         prior_epoch: None,
         generation: SNAP_GEN,
+        unflushed: false,
     };
     assert_eq!(run(&r, true).unwrap(), want);
     let msg = "Realm shop has no revocation journal, so revocations made after this backup can't be re-applied.";
@@ -259,4 +263,68 @@ fn damage_entry_in_superseded_file() {
     let kept: Vec<&str> = text.lines().take(2).collect();
     std::fs::write(&oldest, format!("{}\n", kept.join("\n"))).unwrap();
     assert_eq!(entry(&r), damaged(4));
+}
+
+/// Appends admin lines to the realm journal in one commit.
+fn append(r: &Root, lines: Vec<(Event, Value)>) {
+    let mut store = open_store(&r.paths.store(&r.id), &r.id, OpenMode::Admin).unwrap();
+    let mut jf = JournalFile::open(&r.paths.realm_journal(&r.id)).unwrap();
+    let mut c = CommitCtx {
+        journal: &mut jf,
+        realm_id: &r.id,
+        witness_dir: &r.paths.witness_dir(),
+        clock: &Fixed,
+        actor: Actor::System,
+    };
+    let op = OpCommit {
+        name: "test",
+        store_effects: &|_| Ok(()),
+        admin_lines: lines.into_iter().map(|(e, s)| (e, s, json!({}))).collect(),
+        intent_extra: IntentExtra::default(),
+        after_intent: None,
+        finalise: false,
+        lines_from_effects: None,
+    };
+    commit(&mut c, &mut store, Some(op)).unwrap();
+}
+
+fn with_cut(r: &Root, until: u64) -> Result<Coverage, NbmError> {
+    let a = json!({"realm": "shop", "replay_until_seq": until});
+    check(&r.paths, &r.id, "shop", &serde_json::from_value(a).unwrap())
+}
+
+#[test]
+fn snapshot_after_the_cut_is_refused() {
+    let r = root(true);
+    let e = with_cut(&r, r.attested.seq - 1).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_deref()),
+        (ErrorCode::Conflict, Some("/args/replay_until_seq"))
+    );
+    assert_eq!(
+        with_cut(&r, r.attested.seq).unwrap().start,
+        Some(r.attested)
+    );
+}
+
+#[test]
+fn snapshot_between_an_earlier_cut_and_its_seal_is_refused() {
+    let r = root(true);
+    let cut = r.attested.seq - 1;
+    let rejected = json!({"after_seq": cut, "rejected": []});
+    append(&r, vec![(Event::JournalRejected, rejected)]);
+    let e = run(&r, false).unwrap_err();
+    assert_eq!(
+        (e.code, e.field.as_deref()),
+        (ErrorCode::Conflict, Some("/args/realm"))
+    );
+    assert!(e.message.contains("between the cut"), "{}", e.message);
+}
+
+#[test]
+fn snapshot_at_an_earlier_cut_is_accepted() {
+    let r = root(true);
+    let rejected = json!({"after_seq": r.attested.seq, "rejected": []});
+    append(&r, vec![(Event::JournalRejected, rejected)]);
+    assert_eq!(run(&r, false).unwrap().start, Some(r.attested));
 }

@@ -44,6 +44,8 @@ pub(crate) struct Coverage {
     pub old: Option<Head>,
     pub prior_epoch: Option<i64>,
     pub generation: [u8; 32],
+    /// Staged changes of the replaced store may never have reached the journal.
+    pub unflushed: bool,
 }
 
 const DAMAGE_FIX: &str =
@@ -179,6 +181,34 @@ fn gap(
     ))
 }
 
+/// A snapshot taken after a cut holds what `front` wrote after it, which replay never
+/// visits: refused against this call's `replay_until_seq` and against every earlier
+/// finalise's cut (a snapshot taken between that cut and that finalise's seal).
+fn snapshot_vs_cuts(
+    slug: &str,
+    start: u64,
+    until: Option<u64>,
+    windows: &[(u64, u64)],
+) -> Result<(), NbmError> {
+    if let Some(u) = until.filter(|u| start > *u) {
+        return Err(refuse(
+            ErrorCode::Conflict,
+            "/args/replay_until_seq",
+            format!("This backup of {slug} was taken at journal entry {start}, after the cut at entry {u}, so it already holds what the identity service wrote after the cut."),
+            "Restore a snapshot taken at or before the cut, then run finalise again.",
+        ));
+    }
+    match windows.iter().find(|(cut, sealed)| *cut < start && start < *sealed) {
+        None => Ok(()),
+        Some((cut, sealed)) => Err(refuse(
+            ErrorCode::Conflict,
+            "/args/realm",
+            format!("This backup of {slug} was taken at journal entry {start}, between the cut an earlier restore.finalise made at entry {cut} and that finalise's seal at entry {sealed}, so it holds changes that finalise rejected."),
+            &format!("Restore a snapshot taken at or before entry {cut}, or one taken after entry {sealed}, then run finalise again."),
+        )),
+    }
+}
+
 /// Checks 1–3, in their fixed order, all before the gap is classified. One history pass does
 /// them all, so the store, which says what to look for, is read first; its failures are
 /// still reported after the journal's.
@@ -203,6 +233,8 @@ pub(crate) fn check(
         Some(json!({"generation_sha256": gen, "head": head}))
     });
     let (mut expected_found, mut taken) = (false, false);
+    // Each earlier cut: (the cut, the seq of the `journal.rejected` that recorded it).
+    let mut windows: Vec<(u64, u64)> = Vec::new();
     // The age of the file holding the attested head's line, and the `at` of its last line.
     let mut start: Option<(usize, i64)> = None;
     let opened = History::open_with(&paths.journal_dir(), id, w, |age, line| {
@@ -213,6 +245,11 @@ pub(crate) fn check(
         }
         taken |=
             line.event == Event::SnapshotTaken && taken_subject.as_ref() == Some(&line.subject);
+        if line.event == Event::JournalRejected {
+            if let Some(cut) = line.subject.get("after_seq").and_then(Value::as_u64) {
+                windows.push((cut, line.seq));
+            }
+        }
     });
     // The fixed order: chain damage first; then a witness file that can't be read; then the
     // journal's verdict on the witness; the store's failure (read above) last.
@@ -253,12 +290,26 @@ pub(crate) fn check(
     if mode != Mode::Complete && !a.accept_journal_gap {
         return Err(gap(slug, mode, superseded_at, m.attested_head.is_some())?);
     }
+    let unflushed = crate::unflushed::pending(paths, id);
+    if mode == Mode::Complete && unflushed && !a.accept_journal_gap {
+        return Err(refuse(
+            ErrorCode::Conflict,
+            "/args/accept_journal_gap",
+            format!("Changes made in {slug} shortly before its store was put back may not have reached the revocation journal, so they can't be re-applied."),
+            "If the store that was replaced still exists, put it back and start the identity service until health shows journal_pending 0 for this realm, then restore again; otherwise confirm that those changes are lost and run finalise with accept_journal_gap.",
+        ));
+    }
+    let start = start.and(m.attested_head);
+    if let Some(s) = start {
+        snapshot_vs_cuts(slug, s.seq, a.replay_until_seq, &windows)?;
+    }
     Ok(Coverage {
         mode,
-        start: start.and(m.attested_head),
+        start,
         old: history.map(|h| h.head()),
         prior_epoch: m.restore_epoch,
         generation: m.data_generation,
+        unflushed,
     })
 }
 

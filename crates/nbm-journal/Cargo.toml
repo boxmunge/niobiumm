@@ -18,6 +18,7 @@ workspace = true
 test-hooks = ["nbm-types/test-hooks"]
 
 [dependencies]
+base64.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true

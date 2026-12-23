@@ -114,6 +114,10 @@ fn credential_id_rule() {
     assert!(CredentialId::parse("Ab-_").is_ok());
     assert!(CredentialId::parse("AA=").is_err(), "no padding");
     assert!(CredentialId::parse("A+/A").is_err(), "base64url only");
+    assert!(
+        CredentialId::parse("AB").is_err(),
+        "non-canonical trailing bits"
+    );
     assert!(CredentialId::parse(&"A".repeat(MAX_CREDENTIAL_ID_CHARS)).is_ok());
     assert!(CredentialId::parse(&"A".repeat(MAX_CREDENTIAL_ID_CHARS + 3)).is_err());
 }

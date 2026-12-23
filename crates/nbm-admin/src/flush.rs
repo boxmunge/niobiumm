@@ -103,6 +103,8 @@ pub(crate) async fn flush_classified(ctx: &Ctx, id: RealmId) -> Result<Flush, Fl
         .run(move || {
             drain_blocking(&paths, id, &*clock)?;
             crate::quota::after_flush(&paths, &id);
+            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            crate::unflushed::settle(&paths, &id, &mut store)?;
             Ok(Flush::Done)
         })
         .await

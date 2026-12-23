@@ -9,7 +9,7 @@ use crate::file::{JournalFile, MAX_LINE_BYTES};
 use crate::intent::{read_intent, remove_intent, write_intent, IntentRecord};
 use crate::line::{Actor, Event, JournalLine, Origin};
 use crate::outbox_batch::{read_staged, Batch};
-use crate::staged::journal_held;
+use crate::staged::{journal_held, Held};
 use crate::subject::{check, Scope};
 use crate::witness::{read_head, witness_intent_path, write_head};
 use nbm_store::{meta, outbox, Head, Store, StoreError};
@@ -31,6 +31,11 @@ pub const OUTBOX_BATCH_BYTES: usize = 256 * 1024;
 /// The most commits one call runs. Reaching it means rows are staged faster than they can be
 /// journaled; the call fails loudly instead of holding the realm lock indefinitely.
 const MAX_COMMITS: usize = 4096;
+
+/// While the journal is held, a plain flush whose rows would all be counted leaves them
+/// staged until the newest journal line is this old (seconds) or a full batch is waiting, so
+/// one `journal.refused` line stands for the whole interval.
+pub const HELD_COUNT_EVERY: i64 = 60;
 
 /// The intent's `op` for a plain flush; `front` reads it to tell a flush from other ops.
 const FLUSH: &str = nbm_store::witness::FLUSH_INTENT_OP;
@@ -267,14 +272,29 @@ fn build_lines(
         *n = n.saturating_add(1);
     };
     let mut ids = Vec::with_capacity(batch.rows.len());
+    let mut hold = Held::default();
     for (id, parsed) in batch.rows {
         ids.push(id);
         match parsed {
-            Ok(e) => match e.held_reason().filter(|_| held) {
+            Ok(e) => match hold.reason(&e).filter(|_| held) {
                 Some(reason) => count(reason),
                 None => accepted.push(e),
             },
             Err(r) => count(r.reason()),
+        }
+    }
+    if held && op.is_none() && accepted.is_empty() && !batch.more && ids.len() < OUTBOX_BATCH {
+        let recent = ctx
+            .journal
+            .last_at()
+            .is_some_and(|at| ctx.clock.now().saturating_sub(at) < HELD_COUNT_EVERY);
+        if recent {
+            // Nothing but counts: left staged for a later flush's one line.
+            return Ok(Built {
+                lines: Vec::new(),
+                ids: Vec::new(),
+                more: false,
+            });
         }
     }
     if let Some(op) = op {

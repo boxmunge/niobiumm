@@ -8,6 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nbm_types::{ClientId, Ulid};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 /// The largest staged row `admin` will parse.
 pub const MAX_STAGED_BYTES: usize = 4096;
@@ -146,6 +147,37 @@ impl StagedEvent {
     #[must_use]
     pub fn details(&self) -> Value {
         json!({"claimed": {"at": self.claimed_at, "actor": self.claimed_actor}})
+    }
+}
+
+/// Decides, for one commit while the realm's journal is held, which staged events are
+/// counted in `journal.refused` rather than journaled one by one: the detection-only events
+/// ([`StagedEvent::held_reason`]), and a `user.reinvited` of a member already reinvited
+/// earlier in the commit with no `credential.added` for them since. Replaying such a repeat
+/// would remove nothing the first did not, so what a realm admin can repeat at will adds no
+/// line of its own. Bounded by one commit's rows.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    reinvited: BTreeSet<String>,
+}
+
+impl Held {
+    /// The reason `e` is counted under, or `None` when it is journaled as it is.
+    pub(crate) fn reason(&mut self, e: &StagedEvent) -> Option<&'static str> {
+        if let Some(r) = e.held_reason() {
+            return Some(r);
+        }
+        let user = e.subject.get("user_id").and_then(Value::as_str)?;
+        match e.event {
+            Event::UserReinvited if !self.reinvited.insert(user.to_owned()) => {
+                Some("held_user_reinvited")
+            }
+            Event::CredentialAdded => {
+                self.reinvited.remove(user);
+                None
+            }
+            _ => None,
+        }
     }
 }
 

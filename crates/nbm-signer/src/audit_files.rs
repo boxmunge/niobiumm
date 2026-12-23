@@ -434,7 +434,11 @@ mod tests {
             Err(AuditError::Full { until: 1_002 })
         ));
         assert!(f.refusing(D, 5));
-        assert_eq!(span(&f.path).unwrap().lines, 1, "the reserved file holds only its line");
+        assert_eq!(
+            span(&f.path).unwrap().lines,
+            1,
+            "the reserved file holds only its line"
+        );
         f.append(5, Share::Reserved, &line(5)).unwrap();
     }
 

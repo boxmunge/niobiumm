@@ -694,6 +694,36 @@ async fn idle_connection_is_closed() {
     assert_eq!(c.r.read_line(&mut line).await.unwrap(), 0);
 }
 
+#[tokio::test]
+async fn connections_beyond_a_callers_share_are_refused_at_once() {
+    let h = start().await;
+    // front's share: each holds part of a line, as a slow or stuck client would.
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let mut c = h.conn().await;
+        c.w.write_all(&[b' '; 1000]).await.unwrap();
+        held.push(c);
+    }
+    let mut c = h.conn().await;
+    let mut line = String::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), c.r.read_line(&mut line))
+        .await
+        .expect("an answer, not a wait")
+        .unwrap();
+    let r: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(r["error"]["code"], SignerCode::Throttled.as_str(), "{r}");
+    // A closed connection frees its place.
+    held.pop();
+    for _ in 0..100 {
+        let r = h.conn().await.call(json!({"op":"ping"})).await;
+        if r["ok"] == true {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("no connection was admitted after one closed");
+}
+
 fn cfg_for(root: &Path) -> SignerConfig {
     let u = my_uid();
     SignerConfig {

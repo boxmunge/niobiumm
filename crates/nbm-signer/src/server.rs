@@ -19,11 +19,9 @@ use crate::audit::{AuditLog, Signature, SWEEP_EVERY_SECS};
 use crate::audit_files::Policy;
 use crate::claims::{self, wire};
 use crate::keys::KeyStore;
-use crate::limits::Limits;
+use crate::limits::{self, Connections, Limits, MAX_LINE};
 use crate::refusal_log::RefusalLog;
 use crate::{SignerConfig, SignerError};
-
-const MAX_LINE: usize = 64 * 1024;
 
 type SharedClock = Arc<dyn Clock + Send + Sync>;
 
@@ -48,9 +46,25 @@ struct Caller {
     own: bool,
 }
 
+impl Caller {
+    /// The connection share this caller uses; `None` for a uid the signer doesn't know.
+    fn share(self) -> Option<limits::Share> {
+        if self.front {
+            Some(limits::Share::Front)
+        } else if self.admin {
+            Some(limits::Share::Admin)
+        } else if self.own {
+            Some(limits::Share::Own)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct Server {
     listener: UnixListener,
     state: Arc<Mutex<State>>,
+    conns: Arc<Connections>,
     idle: Duration,
 }
 
@@ -125,7 +139,19 @@ impl Server {
             keys,
             limits: Limits::default(),
             refusals: RefusalLog::default(),
-            audit: AuditLog::new(keys_dir.join("signer-audit.jsonl"), Policy::DEFAULT),
+            audit: AuditLog::open(
+                keys_dir.join("signer-audit.jsonl"),
+                Policy::DEFAULT,
+                clock.now(),
+            )
+            .map_err(|e| {
+                NbmError::io(
+                    "cannot open the signer audit in",
+                    &keys_dir,
+                    &e,
+                    "check the keys volume",
+                )
+            })?,
             clock,
             front_uid: cfg.front_uid,
             admin_uid: cfg.admin_uid,
@@ -136,6 +162,7 @@ impl Server {
         Ok(Self {
             listener,
             state: Arc::new(Mutex::new(state)),
+            conns: Arc::new(Connections::default()),
             idle: IDLE_CLOSE,
         })
     }
@@ -159,6 +186,7 @@ impl Server {
         let Self {
             listener,
             state,
+            conns,
             idle,
         } = self;
         let (stop, stopped) = watch::channel(false);
@@ -185,7 +213,13 @@ impl Server {
                         stop: stopped.clone(),
                         _live: live.clone(),
                     };
-                    tokio::spawn(connection(stream, state.clone(), idle, drain));
+                    tokio::spawn(connection(
+                        stream,
+                        state.clone(),
+                        conns.clone(),
+                        idle,
+                        drain,
+                    ));
                 }
                 Err(e) => {
                     eprintln!("signer: accept failed: {e}");
@@ -269,6 +303,7 @@ fn err_resp(e: SignerError) -> SignerResponse {
 async fn connection(
     stream: UnixStream,
     state: Arc<Mutex<State>>,
+    conns: Arc<Connections>,
     idle: Duration,
     mut drain: Drain,
 ) {
@@ -289,6 +324,26 @@ async fn connection(
         }
     };
     let mut conn = BufReader::new(stream);
+    // Nothing is read from a caller the signer doesn't know, or one over its share.
+    let Some(share) = caller.share() else {
+        let e = SignerError::new(
+            SignerCode::UnknownCaller,
+            format!("uid {uid} is not a known caller"),
+        );
+        let _ = send(&mut conn, err_resp(e)).await;
+        return;
+    };
+    let Some(_permit) = conns.admit(share) else {
+        let e = SignerError::new(
+            SignerCode::Throttled,
+            format!(
+                "uid {uid} already has {} connections open",
+                Connections::most(share)
+            ),
+        );
+        let _ = send(&mut conn, err_resp(e)).await;
+        return;
+    };
     let mut buf = Vec::new();
     loop {
         // Shutdown ends the wait for a request; one already read is answered below.
@@ -317,18 +372,14 @@ async fn connection(
             let _ = send(&mut conn, err_resp(e)).await;
             return;
         }
-        if !caller.front && !caller.admin && !caller.own {
-            let e = SignerError::new(
-                SignerCode::UnknownCaller,
-                format!("uid {uid} is not a known caller"),
-            );
-            let _ = send(&mut conn, err_resp(e)).await;
-            return;
-        }
         let resp = match handle_line(&state, caller, &buf) {
             Ok(v) => SignerResponse::Ok(v),
             Err(e) => err_resp(e),
         };
+        // A long line's buffer is not kept while the connection waits for the next one.
+        if buf.capacity() > 4096 {
+            buf = Vec::new();
+        }
         if let Err(e) = send(&mut conn, resp).await {
             eprintln!("signer: write failed: {e}");
             return;

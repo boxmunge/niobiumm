@@ -138,30 +138,11 @@ fn migration_failed(id: &RealmId, f: &Inspection) -> Value {
     )
 }
 
-/// Files named like a store that belong to no known realm.
-pub(crate) fn unknown_store_names(paths: &Paths, known: &BTreeSet<String>) -> Vec<String> {
-    let dir = paths.stores_dir();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => {
-            eprintln!("admin: health: cannot scan {}: {e}", dir.display());
-            return Vec::new();
-        }
-    };
-    let mut names: Vec<String> = entries
-        .filter_map(Result::ok)
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".sqlite"))
-        .filter(|n| !known.contains(n.trim_end_matches(".sqlite")))
-        .collect();
-    names.sort();
-    names
-}
-
 fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
-    unknown_store_names(paths, known)
-        .into_iter()
+    let found = crate::stray_stores::scan(paths, known);
+    let mut out: Vec<Value> = found
+        .names
+        .iter()
         .map(|n| {
             warning(
                 "unknown_store",
@@ -170,7 +151,19 @@ fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
                 ),
             )
         })
-        .collect()
+        .collect();
+    if found.more > 0 || found.incomplete {
+        let counted = if found.incomplete { "at least " } else { "" };
+        out.push(warning(
+            "unknown_store",
+            format!(
+                "{counted}{} more files in the data directory belong to no known realm and are ignored; only the first {} are named.",
+                found.more,
+                found.names.len()
+            ),
+        ));
+    }
+    out
 }
 
 pub async fn health(ctx: &Ctx) -> Value {

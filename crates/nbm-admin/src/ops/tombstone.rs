@@ -78,8 +78,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         return Err(e);
     }
     fault_point!("tombstone.commit");
-    let p = paths.clone();
-    ctx.pool.run(move || clean_up(&p, &id, now)).await?;
+    // The keys go first: nothing in the shared data directory can hold them back.
     ctx.signer
         .call(SignerRequest::RealmDrop { realm_id: id })
         .await
@@ -95,6 +94,8 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             )
         })?;
     fault_point!("tombstone.signer");
+    let p = paths.clone();
+    ctx.pool.run(move || clean_up(&p, &id, now)).await?;
     // The intent goes last: while it exists, recovery knows the clean-up (the drop
     // included) isn't finished.
     let p = paths.clone();
@@ -128,12 +129,8 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
             eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
         }
     }
-    let store = paths.store(id);
     let witness = paths.witness_dir();
     let files = [
-        store.clone(),
-        store.with_extension("sqlite-wal"),
-        store.with_extension("sqlite-shm"),
         paths.config(id),
         witness_head_path(&witness, id),
         witness_gen_path(&witness, id),
@@ -143,6 +140,9 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
         eprintln!("admin: clean-up of the tombstoned realm {id}: {e}");
         first_error.get_or_insert(e);
     };
+    if let Err((f, e)) = crate::shared_dir::remove_store_files(paths, id) {
+        note(failed(&f, &e));
+    }
     for f in files {
         match std::fs::remove_file(&f) {
             Ok(()) => {}

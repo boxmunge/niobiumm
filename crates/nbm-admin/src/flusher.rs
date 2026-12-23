@@ -1,8 +1,12 @@
 //! The journal flusher (spec §4.3 "When admin flushes"): every 2 seconds it lists
 //! `data/outbox-pending/` and flushes the realm of each marker it finds. It opens no store
 //! to poll, and deletes a marker before flushing so a touch during the flush isn't lost.
+//! The directory is shared with `front`, so it is read through a checked handle, at most
+//! [`MAX_PER_POLL`] entries a poll, and names are logged as one escaped, bounded line.
 use crate::ctx::Ctx;
 use crate::flush::{flush_realm, log_flush};
+use crate::shared_dir::SharedDir;
+use nbm_types::logtext::bytes_one_line;
 use nbm_types::RealmId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -22,6 +26,7 @@ const MAX_NAMES: usize = 256;
 pub struct MarkerLog {
     names: HashMap<String, i64>,
     overflow_at: Option<i64>,
+    dir_at: Option<i64>,
 }
 
 /// What to log for an ignored marker.
@@ -33,6 +38,17 @@ enum Logged {
 }
 
 impl MarkerLog {
+    /// Whether to log that the marker directory itself was not read (once a minute).
+    fn should_log_dir(&mut self, now: i64) -> bool {
+        match self.dir_at {
+            Some(at) if now.saturating_sub(at) < LOG_EVERY_SECS => false,
+            _ => {
+                self.dir_at = Some(now);
+                true
+            }
+        }
+    }
+
     fn should_log(&mut self, name: &str, now: i64) -> Logged {
         if let Some(at) = self.names.get(name) {
             if now.saturating_sub(*at) < LOG_EVERY_SECS {
@@ -61,60 +77,83 @@ impl MarkerLog {
 pub struct PollReport {
     /// Realms whose marker was found and whose flush was attempted.
     pub flushed: Vec<RealmId>,
-    /// Marker names that match no known realm (deleted, and logged).
+    /// Marker names that match no known realm (deleted, and logged), as logged.
     pub ignored: Vec<String>,
+    /// The listing stopped at [`MAX_PER_POLL`]; the rest waits for the next poll.
+    pub more: bool,
+    /// Why the marker directory was not read at all.
+    pub refused: Option<String>,
 }
 
-/// Lists the marker directory: a missing directory is an empty one.
-fn markers(dir: &std::path::Path) -> Vec<String> {
-    match std::fs::read_dir(dir) {
-        Ok(entries) => {
-            let mut names: Vec<String> = entries
-                .filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect();
-            names.sort();
-            names
+/// The most marker entries one poll looks at.
+pub const MAX_PER_POLL: usize = 256;
+/// How much of a marker name is logged.
+const NAME_MAX: usize = 80;
+
+/// One poll's work on the marker directory: every listed entry is removed, whatever it is.
+#[derive(Default)]
+struct Scan {
+    markers: Vec<(String, Option<RealmId>)>,
+    failed: Vec<(String, std::io::Error)>,
+    more: bool,
+}
+
+/// Lists and removes up to [`MAX_PER_POLL`] entries of the marker directory through a
+/// checked handle (see [`SharedDir`]): a missing directory is an empty one.
+fn scan(dir: &std::path::Path) -> std::io::Result<Scan> {
+    let Some(d) = SharedDir::open(dir)? else {
+        return Ok(Scan::default());
+    };
+    let listing = d.list(MAX_PER_POLL)?;
+    let mut scan = Scan {
+        more: listing.more,
+        ..Scan::default()
+    };
+    for name in listing.names {
+        let id = name.to_str().ok().and_then(|n| RealmId::parse(n).ok());
+        let shown = bytes_one_line(name.to_bytes(), NAME_MAX);
+        if let Err(e) = d.remove(&name) {
+            scan.failed.push((shown.clone(), e));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => {
-            eprintln!("admin: cannot list {}: {e}", dir.display());
-            Vec::new()
-        }
+        scan.markers.push((shown, id));
     }
+    Ok(scan)
 }
 
-fn delete_marker(dir: &std::path::Path, name: &str) {
-    match std::fs::remove_file(dir.join(name)) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!(
-            "admin: cannot delete the marker {}: {e}",
-            dir.join(name).display()
-        ),
-    }
-}
-
-/// One poll: flushes the realm of every marker, and deletes (and logs) every marker that
-/// isn't a known realm's.
+/// One poll: deletes every marker, flushes the realm of each known realm's, and logs (at
+/// most once a minute per name) the rest and any marker it could not delete.
 pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
     let dir = ctx.paths.outbox_pending_dir();
     let d = dir.clone();
-    let names = ctx.pool.run(move || markers(&d)).await;
-    let (known, too_new) = ctx.realms.all();
     let mut report = PollReport::default();
-    for name in names {
-        let id = RealmId::parse(&name)
-            .ok()
-            .filter(|id| known.contains_key(id));
-        let d = dir.clone();
-        let n = name.clone();
-        ctx.pool.run(move || delete_marker(&d, &n)).await;
-        let Some(id) = id else {
-            match log.should_log(&name, ctx.clock.now()) {
+    let now = ctx.clock.now();
+    let scan = match ctx.pool.run(move || scan(&d)).await {
+        Ok(s) => s,
+        Err(e) => {
+            if log.should_log_dir(now) {
+                eprintln!("admin: the marker directory is not read: {e}");
+            }
+            report.refused = Some(e.to_string());
+            return report;
+        }
+    };
+    report.more = scan.more;
+    for (name, e) in &scan.failed {
+        if log.should_log(name, now) == Logged::Name {
+            eprintln!(
+                "admin: cannot delete the marker {name} in {}: {e}",
+                dir.display()
+            );
+        }
+    }
+    let (known, too_new) = ctx.realms.all();
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, id) in scan.markers {
+        let Some(id) = id.filter(|id| known.contains_key(id)) else {
+            match log.should_log(&name, now) {
                 Logged::Name => eprintln!(
-                    "admin: the marker {} names no known realm; ignored",
-                    dir.join(&name).display()
+                    "admin: the marker {name} in {} names no known realm; ignored",
+                    dir.display()
                 ),
                 Logged::TooMany => {
                     eprintln!(
@@ -127,6 +166,9 @@ pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
             report.ignored.push(name);
             continue;
         };
+        if !seen.insert(id) {
+            continue;
+        }
         if too_new {
             eprintln!("admin: the instance journal is too new; the flush of {id} is skipped");
             continue;

@@ -1,0 +1,257 @@
+//! The directories admin shares with `front` (`data/outbox-pending/`, `data/realms/`).
+//! `front` may create, rename and remove entries in them, and in `data/` itself, so admin
+//! never acts on them by path alone. It opens the directory without following a symbolic
+//! link, checks that the handle is a directory admin owns, and then lists and removes
+//! entries relative to that handle, never following an entry. Listings are bounded.
+use crate::paths::Paths;
+use nbm_types::RealmId;
+use rustix::fs::{self as rfs, AtFlags, Dir, Mode, OFlags};
+use rustix::io::Errno;
+use std::ffi::{CStr, CString};
+use std::io;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::path::{Path, PathBuf};
+
+/// The most entries one recursive removal visits, so a deep or wide tree can't hold admin.
+const REMOVE_BUDGET: usize = 1024;
+
+/// A checked handle on a shared directory.
+pub struct SharedDir {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+/// Some entry names of a directory, at most the number asked for.
+pub struct Listing {
+    pub names: Vec<CString>,
+    /// More entries are there than were listed.
+    pub more: bool,
+}
+
+fn flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn problem(path: &Path, what: &str) -> io::Error {
+    io::Error::other(format!("{} {what}", path.display()))
+}
+
+impl SharedDir {
+    /// Opens `path`, or `None` if nothing is there.
+    ///
+    /// # Errors
+    /// When `path` is a symbolic link or not a directory, is not owned by admin's user, or
+    /// can't be opened.
+    pub fn open(path: &Path) -> io::Result<Option<Self>> {
+        let fd = match rfs::open(path, flags(), Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(Errno::LOOP | Errno::NOTDIR) => {
+                return Err(problem(
+                    path,
+                    "is not a directory (a symbolic link or a file)",
+                ))
+            }
+            Err(e) => return Err(io::Error::from(e)),
+        };
+        let st = rfs::fstat(&fd)?;
+        if rfs::FileType::from_raw_mode(st.st_mode) != rfs::FileType::Directory {
+            return Err(problem(path, "is not a directory"));
+        }
+        let me = rustix::process::geteuid().as_raw();
+        if st.st_uid != me {
+            return Err(problem(
+                path,
+                &format!("is owned by user {}, not by admin's user {me}", st.st_uid),
+            ));
+        }
+        Ok(Some(Self {
+            fd,
+            path: path.to_path_buf(),
+        }))
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Up to `max` entry names (without `.` and `..`), in directory order.
+    ///
+    /// # Errors
+    /// When the directory can't be read.
+    pub fn list(&self, max: usize) -> io::Result<Listing> {
+        list(self.fd.as_fd(), max)
+    }
+
+    /// Removes the entry `name` whatever it is, never following it: a directory is
+    /// removed with what it holds, up to a fixed number of entries. A missing entry is not
+    /// an error.
+    ///
+    /// # Errors
+    /// When the entry, or a tree too large to remove in one go, can't be removed.
+    pub fn remove(&self, name: &CStr) -> io::Result<()> {
+        let mut budget = REMOVE_BUDGET;
+        match remove(self.fd.as_fd(), name, &mut budget) {
+            Err(Errno::NOENT) => Ok(()),
+            r => r.map_err(io::Error::from),
+        }
+    }
+}
+
+/// Removes a realm's store and its `-wal`, `-shm` and `-journal`, whatever each one is,
+/// through a checked handle on the store directory. Every name is tried.
+///
+/// # Errors
+/// The first name that could not be removed (or the directory, if it was refused).
+pub fn remove_store_files(paths: &Paths, id: &RealmId) -> Result<(), (PathBuf, io::Error)> {
+    let dir = paths.stores_dir();
+    let Some(d) = SharedDir::open(&dir).map_err(|e| (dir.clone(), e))? else {
+        return Ok(());
+    };
+    let mut first = None;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let name = format!("{id}.sqlite{suffix}");
+        let removed = CString::new(name.as_str())
+            .map_err(io::Error::other)
+            .and_then(|c| d.remove(&c));
+        if let Err(e) = removed {
+            first.get_or_insert((dir.join(name), e));
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
+fn list(fd: BorrowedFd<'_>, max: usize) -> io::Result<Listing> {
+    let mut dir = Dir::read_from(fd)?;
+    let mut names = Vec::new();
+    while let Some(entry) = dir.read() {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == c"." || name == c".." {
+            continue;
+        }
+        if names.len() >= max {
+            return Ok(Listing { names, more: true });
+        }
+        names.push(name.to_owned());
+    }
+    Ok(Listing { names, more: false })
+}
+
+fn remove(dir: BorrowedFd<'_>, name: &CStr, budget: &mut usize) -> rustix::io::Result<()> {
+    *budget = budget.checked_sub(1).ok_or(Errno::NOSPC)?;
+    match rfs::unlinkat(dir, name, AtFlags::empty()) {
+        // Linux says EISDIR for a directory, macOS EPERM.
+        Err(e @ (Errno::ISDIR | Errno::PERM)) => {
+            let sub = match rfs::openat(dir, name, flags(), Mode::empty()) {
+                Ok(sub) => sub,
+                Err(_) => return Err(e),
+            };
+            remove_children(sub.as_fd(), budget)?;
+            rfs::unlinkat(dir, name, AtFlags::REMOVEDIR)
+        }
+        r => r,
+    }
+}
+
+fn remove_children(dir: BorrowedFd<'_>, budget: &mut usize) -> rustix::io::Result<()> {
+    loop {
+        let listing = list(dir, 64).map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO))?;
+        for name in &listing.names {
+            match remove(dir, name, budget) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if !listing.more {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+    use super::*;
+
+    fn tmp() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = std::fs::canonicalize(d.path()).unwrap();
+        (d, p)
+    }
+
+    #[test]
+    fn a_missing_directory_is_none() {
+        let (_d, p) = tmp();
+        assert!(SharedDir::open(&p.join("absent")).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_symlinked_directory_is_refused() {
+        let (_d, p) = tmp();
+        std::fs::create_dir(p.join("real")).unwrap();
+        std::os::unix::fs::symlink(p.join("real"), p.join("link")).unwrap();
+        let e = SharedDir::open(&p.join("link")).err().unwrap();
+        assert!(e.to_string().contains("not a directory"), "{e}");
+    }
+
+    #[test]
+    fn a_file_is_refused() {
+        let (_d, p) = tmp();
+        std::fs::write(p.join("f"), b"").unwrap();
+        assert!(SharedDir::open(&p.join("f")).is_err());
+    }
+
+    #[test]
+    fn listing_is_bounded() {
+        let (_d, p) = tmp();
+        for i in 0..5 {
+            std::fs::write(p.join(format!("n{i}")), b"").unwrap();
+        }
+        let d = SharedDir::open(&p).unwrap().unwrap();
+        let l = d.list(3).unwrap();
+        assert!(l.names.len() == 3 && l.more);
+        let l = d.list(5).unwrap();
+        assert!(l.names.len() == 5 && !l.more);
+    }
+
+    #[test]
+    fn remove_never_follows_a_symlink() {
+        let (_d, p) = tmp();
+        std::fs::create_dir(p.join("shared")).unwrap();
+        std::fs::create_dir(p.join("elsewhere")).unwrap();
+        std::fs::write(p.join("elsewhere/kept"), b"x").unwrap();
+        std::os::unix::fs::symlink(p.join("elsewhere"), p.join("shared/link")).unwrap();
+        let d = SharedDir::open(&p.join("shared")).unwrap().unwrap();
+        d.remove(c"link").unwrap();
+        assert!(p.join("elsewhere/kept").exists());
+        assert!(std::fs::symlink_metadata(p.join("shared/link")).is_err());
+    }
+
+    #[test]
+    fn remove_takes_a_directory_with_what_it_holds() {
+        let (_d, p) = tmp();
+        std::fs::create_dir_all(p.join("shared/sub/deeper")).unwrap();
+        std::fs::write(p.join("shared/sub/deeper/f"), b"x").unwrap();
+        std::fs::create_dir(p.join("elsewhere")).unwrap();
+        std::fs::write(p.join("elsewhere/kept"), b"x").unwrap();
+        std::os::unix::fs::symlink(p.join("elsewhere"), p.join("shared/sub/link")).unwrap();
+        let d = SharedDir::open(&p.join("shared")).unwrap().unwrap();
+        d.remove(c"sub").unwrap();
+        d.remove(c"absent").unwrap();
+        assert!(!p.join("shared/sub").exists());
+        assert!(p.join("elsewhere/kept").exists());
+    }
+
+    #[test]
+    fn a_tree_over_the_budget_is_an_error() {
+        let (_d, p) = tmp();
+        std::fs::create_dir_all(p.join("shared/big")).unwrap();
+        for i in 0..=REMOVE_BUDGET {
+            std::fs::write(p.join(format!("shared/big/{i}")), b"").unwrap();
+        }
+        let d = SharedDir::open(&p.join("shared")).unwrap().unwrap();
+        assert!(d.remove(c"big").is_err());
+    }
+}

@@ -71,19 +71,12 @@ fn save_intent(
 /// # Errors
 /// `internal` naming the first file that could not be removed.
 pub(crate) fn clean_up(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    let store = paths.store(id);
-    let files = [
-        paths.config(id),
-        store.with_extension("sqlite-wal"),
-        store.with_extension("sqlite-shm"),
-        store,
-        witness_gen_path(&paths.witness_dir(), id),
-    ];
-    let mut first = None;
-    for f in files {
-        if let Err(e) = remove_if_present(&f) {
-            first.get_or_insert(e);
-        }
+    let mut first = remove_if_present(&paths.config(id)).err();
+    if let Err((f, e)) = crate::shared_dir::remove_store_files(paths, id) {
+        first.get_or_insert(io(&f, &e));
+    }
+    if let Err(e) = remove_if_present(&witness_gen_path(&paths.witness_dir(), id)) {
+        first.get_or_insert(e);
     }
     if let Some(e) = first {
         return Err(e);

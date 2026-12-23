@@ -55,7 +55,10 @@ async fn a_failed_migration_is_not_migrated_then_the_next_start_retries() {
     let admin = env.start_admin(LONG).await;
     let r = status_of(&admin, "shop").await;
     assert_eq!(r["state"], "ready", "{r}");
-    assert_eq!(user_version(&env.store_path(SHOP)), 2);
+    assert_eq!(
+        user_version(&env.store_path(SHOP)),
+        i64::from(nbm_store::STORE_SCHEMA)
+    );
     assert_eq!(std::fs::read(&gen_path).unwrap(), gen_before);
 
     // A restored v1 snapshot waits for finalise: start-up does not try (or fail) to migrate it.
@@ -84,8 +87,11 @@ async fn a_failed_migration_is_not_migrated_then_the_next_start_retries() {
     std::env::remove_var("NBM_TEST_FAIL_MIGRATION");
     assert_eq!(v["error"]["code"], "realm_not_ready", "{v}");
     let msg = v["error"]["message"].as_str().unwrap();
-    let prefix = "The restored store of shop could not be migrated to schema 2: ";
-    assert!(msg.starts_with(prefix) && msg.ends_with('.'), "{msg}");
+    let prefix = format!(
+        "The restored store of shop could not be migrated to schema {}: ",
+        nbm_store::STORE_SCHEMA
+    );
+    assert!(msg.starts_with(&prefix) && msg.ends_with('.'), "{msg}");
     assert_eq!(v["error"]["fix"], "The store is unchanged. Check admin's log, then retry restore.finalise, or restore a snapshot taken by this version.");
     assert_eq!(StoreSnapshot::take(&store), before);
     assert_eq!(user_version(&store), 1);

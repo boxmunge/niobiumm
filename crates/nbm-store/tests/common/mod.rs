@@ -20,9 +20,15 @@ pub fn fresh() -> (tempfile_dir::Dir, PathBuf) {
 #[cfg(feature = "test-hooks")]
 /// A store at schema v1, before any migration.
 pub fn fresh_v1() -> (tempfile_dir::Dir, PathBuf) {
+    fresh_at(1)
+}
+
+#[cfg(feature = "test-hooks")]
+/// A store built at schema `version`, as the binary that shipped that schema built it.
+pub fn fresh_at(version: u32) -> (tempfile_dir::Dir, PathBuf) {
     let dir = tempfile_dir::Dir::new();
     let path = dir.path().join("store.sqlite");
-    nbm_store::create_store_at(&path, &realm(), [7u8; 32], 1).unwrap();
+    nbm_store::create_store_at(&path, &realm(), [7u8; 32], version).unwrap();
     (dir, path)
 }
 

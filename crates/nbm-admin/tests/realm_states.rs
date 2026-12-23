@@ -121,6 +121,29 @@ async fn a_newer_store_schema_is_store_too_new() {
     assert_eq!(health_realm(&h, "shop")["state"], "store_too_new");
 }
 
+/// A store one schema ahead of this binary (a rollback after an upgrade migrated it): admin
+/// stays up and reports it, leaves its bytes alone, and the other realm stays ready.
+#[tokio::test]
+async fn a_store_one_schema_ahead_is_store_too_new_untouched_and_others_ready() {
+    let (env, _s) = two_realms().await;
+    let ahead = i64::from(nbm_store::STORE_SCHEMA) + 1;
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    raw.pragma_update(None, "user_version", ahead).unwrap();
+    raw.execute("UPDATE meta SET store_schema = ?1", [ahead])
+        .unwrap();
+    drop(raw);
+    let before = std::fs::read(env.store_path(SHOP)).unwrap();
+    let admin = env.start_admin(LONG).await;
+    for _ in 0..2 {
+        assert_eq!(status_of(&admin, "shop").await["state"], "store_too_new");
+        assert_eq!(status_of(&admin, "blog").await["state"], "ready");
+        let h = ok("health", &admin.call("health", json!({})).await);
+        assert_eq!(health_realm(&h, "shop")["state"], "store_too_new");
+        assert_eq!(health_realm(&h, "blog")["state"], "ready");
+    }
+    assert_eq!(std::fs::read(env.store_path(SHOP)).unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_newer_journal_line_is_journal_too_new() {
     let (env, _s) = two_realms().await;

@@ -15,7 +15,8 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-use crate::audit::{AuditLog, MAX_BYTES};
+use crate::audit::{AuditError, AuditLog, Signature};
+use crate::audit_files::Policy;
 use crate::claims::{self, wire};
 use crate::keys::KeyStore;
 use crate::limits::Limits;
@@ -124,7 +125,7 @@ impl Server {
             keys,
             limits: Limits::default(),
             refusals: RefusalLog::default(),
-            audit: AuditLog::new(keys_dir.join("signer-audit.jsonl"), MAX_BYTES),
+            audit: AuditLog::new(keys_dir.join("signer-audit.jsonl"), Policy::DEFAULT),
             clock,
             front_uid: cfg.front_uid,
             admin_uid: cfg.admin_uid,
@@ -351,7 +352,7 @@ fn dispatch(s: &mut State, caller: Caller, req: SignerRequest) -> Result<Value, 
     let now = s.clock.now();
     match req {
         SignerRequest::Ping {} => Ok(json!({
-            "throttled": s.limits.throttled(now),
+            "throttled": s.limits.throttled(now) || s.audit.refusing(now),
             "throttled_realms": s.limits.throttled_realms(now).iter().map(ToString::to_string).collect::<Vec<_>>(),
         })),
         SignerRequest::Sign {
@@ -372,14 +373,24 @@ fn dispatch(s: &mut State, caller: Caller, req: SignerRequest) -> Result<Value, 
             }
             let kid = key.public_jwk().kid;
             let token = sign_compact(key, claims::typ(kind), &canonical_json(&claims));
-            let mut line = json!({"at": now, "realm_id": realm_id.to_string(), "kind": wire(kind),
-                "sub": checked.sub, "aud": checked.aud, "kid": kid, "caller_uid": caller.uid});
-            if let (Some(jti), Some(obj)) = (checked.jti, line.as_object_mut()) {
-                obj.insert("jti".into(), Value::String(jti));
-            }
-            s.audit
-                .record(&line)
-                .map_err(|e| SignerError::internal(format!("cannot write the audit log: {e}")))?;
+            let sig = Signature {
+                realm_id: realm_id.to_string(),
+                kind: wire(kind),
+                sub: checked.sub,
+                aud: checked.aud,
+                kid,
+                caller_uid: caller.uid,
+                jti: checked.jti,
+            };
+            s.audit.record(now, &sig).map_err(|e| match e {
+                AuditError::Full { .. } => SignerError::new(
+                    SignerCode::Throttled,
+                    format!("signing is paused: {e}"),
+                ),
+                AuditError::Io(e) => {
+                    SignerError::internal(format!("cannot write the audit log: {e}"))
+                }
+            })?;
             Ok(json!({"token": token}))
         }
         SignerRequest::KeyGenerate { realm_id } => {

@@ -7,6 +7,7 @@
 //! nothing else the effects did survives; the failure is then counted against the address.
 pub(crate) use crate::audit_origin::Origin;
 use crate::ceremony::api;
+use crate::ceremony::failure_audit::{self, Unrecorded};
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
 use crate::mw::request_id::{ClientIp, RequestId};
@@ -205,13 +206,15 @@ fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
 
 /// Records a failure inside the open savepoint, after undoing the effects: `signin.failed`
 /// for an authentication, and the flag plus `credential.counter_regression` for a counter that
-/// went backwards.
+/// went backwards. A sign-in's `signin.failed` is bounded by [`failure_audit`]; the answer is
+/// why it was left out, if it was.
 fn record(
     tx: &Transaction,
     kind: CeremonyKind,
     f: &Failure,
     origin: &Origin,
-) -> Result<(), StoreError> {
+    salt: &[u8; 32],
+) -> Result<Option<Unrecorded>, StoreError> {
     tx.execute_batch("ROLLBACK TO effects")
         .map_err(|e| sqlite(tx, e))?;
     // A sign-in has no proven actor; a recent authentication is by the session's own user.
@@ -219,10 +222,16 @@ fn record(
         CeremonyKind::Authenticate => origin.claimed(event, f.user_id, details),
         _ => origin.entry(event, f.user_id, details),
     };
-    if matches!(
-        kind,
-        CeremonyKind::Authenticate | CeremonyKind::Reauthenticate
-    ) {
+    let unrecorded = match kind {
+        CeremonyKind::Authenticate => failure_audit::take(tx, salt, f.user_id, origin.at)?,
+        _ => None,
+    };
+    if unrecorded.is_none()
+        && matches!(
+            kind,
+            CeremonyKind::Authenticate | CeremonyKind::Reauthenticate
+        )
+    {
         let details = json!({"reason": f.reason.as_str()});
         audit::append(tx, &entry("signin.failed", details))?;
     }
@@ -231,13 +240,14 @@ fn record(
         let details = json!({"reason": "counter_regression"});
         audit::append(tx, &entry("credential.counter_regression", details))?;
     }
-    Ok(())
+    Ok(unrecorded)
 }
 
 /// How the finish transaction ended. It commits in every case, so the ceremony stays consumed.
 enum Outcome<T> {
     Done(T),
-    Failed(FailReason),
+    /// With why the failure has no audit record, when it has none.
+    Failed(FailReason, Option<Unrecorded>),
     /// The store failed inside the savepoint; everything but the deletion was undone.
     StoreFailed(NbmError),
 }
@@ -248,6 +258,7 @@ fn settle<T>(
     tx: &Transaction,
     kind: CeremonyKind,
     origin: &Origin,
+    salt: &[u8; 32],
     outcome: Result<Done<T>, Failure>,
 ) -> Result<(Outcome<T>, Vec<Staged>), StoreError> {
     match outcome {
@@ -258,8 +269,8 @@ fn settle<T>(
             Ok((Outcome::Done(done.value), done.events))
         }
         Err(f) => {
-            record(tx, kind, &f, origin)?;
-            Ok((Outcome::Failed(f.reason), Vec::new()))
+            let unrecorded = record(tx, kind, &f, origin, salt)?;
+            Ok((Outcome::Failed(f.reason, unrecorded), Vec::new()))
         }
     }
 }
@@ -325,16 +336,16 @@ pub async fn finish<T: Send + 'static>(
     let hash = ceremony_hash(ceremony);
     let (now, epoch) = (realm.clock.now(), realm.restore_epoch);
     let origin = Origin::new(realm, ip, rid);
-    let logger = realm.logger.clone();
+    let (logger, salt) = (realm.logger.clone(), realm.rate_salt);
     let outcome = staged_write_with(realm, move |tx| {
         let row = match ceremonies::take(tx, &hash, &bound_hash, kind, now, epoch)? {
-            Taken::Missing => return Ok((Outcome::Failed(FailReason::Missing), Vec::new())),
-            Taken::Expired => return Ok((Outcome::Failed(FailReason::Expired), Vec::new())),
+            Taken::Missing => return Ok((Outcome::Failed(FailReason::Missing, None), Vec::new())),
+            Taken::Expired => return Ok((Outcome::Failed(FailReason::Expired, None), Vec::new())),
             Taken::Live(row) => row,
         };
         tx.execute_batch("SAVEPOINT effects")
             .map_err(|e| sqlite(tx, e))?;
-        let settled = effects(tx, row).and_then(|r| settle(tx, kind, &origin, r));
+        let settled = effects(tx, row).and_then(|r| settle(tx, kind, &origin, &salt, r));
         let (done, events) = match settled {
             Ok(v) => v,
             // SQLite rolls the whole transaction back on some errors (I/O, a full disk), and
@@ -361,12 +372,19 @@ pub async fn finish<T: Send + 'static>(
     .await;
     let failure = match outcome {
         Ok(Outcome::Done(value)) => return Ok(Ok(value)),
-        Ok(Outcome::Failed(reason)) => {
+        Ok(Outcome::Failed(reason, unrecorded)) => {
+            let unaudited = unrecorded
+                .map(|u| format!(" (no audit record: {})", u.as_str()))
+                .unwrap_or_default();
             realm.logger.emit(
                 Line::new(
                     Level::Warn,
                     "ceremony_failed",
-                    format!("a {} ceremony failed: {}", kind.as_str(), reason.as_str()),
+                    format!(
+                        "a {} ceremony failed: {}{unaudited}",
+                        kind.as_str(),
+                        reason.as_str()
+                    ),
                 )
                 .route(route)
                 .realm(&realm.slug)

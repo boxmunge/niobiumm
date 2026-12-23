@@ -251,3 +251,44 @@ pub fn take(
 fn hex(h: &[u8; 32]) -> String {
     h.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_store, open_store, OpenMode};
+    use nbm_types::RealmId;
+
+    /// The query plan's detail lines for `query`.
+    fn plan(query: &str) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("s.sqlite");
+        let realm = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        create_store(&path, &realm, [7; 32]).unwrap();
+        let store = open_store(&path, &realm, OpenMode::Front).unwrap();
+        let n = query.matches('?').count();
+        let args = vec![rusqlite::types::Value::Null; n];
+        let mut stmt = store
+            .conn()
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        stmt.query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn per_key_cap_counts_search_their_own_index() {
+        for (query, index) in [
+            (IP_ROWS, "ceremonies_by_ip"),
+            (COOKIE_ROWS, "ceremonies_by_cookie"),
+            (REALM_ROWS, "ceremonies_by_expiry"),
+        ] {
+            let p = plan(query);
+            assert!(
+                p.iter().all(|l| l.starts_with("SEARCH") && l.contains(index)),
+                "{query}: {p:?}"
+            );
+        }
+    }
+}

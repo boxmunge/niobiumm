@@ -4,6 +4,7 @@ pub mod api;
 pub mod bound;
 pub mod engine;
 pub mod entry;
+pub mod failure_audit;
 pub mod fresh;
 pub mod invite;
 pub mod reauth;

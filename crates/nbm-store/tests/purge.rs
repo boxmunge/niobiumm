@@ -176,3 +176,61 @@ fn purge_keeps_session_of_live_offline_family() {
         })
         .unwrap();
 }
+
+/// A session nobody ended goes a day after its idle or absolute expiry, with its gate
+/// sessions; while a live family names it, only its gate sessions go.
+#[test]
+fn purge_removes_sessions_that_expired_without_being_ended() {
+    let (_d, path) = fresh();
+    let mut store = admin(&path);
+    let far = NOW + 1_000_000;
+    let expiring = |tx: &Transaction, n: u8, idle: i64, abs: i64| {
+        session(tx, n, None);
+        tx.execute(
+            "UPDATE sessions SET idle_expires_at = ?1, absolute_expires_at = ?2 \
+             WHERE session_hash = ?3",
+            params![idle, abs, h(n)],
+        )
+        .unwrap();
+    };
+    let purged = store
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO users VALUES (?1, ?2, 'n', 'active', 0, 1, 1)",
+                params![USER, [1u8; 16].as_slice()],
+            )
+            .unwrap();
+            expiring(tx, 1, CUT - 1, far); // idle-expired over a day ago: purged
+            expiring(tx, 2, CUT + 10, CUT - 1); // absolutely expired over a day ago: purged
+            expiring(tx, 3, CUT, CUT); // expired exactly a day ago: kept
+            expiring(tx, 4, CUT - 1, far); // idle-expired, but a live family names it
+            tx.execute(
+                "INSERT INTO families VALUES ('fam4', 'gid4', 'cl', ?1, ?2, NULL, 1, 'openid', 1, \
+                 ?3, ?3, NULL, NULL)",
+                params![USER, h(4), far],
+            )
+            .unwrap();
+            purge_expired(tx, NOW)
+        })
+        .unwrap();
+    assert_eq!((purged.sessions, purged.gate_sessions), (2, 3));
+    store
+        .read_tx(|tx| {
+            let left: Vec<String> = tx
+                .prepare("SELECT public_sid FROM sessions ORDER BY public_sid")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(left, ["sid3", "sid4"]);
+            let gates: i64 = tx
+                .query_row("SELECT COUNT(*) FROM gate_sessions WHERE session_hash = ?1", [h(3)], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!((gates, count(tx, "gate_sessions")), (1, 1));
+            Ok(())
+        })
+        .unwrap();
+}

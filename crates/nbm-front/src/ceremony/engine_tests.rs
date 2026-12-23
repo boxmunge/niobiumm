@@ -175,13 +175,13 @@ async fn finish_consumes_row_even_on_failure() {
         &realm,
         &id,
         [2; 32],
-        Box::new(|tx, row| {
+        Box::new(move |tx, row| {
             assert_eq!(row.state, vec![1, 2, 3]);
             tx.execute("UPDATE credentials SET name = 'changed'", [])
                 .unwrap();
             Ok(Err(Failure {
                 reason: FailReason::Verify("signature"),
-                user_id: None,
+                user_id: Some(user),
             }))
         }),
     )
@@ -194,7 +194,7 @@ async fn finish_consumes_row_even_on_failure() {
         0
     );
     assert_eq!(audit_events(&front), ["signin.failed"]);
-    assert_eq!(count(&front, "rate_buckets"), 1);
+    assert_eq!(count(&front, "rate_buckets"), 2, "the address's and the member's");
     let failed: Vec<_> = front
         .cap
         .lines()

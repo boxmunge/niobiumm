@@ -196,8 +196,22 @@ pub fn staged_sql(event: &str, subject: &serde_json::Value, claimed_at: i64) -> 
     )
 }
 
-/// Undoes migration v2 on a store file, leaving exactly the v1 schema.
+/// Undoes migration v3 on a store file, leaving exactly the v2 schema (the store an m4
+/// binary wrote).
+pub fn downgrade_to_v2(path: &std::path::Path) {
+    let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
+    raw.execute_batch(
+        "DROP INDEX ceremonies_by_ip;
+         DROP INDEX ceremonies_by_cookie;
+         UPDATE meta SET store_schema = 2;
+         PRAGMA user_version = 2;",
+    )
+    .expect("downgrade to v2");
+}
+
+/// Undoes migrations v3 and v2 on a store file, leaving exactly the v1 schema.
 pub fn downgrade_to_v1(path: &std::path::Path) {
+    downgrade_to_v2(path);
     let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
     raw.execute_batch(
         "DROP INDEX invites_by_client;

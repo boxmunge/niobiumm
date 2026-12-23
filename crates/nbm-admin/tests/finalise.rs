@@ -306,6 +306,16 @@ async fn secrets_invalidated_and_keys_replaced() {
 
 #[tokio::test]
 async fn finalise_migrates_restored_v1_snapshot() {
+    finalise_migrates_restored_snapshot(nbm_testkit::seed::downgrade_to_v1).await;
+}
+
+/// A snapshot taken by the binary before this schema restores and is migrated at finalise.
+#[tokio::test]
+async fn finalise_migrates_restored_v2_snapshot() {
+    finalise_migrates_restored_snapshot(nbm_testkit::seed::downgrade_to_v2).await;
+}
+
+async fn finalise_migrates_restored_snapshot(downgrade: fn(&Path)) {
     let l = live().await;
     let id = shop(&l).await;
     sql(
@@ -318,7 +328,7 @@ async fn finalise_migrates_restored_v1_snapshot() {
         .concat(),
     );
     let snap = snapshot(&l, "shop").await;
-    nbm_testkit::seed::downgrade_to_v1(&snap);
+    downgrade(&snap);
     let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
     let res = finalised(&r, &id, json!({"realm": "shop"})).await;
     let schema = i64::from(nbm_store::STORE_SCHEMA);

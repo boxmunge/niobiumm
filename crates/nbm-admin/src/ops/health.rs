@@ -111,6 +111,14 @@ fn realm_warnings(
             "The realm's store failed its integrity check, so the realm is awaiting finalise.",
         ));
     }
+    if let Some(why) = &f.unsettled {
+        w.push(warning(
+            "store_unsettled",
+            format!(
+                "Admin could not check the realm's store, so the realm reports starting and its ops are refused for a retry until a check succeeds: {why}"
+            ),
+        ));
+    }
     // Start-up migrates the stores: one below the schema before then has not failed.
     if f.state == RealmState::StoreNotMigrated && !starting {
         w.push(migration_failed(id, f));

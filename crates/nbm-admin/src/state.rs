@@ -55,6 +55,8 @@ pub struct Inspection {
     /// `None` when the journal can't be checked against the witness head.
     pub journal_head_ok: Option<bool>,
     pub intent_open: bool,
+    /// Why the store's main file could not be checked (the realm is then `starting`).
+    pub unsettled: Option<String>,
     pub missing_assets: Vec<String>,
     /// The realm journal's size in bytes; `None` when it can't be read.
     pub journal_bytes: Option<u64>,
@@ -128,7 +130,7 @@ enum StoreRead {
         tampered: bool,
     },
     /// Whether the `-wal` is the store's own could not be read yet.
-    Unchecked,
+    Unchecked(String),
 }
 
 /// A store not in WAL mode is normal only as a put-back snapshot awaiting finalise; in any
@@ -145,6 +147,28 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
     }
 }
 
+/// A realm's "store could not be checked" line is written at most this often (seconds).
+const UNSETTLED_LOG_EVERY_SECS: i64 = 60;
+/// When each realm's "store could not be checked" line was last written.
+static UNSETTLED_LOGGED: std::sync::Mutex<std::collections::BTreeMap<RealmId, i64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Logs why `id`'s store could not be checked, at most once a minute per realm.
+fn log_unsettled(id: &RealmId, why: &str, now: i64) {
+    let mut logged = UNSETTLED_LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match logged.get(id) {
+        Some(at) if now.saturating_sub(*at) < UNSETTLED_LOG_EVERY_SECS => {}
+        _ => {
+            logged.insert(*id, now);
+            eprintln!(
+                "admin: the store of {id} could not be checked, so the realm reports starting and its ops are refused for a retry: {why}"
+            );
+        }
+    }
+}
+
 fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
     // A `-wal` beside a put-back store is refused before anything opens the store; a check
     // that could not read the main file steadily decides nothing, and the store is not
@@ -152,7 +176,11 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRea
     match crate::wal_verdict::own_wal(paths, id, false) {
         Ok(()) => {}
         Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
-        Err(_) => return StoreRead::Unchecked,
+        Err(e) => {
+            let why = e.to_string();
+            log_unsettled(id, &why, now);
+            return StoreRead::Unchecked(why);
+        }
     }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
@@ -190,6 +218,7 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
         journal: None,
         journal_head_ok: None,
         intent_open: false,
+        unsettled: None,
         missing_assets: Vec::new(),
         journal_bytes: None,
     };
@@ -251,8 +280,9 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
             out.meta = Some(*m);
             return out;
         }
-        StoreRead::Unchecked => {
+        StoreRead::Unchecked(why) => {
             out.state = RealmState::Starting;
+            out.unsettled = Some(why);
             return out;
         }
         StoreRead::Unreadable { tampered } => {

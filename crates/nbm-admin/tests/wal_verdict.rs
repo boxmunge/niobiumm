@@ -88,4 +88,29 @@ async fn a_main_file_that_cannot_be_read_steadily_makes_ops_retry() {
     let v = admin.call("invite.create", json!({"realm": "shop"})).await;
     assert_eq!(v["error"]["code"], "admin_starting", "{v}");
     assert_eq!(status_of(&admin, "blog").await["state"], "ready");
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let codes = |slug: &str| -> Vec<serde_json::Value> {
+        health_realm(&h, slug)["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|w| w["code"] == "store_unsettled")
+            .cloned()
+            .collect()
+    };
+    let shop = codes("shop");
+    assert_eq!(shop.len(), 1, "{h}");
+    let message = shop[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{SHOP}.sqlite")) && message.contains("500 ms"),
+        "{message}"
+    );
+    assert_eq!(health_realm(&h, "shop")["state"], "starting");
+    assert!(codes("blog").is_empty(), "{h}");
+    assert_eq!(health_realm(&h, "blog")["state"], "ready");
+    assert!(h["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|w| w["code"] != "admin_starting"));
 }

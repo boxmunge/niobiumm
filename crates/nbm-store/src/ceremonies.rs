@@ -177,7 +177,7 @@ fn signed_in(kind: CeremonyKind) -> bool {
 
 /// At the realm cap: the realm's oldest live row, when a start of `kind` from an address
 /// holding `mine` live rows may replace it. `skip` is a row already about to be evicted.
-fn realm_victim(
+fn realm_eviction(
     tx: &Transaction,
     mine: i64,
     kind: CeremonyKind,
@@ -210,7 +210,7 @@ fn decide(
     let (n_cookie, _) = live(tx, COOKIE_ROWS, Some(cookie), now, None)?;
     // At the cookie cap the oldest live ceremony is replaced; its row counts as freed for
     // the other caps, and is deleted only once they all pass.
-    let victim = if n_cookie >= caps.per_cookie {
+    let evicted = if n_cookie >= caps.per_cookie {
         tx.query_row(
             "SELECT rowid FROM ceremonies WHERE bound_cookie_hash = ?1 AND expires_at > ?2 \
              ORDER BY expires_at, rowid LIMIT 1",
@@ -222,16 +222,16 @@ fn decide(
     } else {
         None
     };
-    let (n, soonest) = live(tx, IP_ROWS, Some(ip), now, victim)?;
+    let (n, soonest) = live(tx, IP_ROWS, Some(ip), now, evicted)?;
     if n >= caps.per_ip {
         return Ok(Decision::Capped(capped(soonest, now, "ceremonies_per_ip")));
     }
-    let (n_realm, soonest) = live(tx, REALM_ROWS, None, now, victim)?;
+    let (n_realm, soonest) = live(tx, REALM_ROWS, None, now, evicted)?;
     if n_realm < caps.per_realm {
-        return Ok(Decision::Insert(victim, None));
+        return Ok(Decision::Insert(evicted, None));
     }
-    match realm_victim(tx, n, kind, now, victim)? {
-        Some(row) => Ok(Decision::Insert(victim, Some(row))),
+    match realm_eviction(tx, n, kind, now, evicted)? {
+        Some(row) => Ok(Decision::Insert(evicted, Some(row))),
         None => Ok(Decision::Capped(capped(
             soonest,
             now,

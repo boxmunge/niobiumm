@@ -37,6 +37,16 @@ grep -Eq '^  workflow_dispatch:' "$conf" || fail "conformance.yml has no workflo
 grep -Eq '^  (push|pull_request|pull_request_target|schedule|workflow_run):' "$conf" && fail "conformance.yml has a trigger other than workflow_dispatch"
 nightly=.github/workflows/nightly.yml
 grep -Eq '^  image-multiarch:' "$nightly" || fail "nightly.yml has no job 'image-multiarch'"
+grep -Fq "sh scripts/ci-already-proven.sh nightly.yml 'ci / ci-ok' image-multiarch" "$nightly" \
+  || fail "nightly.yml's scheduled skip does not require the ci and image-multiarch jobs to have passed on main's commit"
+# A scheduled skip trusts only scripts/ci-already-proven.sh (schedule or dispatch runs on main's
+# exact commit whose heavy jobs succeeded), never a bare run query.
+for f in .github/workflows/*.yml; do
+  grep -Fq 'gh run list' "$f" && fail "$f queries runs itself; use scripts/ci-already-proven.sh"
+done
+# shellcheck disable=SC2016 # literal script text.
+grep -Fq -- '--event "$ev"' scripts/ci-already-proven.sh && grep -Fq -- '--commit "$GITHUB_SHA"' scripts/ci-already-proven.sh \
+  || fail "scripts/ci-already-proven.sh does not filter runs by event and commit"
 grep -Fq 'linux/amd64,linux/arm64' "$nightly" || fail "nightly.yml does not build linux/amd64,linux/arm64"
 # The nightly fuzz job rotates one target per night, so CI minutes stay flat.
 grep -Eq '^  fuzz:' "$nightly" || fail "nightly.yml has no job 'fuzz'"
@@ -61,7 +71,7 @@ if grep -Eq '^  pull_request:' "$proofs"; then
   grep -Fq 'types: [labeled]' "$proofs" && grep -Fq "github.event.label.name == 'container-proofs'" "$proofs" \
     || fail "proofs.yml may run on a pull request only when the container-proofs label is added"
 fi
-for s in 'CARGO_FEATURES=containment-demo' 'gh run list' "needs.changed.outputs.run == 'true'" 'set -o pipefail' 'NBM_DEMO_IMAGE: niobiumm:ci-demo' "grep -Fq 'test result: ok. 2 passed'" \
+for s in 'CARGO_FEATURES=containment-demo' 'sh scripts/ci-already-proven.sh proofs.yml container-proofs' "needs.changed.outputs.run == 'true'" 'set -o pipefail' 'NBM_DEMO_IMAGE: niobiumm:ci-demo' "grep -Fq 'test result: ok. 2 passed'" \
   'rss::idle_rss_within_budget_64_realms containment::containment_proof_in_containers'; do
   grep -Fq "$s" "$proofs" || fail "proofs.yml does not contain '$s'"
 done
@@ -124,7 +134,7 @@ if [ -f "$sec" ]; then
   [ -z "$triggers" ] || fail "seccomp.yml may run only on schedule and workflow_dispatch, not:
 $triggers"
   # shellcheck disable=SC2016
-  for s in 'gh run list --repo "$GITHUB_REPOSITORY" --workflow seccomp.yml --branch main' "needs.changed.outputs.run == 'true'"; do
+  for s in 'sh scripts/ci-already-proven.sh seccomp.yml measure' "needs.changed.outputs.run == 'true'"; do
     grep -Fq "$s" "$sec" || fail "seccomp.yml's scheduled run is not skipped on an unchanged main (no '$s')"
   done
   grep -Fq 'runner: ubuntu-24.04,' "$sec" || fail "seccomp.yml does not measure on ubuntu-24.04"

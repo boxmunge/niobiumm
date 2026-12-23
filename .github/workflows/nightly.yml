@@ -6,16 +6,19 @@ on:
 permissions:
   contents: read
 jobs:
-  # Whether main moved since the last successful nightly run. A scheduled run on an unchanged
-  # main skips the full CI run and the multi-arch image (both already proven on this commit);
+  # Whether main's commit still needs proving. A scheduled run skips the full CI run and the
+  # multi-arch image only when a schedule or dispatch run on main already passed both on this
+  # exact commit (scripts/ci-already-proven.sh);
   # a dispatch always runs everything. Advisories and the rotating fuzz target run every night.
   changed:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         env:
           GH_TOKEN: ${{ github.token }}
@@ -24,14 +27,13 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" != schedule ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          last=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow nightly.yml --branch main \
-            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
-          if [ "$last" = "$GITHUB_SHA" ]; then
-            echo "main is still $GITHUB_SHA, already proven by a successful run: skipping"
-            echo "run=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          fi
+          rc=0
+          sh scripts/ci-already-proven.sh nightly.yml 'ci / ci-ok' image-multiarch || rc=$?
+          case $rc in
+            0) echo "run=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "run=true" >> "$GITHUB_OUTPUT" ;;
+            *) exit 1 ;;
+          esac
   # The full PR workflow on main, every job unfiltered: the post-merge check that replaced
   # CI on every push to main, and the run that keeps main's Rust and image caches warm.
   ci:

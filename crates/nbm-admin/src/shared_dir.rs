@@ -114,7 +114,8 @@ impl SharedDir {
         list(self.fd.as_fd(), max)
     }
 
-    /// Creates the regular file `name`, which must not exist, at `mode`.
+    /// Creates the regular file `name`, which must not exist, at `mode`, open for reading
+    /// and writing.
     ///
     /// # Errors
     /// When it exists or can't be created.
@@ -122,7 +123,7 @@ impl SharedDir {
         let fd = rfs::openat(
             &self.fd,
             name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(mode),
         )?;
         Ok(std::fs::File::from(fd))

@@ -93,6 +93,37 @@ async fn finalise_on_ready_realm_conflicts() {
 }
 
 #[tokio::test]
+async fn a_second_finalise_of_a_finalised_realm_is_refused_and_changes_nothing() {
+    let l = live().await;
+    let id = shop(&l).await;
+    let r = ok(
+        "export.snapshot",
+        &l.admin
+            .call("export.snapshot", json!({"realm": "shop"}))
+            .await,
+    );
+    let snap = l
+        .env
+        .lib(&format!("export/{}", r["file"].as_str().unwrap()));
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    ok(
+        "restore.finalise",
+        &finalise(&r.admin, json!({"realm": "shop"})).await,
+    );
+    refused_with(
+        &r,
+        &id,
+        json!({"realm": "shop"}),
+        (
+            "conflict",
+            "/args/realm",
+            "Realm shop isn't waiting for a restore to be finalised.",
+        ),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn replay_until_seq_zero_invalid() {
     let l = live().await;
     shop(&l).await;

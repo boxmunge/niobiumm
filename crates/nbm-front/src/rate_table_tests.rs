@@ -106,6 +106,31 @@ fn one_realm_never_takes_the_room_of_the_others() {
 }
 
 #[test]
+fn every_realm_keeps_its_reserved_share_when_others_fill_the_rest() {
+    // 1,024 keys: 256 a realm at most, 4 reserved a realm, 256 kept as the reserve.
+    let budget = KeyBudget::with_max(1_024, Logger::capture().0);
+    let t = CountTable::<u32>::new(60, Arc::clone(&budget));
+    for r in 1..=4 {
+        for k in 0..1_000 {
+            t.add(&realm_n(r), &k, T0, None);
+        }
+    }
+    // Four busy realms hold what the reserve leaves them, and the reserved shares are free.
+    assert_eq!(budget.used(), 784);
+    let quiet = realm_n(5);
+    for k in 0..4 {
+        assert_eq!(t.add(&quiet, &k, T0, None), Added::Counted(1), "key {k}");
+    }
+    assert_eq!(t.add(&quiet, &4, T0, None), Added::Untracked);
+    // Ended windows give the excess back as well: a busy realm counts again.
+    t.sweep(T0 + 60);
+    assert_eq!(budget.used(), 0);
+    for k in 0..256 {
+        assert_eq!(t.add(&realm_n(1), &k, T0 + 60, None), Added::Counted(1));
+    }
+}
+
+#[test]
 fn a_swept_table_gives_its_room_back() {
     let budget = KeyBudget::with_max(100_000, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));

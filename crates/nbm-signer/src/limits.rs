@@ -11,7 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 pub const MAX_LINE: usize = 64 * 1024;
 /// Most connections open at once from front, from admin, and from the signer's own uid (its
 /// health check). Each caller has its own share, so one can't crowd out another.
-pub const FRONT_CONNECTIONS: usize = 64;
+pub const FRONT_CONNECTIONS: usize = nbm_proto::SIGNER_FRONT_CONNECTIONS;
 pub const ADMIN_CONNECTIONS: usize = 16;
 pub const OWN_CONNECTIONS: usize = 4;
 /// What one connection may hold at most: a request line and its read buffer.

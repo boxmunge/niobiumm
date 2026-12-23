@@ -62,15 +62,20 @@ fn journal(env: &Env, id: &str) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// Admin's recorded lines name each session once.
-fn assert_each_session_ended_once(env: &Env, id: &str, sids: &[Value]) {
+/// Admin recorded the op's one `event` line, which stands for every session it ended: no
+/// line names a session of its own.
+fn assert_one_member_line(env: &Env, id: &str, event: &str, sids: &[Value]) {
     let events = journal(env, id);
+    assert_eq!(
+        events.iter().filter(|(e, _)| e == event).count(),
+        1,
+        "{events:?}"
+    );
     for sid in sids {
-        let n = events
-            .iter()
-            .filter(|(e, s)| e == "session.ended" && s.as_deref() == sid.as_str())
-            .count();
-        assert_eq!(n, 1, "session.ended for {sid} in {events:?}");
+        assert!(
+            !events.iter().any(|(_, s)| s.as_deref() == sid.as_str()),
+            "{sid} in {events:?}"
+        );
     }
 }
 
@@ -151,7 +156,7 @@ async fn front_disable_while_a_disable_intent_is_open() {
         ended.iter().all(|e| e == &json!("5000/user_disabled")),
         "{ended:?}"
     );
-    assert_each_session_ended_once(&r.env, &id, &sids);
+    assert_one_member_line(&r.env, &id, "user.disabled", &sids);
 }
 
 #[tokio::test]
@@ -212,7 +217,7 @@ async fn front_grants_admin_while_a_reinvite_intent_is_open() {
         column(&r.env, &id, "SELECT COUNT(*) FROM invites WHERE for_user_id = '01jf1000000000000000000001' AND consumed_at IS NULL AND voided_at IS NULL"),
         vec![json!(1)]
     );
-    assert_each_session_ended_once(&r.env, &id, &sids);
+    assert_one_member_line(&r.env, &id, "user.reinvited", &sids);
 }
 
 const PENDING_BOUND: &str =
@@ -253,14 +258,11 @@ async fn front_disable_while_a_reinvite_intent_is_open_leaves_no_pending_invite(
         )]
     );
     assert_consistent(&r.env, &id);
-    // The reinvite's invite was inserted, then voided by the sweep because the member is
-    // disabled: nothing pending, and the void is a journaled line.
+    // The reinvite's invite was inserted, then voided by the roll-forward because the
+    // member is disabled: nothing pending, and the op's `user.reinvited` stands for it.
     assert!(column(&r.env, &id, PENDING_BOUND).is_empty());
-    let text = std::fs::read_to_string(r.env.lib(&format!("journal/{id}.jsonl"))).unwrap();
-    let voided: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|v| v["event"] == "invite.voided" && v["subject"]["invite_id"] == json!(invite_id))
-        .collect();
-    assert_eq!(voided.len(), 1, "{text}");
+    let voided =
+        format!("SELECT voided_at IS NOT NULL FROM invites WHERE invite_id = '{invite_id}'");
+    assert_eq!(column(&r.env, &id, &voided), vec![json!(1)]);
+    assert_one_member_line(&r.env, &id, "user.reinvited", &[]);
 }

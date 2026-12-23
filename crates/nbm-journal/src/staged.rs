@@ -12,6 +12,9 @@ use serde_json::{json, Value};
 /// The largest staged row `admin` will parse.
 pub const MAX_STAGED_BYTES: usize = 4096;
 
+/// The prefix of every reason [`StagedEvent::held_reason`] gives.
+pub const HELD_PREFIX: &str = "held_";
+
 /// Why a staged row was discarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Refusal {
@@ -123,9 +126,48 @@ impl StagedEvent {
         })
     }
 
+    /// The reason this event is counted under in `journal.refused`, rather than journaled
+    /// as a line of its own, while the realm's journal is held (its filesystem low on space,
+    /// or the realm over its quota): the detection-only events, which replay gives no
+    /// effect. `None` for an event that is always journaled.
+    #[must_use]
+    pub fn held_reason(&self) -> Option<&'static str> {
+        Some(match self.event {
+            Event::SessionEnded => "held_session_ended",
+            Event::SignoutEverywhere => "held_signout_everywhere",
+            Event::FamilyRevoked => "held_family_revoked",
+            Event::JtiDenied => "held_jti_denied",
+            Event::InviteVoided => "held_invite_voided",
+            _ => return None,
+        })
+    }
+
     /// The `details` of the `front`-origin line: the claims, and nothing else.
     #[must_use]
     pub fn details(&self) -> Value {
         json!({"claimed": {"at": self.claimed_at, "actor": self.claimed_actor}})
     }
+}
+
+/// Whether the realm's journal is held: `admin` has marked the journal's filesystem low on
+/// space, or the realm's journal over its quota. While it is, the commit counts the
+/// detection-only events `front` stages in `journal.refused` instead of journaling them one
+/// by one ([`StagedEvent::held_reason`]), so what a member can repeat at will adds at most
+/// one line per commit. Every event with a replay effect is still journaled as it is.
+pub(crate) fn journal_held(
+    witness_dir: &std::path::Path,
+    realm_id: &nbm_types::RealmId,
+) -> Result<bool, nbm_types::NbmError> {
+    let read = |r: Result<bool, nbm_store::witness::WitnessError>| {
+        r.map_err(|e| {
+            nbm_types::NbmError::new(
+                nbm_types::ErrorCode::Internal,
+                None,
+                format!("the journal's hold markers can't be read: {e}"),
+                "Check the witness directory permissions; admin retries.",
+            )
+        })
+    };
+    Ok(read(nbm_store::witness::space_low(witness_dir))?
+        || read(nbm_store::witness::journal_full(witness_dir, realm_id))?)
 }

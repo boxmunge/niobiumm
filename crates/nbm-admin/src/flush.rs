@@ -143,7 +143,7 @@ fn drain_into(
     clock: &dyn Clock,
     store: &mut nbm_store::Store,
 ) -> Result<Head, NbmError> {
-    crate::space::before_commit(paths);
+    crate::space::before_flush(paths);
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
     let mut c = CommitCtx {
         journal: &mut journal,

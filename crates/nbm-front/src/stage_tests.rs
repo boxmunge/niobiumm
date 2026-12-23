@@ -523,3 +523,35 @@ fn a_large_backlog_pauses_grants_and_still_stages_revocations() {
     rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
         .unwrap();
 }
+
+fn write_intent_op(e: &Env, op: &str) {
+    let path = nbm_store::witness::witness_intent_path(&e.paths.witness_dir(), &e.ctx.realm_id);
+    fs::write(path, format!("{{\"op\": \"{op}\"}}")).unwrap();
+}
+
+#[test]
+fn an_unfinished_admin_op_pauses_grants_and_still_stages_revocations() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, "member.disable");
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RealmNotReady);
+    assert!(err.message.contains("member.disable"), "{}", err.message);
+    assert_eq!(e.users(&rt), 0, "the change rolled back with its events");
+    assert!(e.rows(&rt).is_empty());
+    rt.block_on(staged_write(&e.ctx, |_| Ok(()), revocation()))
+        .unwrap();
+    assert_eq!(e.rows(&rt).len(), 1);
+}
+
+#[test]
+fn an_open_flush_intent_does_not_pause_grants() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, nbm_store::witness::FLUSH_INTENT_OP);
+    rt.block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap();
+    assert_eq!(e.users(&rt), 1);
+}

@@ -70,26 +70,9 @@ fn line(event: &str, subject: Value) -> (String, Value) {
     (event.to_owned(), subject)
 }
 
-/// The lines ending `HOLD_*`'s live holdings with `reason`, in commit order.
-fn holding_lines(user: &str, reason: &str) -> Vec<(String, Value)> {
-    let mut v: Vec<_> = HOLD_LIVE_SIDS
-        .iter()
-        .map(|s| line("session.ended", json!({"user_id": user, "sid": s})))
-        .collect();
-    v.extend(
-        HOLD_LIVE_GIDS
-            .iter()
-            .map(|g| line("family.revoked", json!({"gid": g, "reason": reason}))),
-    );
-    v.push(line(
-        "invite.voided",
-        json!({"invite_id": HOLD_PENDING_INVITE}),
-    ));
-    v
-}
-
-fn count(lines: &[(String, Value)], event: &str) -> u64 {
-    u64::try_from(lines.iter().filter(|(e, _)| e == event).count()).unwrap()
+/// The `details` of the journal's last line.
+fn last_details(l: &Live, id: &str) -> Value {
+    l.journal_lines(id).last().unwrap()["details"].clone()
 }
 
 /// A shop holding U (with `holdings_sql`) and V, neither an admin.
@@ -179,9 +162,15 @@ async fn disable_ends_everything_in_one_commit() {
             want
         );
     }
-    let mut want = vec![line("user.disabled", json!({"user_id": U}))];
-    want.extend(holding_lines(U, "user_disabled"));
-    assert_eq!(l.lines_since(&id, before), want);
+    // One line stands for everything ended, with the counts.
+    assert_eq!(
+        l.lines_since(&id, before),
+        [line("user.disabled", json!({"user_id": U}))]
+    );
+    assert_eq!(
+        last_details(&l, &id),
+        json!({"sessions_ended": 2, "families_revoked": 2, "invites_voided": 1})
+    );
     let audit = l.audit(&id);
     assert_eq!(
         audit.last().unwrap(),
@@ -192,7 +181,7 @@ async fn disable_ends_everything_in_one_commit() {
 }
 
 #[tokio::test]
-async fn disable_counts_equal_journal_lines() {
+async fn disable_journals_one_line_whatever_the_member_holds() {
     let (l, id) = with_holdings(0).await;
     // A second pending bound invite (expired: still a live holding) and a third session.
     l.sql(
@@ -205,16 +194,33 @@ async fn disable_counts_equal_journal_lines() {
              1, 1, 9999, 9999, 1, NULL, '[\"hwk\"]', NULL, NULL);"
         ),
     );
+    // Many more sessions: the commit stays one line.
+    let many: String = (0..500)
+        .map(|i| {
+            format!(
+                "INSERT INTO sessions VALUES (randomblob(32), '01jf66{i:020}', '{U}', \
+                 1, 1, 9999, 9999, 1, NULL, '[\"hwk\"]', NULL, NULL);"
+            )
+        })
+        .collect();
+    l.sql(&id, &many);
     let before = l.journal_lines(&id).len();
     let r = ok("member.disable", &l.op("member.disable", "shop", U).await);
-    let lines = l.lines_since(&id, before);
-    assert_eq!(r["sessions_ended"], count(&lines, "session.ended"));
-    assert_eq!(r["families_revoked"], count(&lines, "family.revoked"));
-    assert_eq!(r["invites_voided"], count(&lines, "invite.voided"));
+    assert_eq!(
+        l.lines_since(&id, before),
+        [line("user.disabled", json!({"user_id": U}))]
+    );
     assert_eq!(
         (r["sessions_ended"].clone(), r["invites_voided"].clone()),
-        (json!(3), json!(2))
+        (json!(503), json!(2))
     );
+    assert_eq!(
+        last_details(&l, &id),
+        json!({"sessions_ended": r["sessions_ended"], "families_revoked": r["families_revoked"],
+               "invites_voided": r["invites_voided"]})
+    );
+    let live = format!("SELECT COUNT(*) FROM sessions WHERE user_id = '{U}' AND ended_at IS NULL");
+    assert_eq!(l.int(&id, &live), 0);
 }
 
 #[tokio::test]
@@ -476,9 +482,19 @@ async fn reinvite_wipes_and_issues_bound_invite() {
         l.text(&id, &row).unwrap(),
         format!("[]|0|{ACTOR}|259200|{}", sha_hex(tok).to_uppercase())
     );
-    let mut want = vec![line("user.reinvited", json!({"user_id": U}))];
-    want.extend(holding_lines(U, "user_reinvited"));
-    assert_eq!(l.lines_since(&id, before), want);
+    assert_eq!(
+        l.lines_since(&id, before),
+        [line("user.reinvited", json!({"user_id": U}))]
+    );
+    let d = last_details(&l, &id);
+    assert_eq!(
+        (
+            &d["sessions_ended"],
+            &d["families_revoked"],
+            &d["invites_voided"]
+        ),
+        (&json!(2), &json!(2), &json!(1))
+    );
     let (event, details) = l.audit(&id).pop().unwrap();
     assert_eq!(
         (event.as_str(), details),
@@ -589,9 +605,11 @@ async fn disable_voids_pending_reinvite() {
     let voided = format!("SELECT voided_at IS NOT NULL FROM invites WHERE invite_id = '{inv}'");
     assert_eq!(l.int(&id, &voided), 1);
     assert_eq!(l.int(&id, "SELECT COUNT(*) FROM ceremonies"), 0);
-    assert!(l
-        .lines_since(&id, before)
-        .contains(&line("invite.voided", json!({"invite_id": inv}))));
+    assert_eq!(
+        l.lines_since(&id, before),
+        [line("user.disabled", json!({"user_id": U}))]
+    );
+    assert_eq!(last_details(&l, &id)["invites_voided"], 1);
 }
 
 #[tokio::test]
@@ -617,11 +635,9 @@ async fn second_reinvite_voids_first() {
     );
     assert_eq!(
         l.lines_since(&id, before),
-        [
-            line("user.reinvited", json!({"user_id": U})),
-            line("invite.voided", json!({"invite_id": first["invite_id"]})),
-        ]
+        [line("user.reinvited", json!({"user_id": U}))]
     );
+    assert_eq!(last_details(&l, &id)["invites_voided"], 1);
     let ttl = format!(
         "SELECT expires_at - created_at FROM invites WHERE invite_id = '{}'",
         second["invite_id"].as_str().unwrap()

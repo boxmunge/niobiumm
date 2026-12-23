@@ -44,10 +44,19 @@ async fn probe(
         Ok((_, p)) => super::verify(&realm, &ip, ROUTE, &p).await.map(|_| ()),
         Err(r) => Err(r),
     };
-    match admitted {
+    let mut resp = match admitted {
         Ok(()) => (StatusCode::OK, "{}").into_response(),
         Err(r) => r,
-    }
+    };
+    // Which share the request ended in, for the tests that ask.
+    let share = if ticket.on_client_share() {
+        "client"
+    } else {
+        "source"
+    };
+    resp.headers_mut()
+        .insert("x-test-share", share.parse().unwrap());
+    resp
 }
 
 fn probe_app(front: &Front) -> Router {
@@ -517,4 +526,21 @@ async fn a_body_sent_late_is_judged_by_the_configuration_when_it_arrives() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     let got: Value = serde_json::from_str(&body(resp).await).unwrap();
     assert_eq!(got["error"], "invalid_client");
+}
+
+/// Only a request whose secret verifies moves to its client's share; a wrong secret, even
+/// one naming a real client, stays in its address's share.
+#[tokio::test]
+async fn only_a_verified_secret_reaches_the_client_share() {
+    let front = Front::new();
+    let (id, secret) = app_client(&front, "shop-app", "https://app.example.com/cb");
+    let app = probe_app(&front);
+    let got = Call::form(&post_form(&id, &secret)).send(&app).await;
+    assert_eq!(got.0, StatusCode::OK, "{:?}", got.1);
+    assert_eq!(got.2["x-test-share"], "client");
+    let got = Call::form(&post_form(&id, &other_secret()))
+        .send(&app)
+        .await;
+    assert_invalid_client(&front, &got);
+    assert_eq!(got.2["x-test-share"], "source");
 }

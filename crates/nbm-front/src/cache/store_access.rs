@@ -25,6 +25,11 @@ impl RealmStore {
             .join(self.id.to_string())
     }
 
+    /// The realm's configuration file.
+    pub(crate) fn config_path(&self) -> std::path::PathBuf {
+        self.inner.paths.config(&self.id)
+    }
+
     /// The witness directory `admin` writes and `front` reads.
     pub(crate) fn witness_dir(&self) -> std::path::PathBuf {
         self.inner.paths.witness_dir()

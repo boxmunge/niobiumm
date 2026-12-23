@@ -5,14 +5,16 @@ use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use nbm_store::config::RoleState;
 use nbm_store::witness::{intent_op, journal_full, space_low, FLUSH_INTENT_OP};
-use nbm_store::{outbox, StoreError};
+use nbm_store::{outbox, RealmConfig, StoreError};
 use nbm_types::{
     canonical_json, ClientId, ErrorCode, InviteId, NbmError, RealmId, RoleName, Ulid, UserId,
 };
 use rusqlite::Transaction;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::Arc;
 
 /// WebAuthn credential ids are 1-1023 bytes; base64url without padding is at most 1364
 /// characters, and a length of 1 mod 4 never occurs.
@@ -337,6 +339,79 @@ fn refuse_grant_while_admin_busy(witness_dir: &Path, realm_id: &RealmId) -> Resu
     )))
 }
 
+/// Inside the transaction: the grants in `events`, decided under configuration `decided`,
+/// still hold under the revision the store has committed. When `admin` committed another
+/// revision meanwhile, the grants are judged again, once, against that configuration (read
+/// from its file, which must be that revision): what a grant depends on is the auth host
+/// (the passkey's relying party) and, for each role it assigns, that role being active and
+/// the same role (same creation time). A grant that still holds goes through; one that no
+/// longer does is refused with the reason. The store's revision can't move while this
+/// transaction holds the write lock, so this never loops.
+///
+/// # Errors
+/// `Refused`: `conflict` for a role no longer active, `realm_not_ready` when the file is
+/// not the store's revision yet or the auth host changed; a store or read failure.
+fn still_granted(
+    tx: &Transaction,
+    decided: &RealmConfig,
+    config_path: &Path,
+    realm_id: &RealmId,
+    events: &[Staged],
+) -> Result<(), StoreError> {
+    let current = nbm_store::config_copy::revision(tx)?;
+    if current == decided.realm.revision {
+        return Ok(());
+    }
+    let retry = |why: String| {
+        StoreError::Refused(NbmError::new(
+            ErrorCode::RealmNotReady,
+            None,
+            format!("realm {realm_id}: {why}"),
+            "Retry the request.",
+        ))
+    };
+    let now = nbm_store::read_config(config_path, realm_id).map_err(|e| {
+        retry(format!(
+            "its configuration revision {current} can't be read yet: {}",
+            e.message
+        ))
+    })?;
+    if now.realm.revision != current {
+        return Err(retry(format!(
+            "its configuration file is at revision {}, the store at {current}",
+            now.realm.revision
+        )));
+    }
+    if now.realm.auth_host != decided.realm.auth_host {
+        return Err(retry(
+            "its auth host changed while this request was in flight".into(),
+        ));
+    }
+    let role = |cfg: &RealmConfig, name: &RoleName| {
+        cfg.roles
+            .iter()
+            .find(|r| r.name == *name)
+            .map(|r| (r.state, r.created_at))
+    };
+    for e in events {
+        let FrontEvent::RoleAssigned { role: name, .. } = &e.event else {
+            continue;
+        };
+        let after = role(&now, name);
+        if after != role(decided, name) || after.is_none_or(|(s, _)| s != RoleState::Active) {
+            return Err(StoreError::Refused(NbmError::new(
+                ErrorCode::Conflict,
+                None,
+                format!(
+                    "realm {realm_id}: the role {name} is no longer active in the configuration now in force (revision {current})"
+                ),
+                "Ask the realm's admin which roles exist now.",
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Runs `f` and stages `events` in one `BEGIN IMMEDIATE` transaction on the realm's store,
 /// then touches `data/outbox-pending/<realm_id>` so `admin` flushes soon. The touch runs on the
 /// store's pool thread right after the commit, so it happens even if the caller stops waiting.
@@ -377,7 +452,7 @@ pub async fn staged_write_with<T: Send + 'static>(
     let claimed_at = realm.clock.now();
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
     let (logger, slug) = (realm.logger.clone(), realm.slug.clone());
-    let revision = realm.config.realm.revision;
+    let (decided, config_path) = (Arc::clone(&realm.config), realm.store.config_path());
     crate::admin_busy::settle(&witness_dir, &realm_id).await;
     realm
         .store
@@ -386,7 +461,7 @@ pub async fn staged_write_with<T: Send + 'static>(
                 let (out, events) = f(tx)?;
                 if events.iter().any(|e| e.event.grants_access()) {
                     // What it grants was decided from the request's configuration.
-                    nbm_store::config_copy::require(tx, revision)?;
+                    still_granted(tx, &decided, &config_path, &realm_id, &events)?;
                     refuse_grant_while_admin_busy(&witness_dir, &realm_id)?;
                     refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
                 }

@@ -22,13 +22,15 @@ const REDEEMS: usize = 80;
 /// Rounds of four ordinary admin ops run while grants and sign-ins go on.
 const ROUNDS: u64 = 8;
 
-/// The realm's spec. Every round re-applies it unchanged, as a deploy does: the apply runs
-/// and commits, but the revision stays, so a grant decided from it stays valid.
-fn display_spec(_round: u64) -> Value {
+/// The realm's spec for `round`: each round adds an unrelated role, so every apply commits a
+/// new revision while grants decided under the previous one are in flight.
+fn display_spec(round: u64) -> Value {
     let mut shop = client("shop", "shop.example.com", &["member"], json!([]));
     shop["post_logout_redirect_uris"] = json!([support::oidc::SIGNED_OUT]);
+    let mut roles = vec![json!("member")];
+    roles.extend((0..=round).map(|n| json!(format!("extra{n}"))));
     json!({"auth_host": "auth.example.com", "display_name": SLUG,
-           "roles": ["member"], "clients": [shop]})
+           "roles": roles, "clients": [shop]})
 }
 
 #[test]

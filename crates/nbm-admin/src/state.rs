@@ -22,6 +22,10 @@ pub enum RealmState {
     /// The store is below this binary's schema: start-up migration failed (health: `migration_failed`).
     StoreNotMigrated,
     JournalTooNew,
+    /// Admin has not yet been able to check that the store's `-wal` is its own in this
+    /// process (its main file could not be read steadily). Reported as `starting`; ops are
+    /// refused with the retryable `admin_starting`.
+    Starting,
 }
 
 impl RealmState {
@@ -33,6 +37,7 @@ impl RealmState {
             Self::StoreTooNew => "store_too_new",
             Self::StoreNotMigrated => "store_not_migrated",
             Self::JournalTooNew => "journal_too_new",
+            Self::Starting => "starting",
         }
     }
 }
@@ -122,6 +127,8 @@ enum StoreRead {
     Unreadable {
         tampered: bool,
     },
+    /// Whether the `-wal` is the store's own could not be read yet.
+    Unchecked,
 }
 
 /// A store not in WAL mode is normal only as a put-back snapshot awaiting finalise; in any
@@ -138,18 +145,14 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
     }
 }
 
-/// The store's `-wal`, if it holds frames, is its own: one beside a put-back store is
-/// refused before anything opens the store (`nbm_store::wal_guard`).
-pub(crate) fn own_wal(paths: &Paths, id: &RealmId) -> Result<(), StoreError> {
-    let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
-    nbm_store::wal_guard::refuse_foreign_wal(&paths.store(id), id, gen)
-}
-
 fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
-    match own_wal(paths, id) {
+    // A `-wal` beside a put-back store is refused before anything opens the store; a check
+    // that could not read the main file steadily decides nothing, and the store is not
+    // opened until one has.
+    match crate::wal_verdict::own_wal(paths, id, false) {
         Ok(()) => {}
         Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
-        Err(_) => return StoreRead::Unreadable { tampered: false },
+        Err(_) => return StoreRead::Unchecked,
     }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
@@ -246,6 +249,10 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
         StoreRead::PutBackNotWal(m) => {
             out.state = RealmState::AwaitingFinalise;
             out.meta = Some(*m);
+            return out;
+        }
+        StoreRead::Unchecked => {
+            out.state = RealmState::Starting;
             return out;
         }
         StoreRead::Unreadable { tampered } => {

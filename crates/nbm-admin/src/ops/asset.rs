@@ -1,6 +1,6 @@
 //! `asset.put` (contract §6.22): stores one brand image for a ready realm. Not journaled;
 //! writes a `brand.asset_stored` audit record when the image is new.
-use super::apply::{not_ready, Requester};
+use super::apply::{not_ready, refuse_state, Requester};
 use super::read::resolve;
 use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
@@ -45,7 +45,7 @@ pub async fn asset_put(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
         .run(move || {
             let state = inspect(&paths, &id, false, now).state;
             if state != RealmState::Ready {
-                return Err(not_ready(state.as_str()));
+                return Err(refuse_state(state));
             }
             let out = assets::put(&paths.config_dir(), &id, &bytes).map_err(|e| {
                 if e.field.is_none() && e.code != nbm_types::ErrorCode::Internal {

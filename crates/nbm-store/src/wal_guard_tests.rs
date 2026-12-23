@@ -110,14 +110,36 @@ fn an_unreadable_main_file_is_a_read_error_not_a_mismatch() {
     let d = tempfile::tempdir().unwrap();
     let path = new_store(d.path(), [1; 32]);
     tear_pages(&path);
+    // A read error, not a SQLite verdict: front would take "malformed" for a finding.
     let e = main_file_generation(&path, &id()).unwrap_err();
     assert!(
-        matches!(e, StoreError::Sqlite { .. } | StoreError::Io { .. }),
+        matches!(&e, StoreError::Io { source, .. } if source.kind() == std::io::ErrorKind::Other),
         "{e}"
     );
     fs::write(sidecar(&path, "-wal"), b"frames").unwrap();
     let e = refuse_foreign_wal(&path, &id(), Some([1; 32])).unwrap_err();
     assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
+}
+
+/// A main file that reads as torn for a moment, as it does while `front` checkpoints, is
+/// read again until it settles: the read waits the moment out rather than failing.
+#[test]
+fn a_main_file_torn_for_a_moment_is_read_once_it_settles() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let whole = d.path().join("whole");
+    fs::copy(&path, &whole).unwrap();
+    tear_pages(&path);
+    let settle = {
+        let (whole, path) = (whole.clone(), path.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            fs::rename(&whole, &path).unwrap();
+        })
+    };
+    let read = main_file_generation(&path, &id());
+    settle.join().unwrap();
+    assert_eq!(read.unwrap(), [1; 32]);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! `audit.export` (contract §6.19): a realm's audit chain as JSON lines,
 //! every row verified on the way out. A read: it takes no lock (contract §6.1). A broken
 //! chain writes no file and refuses, naming the record; `after_seq` steps past it.
-use super::apply::not_ready;
+use super::apply::refuse_state;
 use super::export_snapshot::{conflict, integrity, store_err};
 use super::read::{inspect_realm, resolve};
 use crate::ctx::Ctx;
@@ -128,9 +128,10 @@ pub async fn audit_export(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     let (id, _, too_new) = resolve(ctx, &a.realm)?;
     let found = inspect_realm(ctx, id, too_new).await;
     match found.state {
-        RealmState::StoreTooNew | RealmState::StoreNotMigrated | RealmState::JournalTooNew => {
-            return Err(not_ready(found.state.as_str()))
-        }
+        RealmState::StoreTooNew
+        | RealmState::StoreNotMigrated
+        | RealmState::JournalTooNew
+        | RealmState::Starting => return Err(refuse_state(found.state)),
         RealmState::Ready | RealmState::AwaitingFinalise => {}
     }
     if found.tampered {

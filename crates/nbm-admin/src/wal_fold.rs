@@ -19,8 +19,9 @@
 //! own.
 use crate::paths::Paths;
 use crate::shared_dir::SharedDir;
-use crate::state::{in_open_commit, own_wal};
+use crate::state::in_open_commit;
 use crate::to_wal::{check_fresh, cstring, entry_meta, io_fail, prepare_copy, stores_dir, WorkDir};
+use crate::wal_verdict::own_wal;
 use nbm_journal::witness::{read_gen, read_head};
 use nbm_store::wal_guard::fold_private_copy;
 use nbm_store::{Meta, StoreError};
@@ -109,7 +110,7 @@ fn is_witnessed(paths: &Paths, id: &RealmId, m: &Meta) -> bool {
 /// `conflict` for a `-wal` that isn't the store's own (nothing is changed); a store
 /// finding or an I/O failure otherwise.
 pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    match own_wal(paths, id) {
+    match own_wal(paths, id, true) {
         Ok(()) => return Ok(()),
         Err(StoreError::Tampered(_)) => {}
         Err(e) => return Err(e.into()),

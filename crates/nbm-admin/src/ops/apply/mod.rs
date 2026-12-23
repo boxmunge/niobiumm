@@ -38,6 +38,20 @@ pub(crate) fn not_ready(what: &str) -> NbmError {
     )
 }
 
+/// The refusal of an op the realm's `state` doesn't allow: the retryable `admin_starting`
+/// while admin has not yet checked the store, `realm_not_ready` otherwise.
+pub(crate) fn refuse_state(state: RealmState) -> NbmError {
+    if state == RealmState::Starting {
+        return NbmError::new(
+            ErrorCode::AdminStarting,
+            Some("/args/realm".into()),
+            "admin has not yet been able to read the realm's store steadily; nothing was changed",
+            "Send the request again shortly. If it keeps failing, check the data volume.",
+        );
+    }
+    not_ready(state.as_str())
+}
+
 /// The reply (contract §6.5 `result`). The only place a client secret ever appears.
 fn result(realm_id: &RealmId, created: bool, plan: &ApplyPlan, removed: usize) -> Value {
     json!({
@@ -159,7 +173,7 @@ impl Update {
         let at = unsigned_now(now)?;
         let found = inspect(paths, id, false, now);
         let (Some(current), RealmState::Ready) = (found.config, found.state) else {
-            return Err(not_ready(found.state.as_str()));
+            return Err(refuse_state(found.state));
         };
         // Spec §10: validate, then (under the locks) compare the revision.
         let others = others_for(paths, &self.realms, Some(id), &self.a)?;

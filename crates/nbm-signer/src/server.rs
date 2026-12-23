@@ -15,7 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-use crate::audit::{AuditLog, Signature};
+use crate::audit::{AuditLog, Signature, SWEEP_EVERY_SECS};
 use crate::audit_files::Policy;
 use crate::claims::{self, wire};
 use crate::keys::KeyStore;
@@ -164,9 +164,19 @@ impl Server {
         let (stop, stopped) = watch::channel(false);
         let (live, mut all_ended) = mpsc::channel::<()>(1);
         let mut shutdown = std::pin::pin!(shutdown);
+        // Audit windows close on time even when no signature arrives to close them.
+        let mut sweep = tokio::time::interval(Duration::from_secs(SWEEP_EVERY_SECS.unsigned_abs()));
         loop {
             let accepted = tokio::select! {
                 () = &mut shutdown => break,
+                _ = sweep.tick() => {
+                    let mut s = lock(&state);
+                    let now = s.clock.now();
+                    if let Err(e) = s.audit.sweep(now) {
+                        eprintln!("signer: audit: cannot write the audit log: {e}");
+                    }
+                    continue;
+                }
                 a = listener.accept() => a,
             };
             match accepted {

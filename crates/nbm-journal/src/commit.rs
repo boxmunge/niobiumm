@@ -8,7 +8,7 @@ use crate::fault_point;
 use crate::file::{JournalFile, MAX_LINE_BYTES};
 use crate::intent::{read_intent, remove_intent, write_intent, IntentRecord};
 use crate::line::{Actor, Event, JournalLine, Origin};
-use crate::staged::{Refusal, StagedEvent, MAX_STAGED_BYTES};
+use crate::staged::{journal_held, Refusal, StagedEvent, MAX_STAGED_BYTES};
 use crate::subject::{check, Scope};
 use crate::witness::{read_head, witness_intent_path, write_head};
 use nbm_store::{meta, outbox, Head, Store, StoreError};
@@ -97,14 +97,17 @@ fn io_failed(path: &Path, e: &std::io::Error) -> NbmError {
 }
 
 /// Refuses to start over an intent recovery hasn't finished. An op may have written its own
-/// intent (no lines yet) before calling the commit (spec §10 step 6).
-fn check_open_intent(ctx: &CommitCtx<'_>, op: Option<&OpCommit<'_>>) -> Result<(), NbmError> {
+/// intent (no lines yet) before calling the commit (spec §10 step 6): that one is returned.
+fn check_open_intent(
+    ctx: &CommitCtx<'_>,
+    op: Option<&OpCommit<'_>>,
+) -> Result<Option<IntentRecord>, NbmError> {
     let Some(open) = read_intent(ctx.witness_dir, ctx.realm_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     let own = op.is_some_and(|o| o.name == open.op) && open.lines.is_empty();
     if own {
-        return Ok(());
+        return Ok(Some(open));
     }
     Err(internal(
         format!(
@@ -316,17 +319,22 @@ fn build_lines(
     if batch.more && op.is_some() && order == Order::AfterEveryStaged {
         return Err(Failure::Backlog);
     }
+    let held = !batch.rows.is_empty() && journal_held(ctx.witness_dir, ctx.realm_id)?;
     let mut accepted = Vec::new();
     let mut reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut count = |reason| {
+        let n = reasons.entry(reason).or_insert(0);
+        *n = n.saturating_add(1);
+    };
     let mut ids = Vec::with_capacity(batch.rows.len());
     for (id, parsed) in batch.rows {
         ids.push(id);
         match parsed {
-            Ok(e) => accepted.push(e),
-            Err(r) => {
-                let n = reasons.entry(r.reason()).or_insert(0);
-                *n = n.saturating_add(1);
-            }
+            Ok(e) => match e.held_reason().filter(|_| held) {
+                Some(reason) => count(reason),
+                None => accepted.push(e),
+            },
+            Err(r) => count(r.reason()),
         }
     }
     if let Some(op) = op {
@@ -413,6 +421,7 @@ fn write_through(
     op: Option<&OpCommit<'_>>,
     lines: Vec<JournalLine>,
     ids: Vec<i64>,
+    prior: Option<&IntentRecord>,
 ) -> Result<(Head, Option<IntentRecord>), Failure> {
     let head_before = ctx.journal.head();
     if lines.is_empty() && op.is_none() {
@@ -446,13 +455,15 @@ fn write_through(
     }
     if let Err(e) = ctx.journal.append(&intent.lines) {
         let err = io_failed(ctx.journal.path(), &e);
-        // Nothing reached the journal and nothing outside the store happened: the store
-        // transaction rolls back, so the intent has nothing left to recover and goes too,
-        // and a retry can run at once.
+        // Nothing reached the journal or left the store, which rolls back: this record has
+        // nothing to recover. The op's own earlier open record goes back; else the file goes.
         let effects_outside = op.and_then(|o| o.after_intent).is_some() || is_finalise(op);
         if !ctx.journal.is_poisoned() && !effects_outside {
-            remove_intent(ctx.witness_dir, ctx.realm_id)
-                .map_err(|re| io_failed(&intent_path, &re))?;
+            match prior {
+                Some(open) => write_intent(ctx.witness_dir, ctx.realm_id, open),
+                None => remove_intent(ctx.witness_dir, ctx.realm_id),
+            }
+            .map_err(|re| io_failed(&intent_path, &re))?;
         }
         return Err(err.into());
     }
@@ -570,7 +581,7 @@ fn refuse_drain_over_own_intent(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
             "more than one batch of staged events is waiting in {}; they must be journaled before this op's intent is written",
             ctx.realm_id
         ),
-        "Retry: the next flush journals them first.",
+        "Wait for admin's retry (or restart admin): recovery finishes the open record, then the flush journals the waiting events.",
     ))
 }
 
@@ -591,7 +602,7 @@ fn commit_once(
     op: Option<&OpCommit<'_>>,
     order: Order,
 ) -> Result<Once, NbmError> {
-    check_open_intent(ctx, op)?;
+    let prior = check_open_intent(ctx, op)?;
     check_journal_extends_witness(ctx)?;
 
     let mut failure = None;
@@ -602,7 +613,7 @@ fn commit_once(
             .and_then(|()| build_lines(ctx, tx, op, order))
             .and_then(|b| {
                 more = b.more;
-                write_through(ctx, tx, op, b.lines, b.ids)
+                write_through(ctx, tx, op, b.lines, b.ids, prior.as_ref())
             });
         run.map_err(|f| match f {
             Failure::Store(e) => e,

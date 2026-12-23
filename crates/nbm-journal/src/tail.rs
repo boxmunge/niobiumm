@@ -40,7 +40,7 @@ impl Verified {
     /// its `\n`.
     pub(crate) fn saw(&mut self, line: &JournalLine, offset: u64, len: u64) {
         self.last_at = Some(line.at);
-        if line.event == Event::JournalRefused {
+        if line.event == Event::JournalRefused && !counted_while_held(line) {
             self.last_refused_at = Some(line.at);
         }
         self.last_line = Some((offset, len));
@@ -50,6 +50,15 @@ impl Verified {
     pub(crate) fn end(&self) -> u64 {
         self.last_line.map_or(0, |(o, l)| o.saturating_add(l))
     }
+}
+
+/// A `journal.refused` line that only counts events held back while the journal was held
+/// ([`crate::staged::HELD_PREFIX`]): nothing was refused for being malformed.
+fn counted_while_held(line: &JournalLine) -> bool {
+    line.subject
+        .get("reasons")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|m| m.keys().all(|k| k.starts_with(crate::staged::HELD_PREFIX)))
 }
 
 struct Entry {

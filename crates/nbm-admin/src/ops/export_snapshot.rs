@@ -3,8 +3,9 @@
 //!
 //! In `ready` the copy attests the head admin's own journal commit returned: the
 //! staged events are flushed first, the copy is taken under the same journal lock,
-//! and `snapshot.taken` records the generation and that head. In `awaiting_finalise` the
-//! copy attests nothing and nothing is journaled.
+//! and `snapshot.taken` records the generation and that head; its seq is the copy's
+//! `taken_seq`. In `awaiting_finalise` the copy attests nothing and nothing is journaled;
+//! that is only for a store that really was put back (its generation is not the witness's).
 use super::apply::not_ready;
 use super::read::resolve;
 use super::realm_op::{intent_conflict, no_open_intent};
@@ -20,7 +21,8 @@ use crate::timefmt::{rfc3339, stamp};
 use nbm_journal::{commit, Actor, CommitCtx, Event, IntentExtra, JournalFile, OpCommit, ZERO_HASH};
 use nbm_store::snapshot::{write_snapshot, SnapshotCopy};
 use nbm_store::witness::{head_to_value, hex32};
-use nbm_store::{open_store, Head, OpenMode, StoreError};
+use nbm_journal::read_gen;
+use nbm_store::{meta, open_store, Head, OpenMode, StoreError};
 use nbm_types::{Clock, ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -115,7 +117,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             "Report this; nothing was exported.",
         )),
     }?;
-    let (head, copy) = match copied {
+    let (head, taken, copy) = match copied {
         Ok(done) => done,
         Err(e) => {
             ctx.pool.run(move || discard(&staged)).await;
@@ -123,7 +125,10 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         }
     };
     let (sha256, bytes) = ctx.pool.run(move || finish(&staged)).await?;
-    Ok(json!({
+    if taken.is_none() {
+        eprintln!("admin: export.snapshot of {slug}: {file} attests no journal head (the realm is awaiting finalise)");
+    }
+    let mut out = json!({
         "file": file,
         "bytes": bytes,
         "sha256": hex32(&sha256),
@@ -132,11 +137,17 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         "store_schema": copy.store_schema,
         "journal_head": head_to_value(head),
         "taken_at": taken_at,
-    }))
+    });
+    if let (Some(t), Some(o)) = (taken, out.as_object_mut()) {
+        o.insert("taken_seq".into(), t.into());
+    }
+    Ok(out)
 }
 
+type Copied = (Head, Option<u64>, SnapshotCopy);
+
 /// Flushes, copies and journals `snapshot.taken`, all on one locked journal file.
-fn ready_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
+fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     crate::space::before_commit(&j.paths);
     let mut store =
         open_store(&j.paths.store(&j.id), &j.id, OpenMode::Admin).map_err(store_err(&j.slug))?;
@@ -168,12 +179,16 @@ fn ready_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
         finalise: false,
         lines_from_effects: None,
     };
-    commit(&mut c, &mut store, Some(op))?;
-    Ok((head, copy))
+    // `snapshot.taken` is the commit's last line.
+    let taken = commit(&mut c, &mut store, Some(op))?;
+    Ok((head, Some(taken.seq), copy))
 }
 
-/// The copy of a realm awaiting finalise: no flush, no journal line, nothing attested.
-fn awaiting_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
+/// The copy of a realm awaiting finalise: no flush, no journal line, nothing attested. Only
+/// for a store that was put back: one that still carries the witness's generation reads
+/// as awaiting finalise for another reason (a journal head the witness never recorded, a
+/// store that could not be read), and a copy of it is refused rather than left unattested.
+fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
     let path = j.paths.store(&j.id);
     if !path.exists() {
         return Err(conflict(
@@ -184,12 +199,26 @@ fn awaiting_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
     let to_nbm = store_err(&j.slug);
     crate::to_wal::ensure_wal(&j.paths, &j.id, &to_nbm)?;
     let store = open_store(&path, &j.id, OpenMode::Admin).map_err(&to_nbm)?;
+    let gen = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation));
+    let witness = read_gen(&j.paths.witness_dir(), &j.id).ok().flatten();
+    if witness.is_some() && witness == gen.as_ref().ok().copied() {
+        eprintln!(
+            "admin: export.snapshot of {}: the store carries the witness generation but reads as awaiting finalise; no copy was made",
+            j.slug
+        );
+        return Err(NbmError::new(
+            ErrorCode::RealmNotReady,
+            Some("/args/realm".into()),
+            format!("Realm {} reads as awaiting finalise although its store was not put back, so a backup of it would attest nothing.", j.slug),
+            "Check health and admin's log for this realm; take the backup once it is ready, or restore a snapshot and run restore.finalise.",
+        ));
+    }
     let copy = write_snapshot(&store, &j.tmp, j.generation, None).map_err(&to_nbm)?;
     let nothing = Head {
         seq: 0,
         hash: ZERO_HASH,
     };
-    Ok((nothing, copy))
+    Ok((nothing, None, copy))
 }
 
 /// Hashes and publishes the copy; the temp file is removed on every outcome. A sync

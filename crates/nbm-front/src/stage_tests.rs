@@ -555,3 +555,19 @@ fn an_open_flush_intent_does_not_pause_grants() {
         .unwrap();
     assert_eq!(e.users(&rt), 1);
 }
+
+#[test]
+fn a_grant_waits_for_an_admin_record_that_clears_within_the_wait() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, "member.enable");
+    let path = nbm_store::witness::witness_intent_path(&e.paths.witness_dir(), &e.ctx.realm_id);
+    let clear = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        fs::remove_file(path).unwrap();
+    });
+    rt.block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap();
+    clear.join().unwrap();
+    assert_eq!(e.users(&rt), 1);
+}

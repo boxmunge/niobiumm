@@ -117,7 +117,8 @@ impl Fresh {
     }
 }
 
-/// The hashes of `user`'s oldest live sessions beyond the newest
+/// The hashes of `user`'s oldest live sessions (not ended, neither expiry passed, passkey
+/// still there: the sessions that still work) beyond the newest
 /// `MAX_LIVE_SESSIONS_PER_MEMBER - 1`, at most [`MAX_ENDED_PER_OPEN`] of them: the ones to
 /// end before one more opens.
 fn oldest_past_limit(
@@ -133,9 +134,11 @@ fn oldest_past_limit(
         .map_err(|_| StoreError::Tampered("session limit".into()))?;
     let mut stmt = tx
         .prepare(
-            "SELECT session_hash FROM sessions WHERE user_id = ?1 AND ended_at IS NULL \
-             AND ?2 < idle_expires_at AND ?2 < absolute_expires_at \
-             ORDER BY created_at DESC, public_sid DESC LIMIT ?3 OFFSET ?4",
+            "SELECT s.session_hash FROM sessions s WHERE s.user_id = ?1 AND s.ended_at IS NULL \
+             AND ?2 < s.idle_expires_at AND ?2 < s.absolute_expires_at \
+             AND EXISTS (SELECT 1 FROM credentials c \
+                         WHERE c.id = s.credential_id AND c.user_id = s.user_id) \
+             ORDER BY s.created_at DESC, s.public_sid DESC LIMIT ?3 OFFSET ?4",
         )
         .map_err(sq)?;
     let rows = stmt

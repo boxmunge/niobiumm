@@ -94,15 +94,15 @@ pub(crate) fn first_read(
     guard: ReadGuard,
 ) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY).map_err(sq(path))?;
-    let read = first_byte_read(conn).and_then(|_| {
-        conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
-    });
+    let read = first_byte_read(conn)
+        .and_then(|_| conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)));
     drop(guard);
     match read {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(()),
         Ok(mode) => Err(StoreError::Tampered(format!(
-            "{} is in journal mode {mode}, not wal: every store is kept in WAL mode, and \
-             another mode is not switched by admin",
+            "{} is in journal mode {mode}, not wal; admin opens a store only in WAL mode. \
+             A snapshot taken by an earlier version is switched with \
+             sqlite3 <file> 'PRAGMA journal_mode=WAL' before it is put in place",
             path.display()
         ))),
         Err(e) => {

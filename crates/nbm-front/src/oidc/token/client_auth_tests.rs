@@ -188,6 +188,27 @@ async fn r01_gate_client_never_authenticates() {
     assert_invalid_client(&front, &got);
 }
 
+/// An app client with no redirect URIs is gate-only: a secret its configuration still holds
+/// authenticates nowhere.
+#[tokio::test]
+async fn client_without_redirect_uris_never_authenticates() {
+    let front = Front::new();
+    let (id, secret) = app_client(&front, "mobile", "https://m.example.com/cb");
+    let app = probe_app(&front);
+    let ok = Call::form("grant_type=probe").basic(&id.to_string(), &secret);
+    assert_eq!(ok.send(&app).await.0, StatusCode::OK);
+    let mut cfg = (*front.config()).clone();
+    let c = cfg.clients.iter_mut().find(|c| c.client_id == id).unwrap();
+    c.redirect_uris.clear();
+    write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    let basic = Call::form("grant_type=probe").basic(&id.to_string(), &secret);
+    assert_invalid_client(&front, &basic.send(&app).await);
+    assert_invalid_client(
+        &front,
+        &Call::form(&post_form(&id, &secret)).send(&app).await,
+    );
+}
+
 #[tokio::test]
 async fn both_methods_refused() {
     let front = Front::new();

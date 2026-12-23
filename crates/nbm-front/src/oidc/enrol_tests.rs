@@ -402,6 +402,42 @@ async fn enrol_per_client_and_live_limits() {
         .any(|l| l["event"] == "throttled" && l["limit"] == "live_enrolments_per_realm"));
 }
 
+/// One client fills only its share of the realm's live enrolments: the cap split evenly
+/// between the enrolling clients. The others keep theirs.
+#[tokio::test]
+async fn enrol_one_client_fills_only_its_share_of_the_live_cap() {
+    let front = Front::new();
+    set_limits(
+        &front,
+        Limits {
+            live_enrolments_per_realm: Some(100),
+            ..Limits::default()
+        },
+    );
+    let (id, secret) = enrolling(&front, "busy", &["staff"], false);
+    let (calm, calm_secret) = enrolling(&front, "calm", &["staff"], false);
+    let app = router::build(front.state.clone());
+    for _ in 0..50 {
+        let (status, v, _) = call(&app, &post(&id, &secret, json!({})), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{v}");
+    }
+    let got = call(&app, &post(&id, &secret, json!({})), None).await;
+    assert_error(
+        &got,
+        StatusCode::TOO_MANY_REQUESTS,
+        "temporarily_unavailable",
+        None,
+    );
+    assert!(front
+        .cap
+        .lines()
+        .iter()
+        .any(|l| l["event"] == "enrolment_share_full"
+            && l["msg"].as_str().unwrap().contains(&id.to_string())));
+    let (status, v, _) = call(&app, &post(&calm, &calm_secret, json!({})), None).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+}
+
 #[tokio::test]
 async fn enrol_refusals_it_does_not_write_carry_field() {
     let front = Front::new();

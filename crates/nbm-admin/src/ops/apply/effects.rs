@@ -8,7 +8,7 @@ use crate::ops::families;
 use crate::paths::Paths;
 use nbm_journal::{Event, JournalFile};
 use nbm_store::audit::append;
-use nbm_store::{assets, open_store, OpenMode, RealmConfig, StoreError};
+use nbm_store::{assets, enrolments, open_store, OpenMode, RealmConfig, StoreError};
 use nbm_types::{ClientId, Clock, NbmError, RealmId, Sha256Hex};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -16,9 +16,12 @@ use std::collections::BTreeSet;
 
 /// The reason recorded on a refresh family revoked because its client was removed.
 const FAMILY_REASON: &str = "client_removed";
+/// The reason recorded on a refresh family revoked because its client's secret was removed.
+const SECRET_REASON: &str = "secret_rotated";
 
-/// Removing a client revokes its families (contract §6.5 `remove_clients`), each
-/// journaled as `family.revoked` in the commit's own transaction.
+/// Removing a client revokes its families (contract §6.5 `remove_clients`), and so does
+/// removing its secret (a client left gate-only), each journaled as `family.revoked` in the
+/// commit's own transaction.
 fn revoke_families(
     tx: &Transaction,
     plan: &ApplyPlan,
@@ -28,20 +31,40 @@ fn revoke_families(
     for id in &plan.removed_clients {
         lines.extend(families::revoke_client(tx, id, now, FAMILY_REASON)?);
     }
+    for id in &plan.secrets_removed {
+        lines.extend(families::revoke_client(tx, id, now, SECRET_REASON)?);
+    }
     Ok(lines)
 }
 
+/// Voids the outstanding enrolments of every client whose `enrolment` ended.
+fn void_enrolments(tx: &Transaction, plan: &ApplyPlan, now: i64) -> Result<(), StoreError> {
+    for id in &plan.enrolment_ended {
+        enrolments::void_for_client(tx, id, now)?;
+    }
+    Ok(())
+}
+
 /// The op's own journal lines: `realm.applied` when the revision changed, then
-/// `client.secret_rotated` for a mint. Never a secret or a secret hash.
+/// `client.secret_rotated` for a mint and for each secret removed. Never a secret or a
+/// secret hash.
 ///
 /// # Errors
 /// `internal` if the configuration can't be serialised.
 pub fn admin_lines(plan: &ApplyPlan) -> Result<Vec<(Event, Value, Value)>, NbmError> {
-    applied_lines(
+    let mut lines = applied_lines(
         &plan.target,
         plan.revision_bumped,
         plan.minted.as_ref().map(|m| &m.client_id),
-    )
+    )?;
+    lines.extend(plan.secrets_removed.iter().map(|client_id| {
+        (
+            Event::ClientSecretRotated,
+            json!({"client_id": client_id}),
+            json!({}),
+        )
+    }));
+    Ok(lines)
 }
 
 /// The lines of an apply that resulted in `target`: `realm.applied` when the revision
@@ -100,7 +123,7 @@ pub fn run_commit(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmErr
     lines.extend(admin_lines(plan)?);
     let now = c.clock.now();
     let revoke_lines = |tx: &Transaction| revoke_families(tx, plan, now);
-    let effects = |_: &Transaction, _: i64| -> Result<(), StoreError> { Ok(()) };
+    let effects = |tx: &Transaction, at: i64| void_enrolments(tx, plan, at);
     commit_op::run(
         commit_op::Commit {
             paths: c.paths,
@@ -153,6 +176,8 @@ pub fn apply_details(plan: &ApplyPlan, to_remove: &BTreeSet<Sha256Hex>) -> Value
         "revision_bumped": plan.revision_bumped,
         "diff": plan.diff.to_json(),
         "secret_minted_for": plan.minted.as_ref().map(|m| m.client_id.to_string()),
+        "secrets_removed_for": plan.secrets_removed,
+        "enrolment_ended_for": plan.enrolment_ended,
         "assets_removed": to_remove,
     })
 }

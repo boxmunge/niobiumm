@@ -9,7 +9,7 @@ use crate::fault_point;
 use crate::paths::Paths;
 use crate::timefmt::rfc3339_u64;
 use nbm_journal::{Event, JournalFile};
-use nbm_store::{ClientKind, StoreError};
+use nbm_store::{enrolments, ClientKind, StoreError};
 use nbm_types::{Clock, ErrorCode, Label, NbmError, RealmId, RealmSlug};
 use rusqlite::Transaction;
 use serde::Deserialize;
@@ -109,7 +109,15 @@ impl Job {
         } else {
             None
         };
-        let effects = |_: &Transaction, _: i64| -> Result<(), StoreError> { Ok(()) };
+        // Revoking the previous secret also voids the enrolments the client has outstanding:
+        // whoever held that secret may have minted them.
+        let revoke_previous = self.a.revoke_previous;
+        let effects = |tx: &Transaction, at: i64| -> Result<(), StoreError> {
+            if revoke_previous {
+                enrolments::void_for_client(tx, &client_id, at)?;
+            }
+            Ok(())
+        };
         // The secret itself is never in the audit record, intent or journal: hashes only.
         let details = json!({"client_id": client_id, "label": label,
             "revoke_previous": self.a.revoke_previous, "revoke_families": self.a.revoke_families});

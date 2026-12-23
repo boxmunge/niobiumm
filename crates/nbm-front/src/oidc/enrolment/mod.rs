@@ -58,6 +58,8 @@ pub fn grantable(cfg: &RealmConfig, client: ClientId) -> Option<Vec<RoleName>> {
 }
 
 /// The live enrolment `token` names, when `client` created it and still has `enrolment`.
+/// The token is accepted once: resolving it detaches it from the enrolment, which the
+/// browser's authorization transaction then carries by id.
 ///
 /// # Errors
 /// A store failure.
@@ -75,9 +77,9 @@ pub async fn resolve(
     let now = realm.clock.now();
     let found = realm
         .store
-        .read(move |tx| enrolments::live_by_token(tx, &hash, now))
+        .write(move |tx| enrolments::take_by_token(tx, &hash, &client, now))
         .await?;
-    Ok(found.filter(|e| e.client_id == client).map(|e| e.invite_id))
+    Ok(found.map(|e| e.invite_id))
 }
 
 /// Enrolment `id`, while it is live, `client` created it and still has `enrolment`.

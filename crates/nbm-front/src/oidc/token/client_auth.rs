@@ -214,7 +214,9 @@ fn check<'a>(realm: &'a RealmCtx, p: &Presented) -> Result<&'a ClientEntry, Fail
         .iter()
         .find(|c| c.client_id == p.client_id)
         .ok_or(Failure::Unknown)?;
-    if client.kind == ClientKind::Gate {
+    // A client without redirect URIs is gate-only and authenticates nowhere, whatever
+    // secret its configuration may still hold.
+    if client.kind == ClientKind::Gate || client.redirect_uris.is_empty() {
         return Err(Failure::Refused(client));
     }
     if client.secrets_invalidated {

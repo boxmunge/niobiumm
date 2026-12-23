@@ -101,7 +101,9 @@ async fn authorize(
         Ok(r) => r,
         Err(r) => return refuse(&realm, &ctx, r),
     };
-    // Resolved, never consumed: a reload of the page that follows does not burn it.
+    // Resolved once and not consumed: the token is detached from the enrolment, which the
+    // transaction carries by id, so the page that follows can be reloaded but the request
+    // URL can't be replayed.
     let enrolment = match req.enrolment.as_deref() {
         None => None,
         Some(token) => match enrolment::resolve(&realm, req.client, token).await {

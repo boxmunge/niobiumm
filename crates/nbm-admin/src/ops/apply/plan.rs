@@ -28,6 +28,12 @@ pub struct ApplyPlan {
     pub minted: Option<Minted>,
     /// Clients whose families the store effects revoke.
     pub removed_clients: Vec<ClientId>,
+    /// Listed clients left with no redirect URI: gate-only from now on, so their secrets
+    /// are removed and the store effects revoke their families.
+    pub secrets_removed: Vec<ClientId>,
+    /// Clients that had `enrolment` and lost it, or were removed: the store effects void
+    /// their outstanding enrolments, so restoring `enrolment` later revives none of them.
+    pub enrolment_ended: Vec<ClientId>,
     pub revision_bumped: bool,
     pub warnings: Vec<Warning>,
 }
@@ -126,12 +132,41 @@ fn roles_part(
     }
 }
 
+/// A gate-only app client holds no secret (contract §6.5): removes any it still has.
+/// Returns whether there was one.
+fn drop_secrets(e: &mut ClientEntry) -> bool {
+    let had = e.secret_hash.is_some() || e.prev_secret_hash.is_some();
+    e.secret_hash = None;
+    e.prev_secret_hash = None;
+    e.prev_valid_until = None;
+    e.secret_rotated_at = None;
+    e.secrets_invalidated = false;
+    had
+}
+
+/// Clients of `base` with `enrolment` that `target` no longer has, or has without it.
+fn enrolment_ended(base: &RealmConfig, target: &RealmConfig) -> Vec<ClientId> {
+    base.clients
+        .iter()
+        .filter(|c| c.enrolment.is_some())
+        .filter(|c| {
+            !target
+                .clients
+                .iter()
+                .any(|n| n.client_id == c.client_id && n.enrolment.is_some())
+        })
+        .map(|c| c.client_id)
+        .collect()
+}
+
+/// Returns the clients whose secrets were removed (see [`ApplyPlan::secrets_removed`]).
 fn clients_part(
     v: &ValidatedApply,
     base: &RealmConfig,
     t: &mut RealmConfig,
     diff: &mut Diff,
-) -> Result<(), NbmError> {
+) -> Result<Vec<ClientId>, NbmError> {
+    let mut secrets_removed = Vec::new();
     for id in &v.remove_clients {
         if let Some(pos) = t.clients.iter().position(|c| &c.client_id == id) {
             let gone = t.clients.remove(pos);
@@ -178,6 +213,9 @@ fn clients_part(
                 roles: sorted(&x.roles.0),
                 name_hint: x.name_hint,
             });
+            if e.redirect_uris.is_empty() && drop_secrets(e) {
+                secrets_removed.push(id);
+            }
         }
         t.gate_routes.retain(|r| r.client_id != id);
         t.gate_routes
@@ -211,7 +249,7 @@ fn clients_part(
                 .push((c.label.clone(), new.client_id, fields));
         }
     }
-    Ok(())
+    Ok(secrets_removed)
 }
 
 fn sorted<T: Ord + Clone>(v: &[T]) -> Vec<T> {
@@ -280,8 +318,10 @@ pub fn plan_apply(
     let mut diff = Diff::default();
     realm_part(v, &mut t, &mut diff);
     roles_part(v, &mut t, &mut diff, now, counts);
-    clients_part(v, base, &mut t, &mut diff)?;
-    let revision_bumped = created || spec_view(base) != spec_view(&t);
+    let secrets_removed = clients_part(v, base, &mut t, &mut diff)?;
+    // Removing a secret is a change to commit even when the spec is otherwise unchanged.
+    let revision_bumped =
+        created || spec_view(base) != spec_view(&t) || !secrets_removed.is_empty();
     if created {
         t.realm.revision = 1;
         diff.realm.clear();
@@ -293,11 +333,14 @@ pub fn plan_apply(
         .as_ref()
         .map(|l| mint(&mut t, l, now))
         .transpose()?;
+    let enrolment_ended = enrolment_ended(base, &t);
     Ok(ApplyPlan {
         target: t,
         diff,
         minted,
         removed_clients: v.remove_clients.clone(),
+        secrets_removed,
+        enrolment_ended,
         revision_bumped,
         warnings: v.warnings.clone(),
     })

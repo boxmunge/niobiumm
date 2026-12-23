@@ -101,9 +101,33 @@ pub fn created_since(
 
 const LIVE: &str = "client_id IS NOT NULL AND consumed_at IS NULL AND voided_at IS NULL";
 
+/// Voids every unconsumed, unvoided enrolment of `client` and deletes their ceremonies, so
+/// none of them can be redeemed again whatever the client's configuration becomes. Returns
+/// how many were voided.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub fn void_for_client(tx: &Transaction, client: &ClientId, now: i64) -> Result<usize, StoreError> {
+    let client = client.to_string();
+    tx.execute(
+        &format!(
+            "DELETE FROM ceremonies WHERE invite_id IN \
+             (SELECT invite_id FROM invites WHERE client_id = ?1 AND {LIVE})"
+        ),
+        [&client],
+    )
+    .map_err(|e| sql(tx, e))?;
+    tx.execute(
+        &format!("UPDATE invites SET voided_at = ?2 WHERE client_id = ?1 AND {LIVE}"),
+        params![client, now],
+    )
+    .map_err(|e| sql(tx, e))
+}
+
 /// Enrolments unconsumed, unvoided and unexpired at `now` whose client is in `enrolling`
-/// (the clients that still have `enrolment` configured). Rows of a client that has lost its
-/// `enrolment` or been removed can never be used, so they don't count against the realm cap.
+/// (the clients that still have `enrolment` configured). A client that loses its
+/// `enrolment` or is removed has its rows voided (see [`void_for_client`]); filtering on
+/// `enrolling` as well keeps rows of a configuration not yet applied out of the count.
 ///
 /// # Errors
 /// `Sqlite` on failure.
@@ -176,6 +200,29 @@ pub fn live_by_token(
     now: i64,
 ) -> Result<Option<LiveEnrolment>, StoreError> {
     live_where(tx, "token_hash", &token_hash.as_slice(), now)
+}
+
+/// The live enrolment behind `token_hash`, when `client` created it, detached from that
+/// token in the same step: its stored hash is replaced by random bytes no token hashes to,
+/// so the token is accepted once and the enrolment is reachable by its id from then on.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if the row is malformed.
+pub fn take_by_token(
+    tx: &Transaction,
+    token_hash: &[u8; 32],
+    client: &ClientId,
+    now: i64,
+) -> Result<Option<LiveEnrolment>, StoreError> {
+    let Some(found) = live_by_token(tx, token_hash, now)?.filter(|e| e.client_id == *client) else {
+        return Ok(None);
+    };
+    tx.execute(
+        "UPDATE invites SET token_hash = randomblob(32) WHERE invite_id = ?1",
+        [found.invite_id.to_string()],
+    )
+    .map_err(|e| sql(tx, e))?;
+    Ok(Some(found))
 }
 
 /// The live enrolment with this id.

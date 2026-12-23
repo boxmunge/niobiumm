@@ -103,11 +103,15 @@ async fn enrolment_cancel_redirects_access_denied_with_state() {
     with_roles(&front);
     let (client, _) = enrolling(&front, "shop", CB, &["member"]);
     let (token, id) = enrolment(&front, client, &["member"], Some("Dee")).await;
-    // R33: the anonymous authorize, the page and cancel write nothing.
+    // R33: the authorize that presents a live enrolment token rewrites only that row's
+    // token hash; the page and cancel write nothing.
     let before = StoreSnapshot::take(&front.store_path());
     let mut b = front.browser();
     let (s, _) = authorize(&mut b, &client, CB, &token, "s").await;
     assert_eq!(s, StatusCode::SEE_OTHER);
+    let after_authorize = StoreSnapshot::take(&front.store_path());
+    before.assert_unchanged_except(&after_authorize, &["invites"]);
+    assert_eq!(front.query_i64("SELECT count(*) FROM invites"), 1);
     let html = page(&mut b).await;
     assert!(html.contains("data-mode=\"enrolment\""), "{html}");
     assert!(
@@ -132,8 +136,9 @@ async fn enrolment_cancel_redirects_access_denied_with_state() {
     let (s, html, _) = b.get("/r/shop/enrolment/cancel").await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(html.contains("data-page=\"authorize-expired\""), "{html}");
-    before.assert_unchanged_except(&StoreSnapshot::take(&front.store_path()), &[]);
-    // The app sends the user back: the page shows again.
+    after_authorize.assert_unchanged_except(&StoreSnapshot::take(&front.store_path()), &[]);
+    // The app sends the user back with a new enrolment: the page shows again.
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
     let (s, h) = authorize(&mut b, &client, CB, &token, "s2").await;
     assert_eq!(
         (s, &h["location"]),
@@ -170,19 +175,40 @@ async fn enrolment_not_consumed_by_authorize_or_page_reload() {
     let (client, _) = enrolling(&front, "shop", CB, &["member"]);
     let (token, id) = enrolment(&front, client, &["member"], None).await;
     let mut b = front.browser();
-    for state in ["a", "b"] {
-        let (s, h) = authorize(&mut b, &client, CB, &token, state).await;
-        assert_eq!(
-            (s, &h["location"]),
-            (StatusCode::SEE_OTHER, &PAGE.parse().unwrap())
-        );
-        page(&mut b).await;
-        page(&mut b).await;
-    }
+    let (s, h) = authorize(&mut b, &client, CB, &token, "a").await;
+    assert_eq!(
+        (s, &h["location"]),
+        (StatusCode::SEE_OTHER, &PAGE.parse().unwrap())
+    );
+    page(&mut b).await;
+    page(&mut b).await;
     // Starting a ceremony does not consume it either.
     start(&mut b).await;
     assert!(live(&front, &id));
     assert_eq!(front.query_i64("SELECT count(*) FROM users"), 0);
+}
+
+/// The token in the authorize URL is accepted once: the enrolment then continues only
+/// through the transaction of the browser that presented it, and the same URL opened again
+/// (another browser, or a later visit) is refused like a used link.
+#[tokio::test]
+async fn enrolment_token_is_accepted_by_one_authorize_request_only() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, id) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    let (s, _) = authorize(&mut b, &client, CB, &token, "a").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let mut other = front.browser();
+    let (s, h) = authorize(&mut other, &client, CB, &token, "b").await;
+    assert_eq!(s, StatusCode::FOUND);
+    let pairs = redirect(&h, CB);
+    assert_eq!(value(&pairs, "error"), Some("access_denied"));
+    assert_eq!(value(&pairs, "error_description"), Some(REFUSED));
+    assert!(live(&front, &id));
+    page(&mut b).await;
+    start(&mut b).await;
 }
 
 #[tokio::test]

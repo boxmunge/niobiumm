@@ -2,11 +2,11 @@
 //! page for everything else.
 //!
 //! Layer order, outermost first, is load-bearing: `request_id` → `headers` → `proxy_token` →
-//! `token::shape_refusals` → `source_share` → `body_limit` → `admission` → `client_ip`.
+//! `token::shape_refusals` → `client_ip` → `source_share` → `body_limit` → `admission`.
 //! Admission sits inside the body cap so a body still arriving holds no place among the
 //! requests being served, and the source share sits outside both so one address cannot hold
-//! all of either. `X-Forwarded-For` is trusted only because the proxy-token layer runs outside
-//! the source-share and client-IP layers; the security headers and the
+//! all of either; it keys on the address the client-IP layer resolved. `X-Forwarded-For` is
+//! trusted only because the proxy-token layer runs outside the client-IP layer; the headers and the
 //! access line cover every refusal because those two layers run outside everything else.
 //!
 //! Rules for the endpoints added to the realm and gate trees:
@@ -127,10 +127,12 @@ fn assemble(state: AppState, realm_routes: Router<AppState>) -> Router {
         .fallback(not_found)
         .method_not_allowed_fallback(not_found_405)
         // `.layer` wraps what is already there: the last call is the outermost layer.
-        .layer(client_ip::layer(log.clone(), gate::misconfigured))
         .layer(admission::layer())
         .layer(body_limit::layer())
         .layer(source_share::layer(log.clone()))
+        // Outside the source share, so a request with no forwarded address gets the
+        // misconfiguration answer, never a share's `503`.
+        .layer(client_ip::layer(log.clone(), gate::misconfigured))
         // Outside the body cap, so `/token` answers even its `413` in the RFC 6749 shape.
         .layer(from_fn_with_state(log.clone(), oidc::token::shape_refusals))
         .layer(proxy_token::layer(state.proxy_token().clone()))

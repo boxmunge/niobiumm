@@ -6,11 +6,12 @@ use super::{invalid_client, throttled, unavailable};
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
 use crate::mw::request_id::ClientIp;
+use crate::mw::source_share::ShareTicket;
 use crate::rate::{self, Decision, FailureBucket, RateKey, TOKEN_PER_CLIENT};
 use crate::realm_ctx::RealmCtx;
 use axum::http::header::AUTHORIZATION;
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use nbm_store::{ClientEntry, ClientKind};
@@ -191,6 +192,26 @@ pub async fn throttle(
         Decision::Allowed => Ok(()),
         Decision::Throttled { retry_after } => Err(throttled(retry_after)),
     }
+}
+
+/// Moves a request whose secret verifies (compared in memory only) to its client's share of
+/// front, so apps behind one address are not held to one address's share. A request whose
+/// secret does not verify stays in its address's share. Call before anything is changed.
+///
+/// # Errors
+/// A `503`, which the share layer answers in its own words, when the client's share is full.
+pub async fn to_client_share(
+    realm: &RealmCtx,
+    ticket: &ShareTicket,
+    p: &Presented,
+) -> Result<(), Response> {
+    if check(realm, p).is_err() {
+        return Ok(());
+    }
+    ticket
+        .to_client(realm.realm_id, p.client_id)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())
 }
 
 /// Why the presented credentials did not authenticate.

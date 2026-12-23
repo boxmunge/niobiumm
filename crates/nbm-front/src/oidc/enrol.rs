@@ -10,6 +10,7 @@ use crate::http::state::AppState;
 use crate::log::{rfc3339, Level, Line, Logger};
 use crate::mw::body_limit::MAX_BODY;
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::mw::source_share::ShareTicket;
 use crate::rate;
 use crate::realm_ctx::RealmCtx;
 use axum::body::Body;
@@ -18,16 +19,17 @@ use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
-use axum::Router;
+use axum::{Extension, Router};
 use nbm_store::audit::{self, AuditEntry};
 use nbm_store::enrolments::{self, NewEnrolment};
 use nbm_store::invite_token::{new_invite_id, EnrolmentToken};
-use nbm_store::{EnrolmentCfg, RoleState};
-use nbm_types::{canonical_json, text_rule, ClientId, RoleName};
+use nbm_store::{EnrolmentCfg, RealmConfig, RoleState, StoreError};
+use nbm_types::{canonical_json, text_rule, ClientId, ErrorCode, NbmError, RealmId, RoleName};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use serde_path_to_error::Segment;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// The route template, for log lines.
 pub const ROUTE: &str = "/r/{realm}/enrol";
@@ -240,6 +242,7 @@ async fn create(
     realm: &RealmCtx,
     ip: &ClientIp,
     rid: &RequestId,
+    ticket: &ShareTicket,
     req: Request,
 ) -> Result<Response, Response> {
     let (headers, body) = read(req).await?;
@@ -250,6 +253,7 @@ async fn create(
     )
     .map_err(|_| invalid_client(realm, ROUTE))?;
     let client = client_auth::authenticate(realm, ip, ROUTE, &p).await?;
+    client_auth::to_client_share(realm, ticket, &p).await?;
     let Some(cfg) = &client.enrolment else {
         return Err(refuse(
             StatusCode::FORBIDDEN,
@@ -309,11 +313,19 @@ async fn create(
     );
     let own_share = share(live, enrolling.len());
     // The client, its secret and its enrolment roles were checked against this revision.
-    let revision = realm.config.realm.revision;
+    let decided = Arc::clone(&realm.config);
+    let (config_path, realm_id) = (realm.store.config_path(), realm.realm_id);
     let written = realm
         .store
         .write(move |tx| {
-            nbm_store::config_copy::require(tx, revision)?;
+            still_allowed(
+                tx,
+                &decided,
+                &config_path,
+                &realm_id,
+                row.client_id,
+                &row.roles,
+            )?;
             // The 600 seconds ending now: an enrolment made at `t` counts until `t + 599`,
             // so `Retry-After: oldest + 600 - now` is exactly when the oldest leaves.
             let since = now.saturating_sub(WINDOW).saturating_add(1);
@@ -371,14 +383,77 @@ async fn create(
     }
 }
 
+/// Inside the transaction: what the enrolment was decided from still holds under the
+/// configuration the store has committed. When `admin` committed another revision meanwhile,
+/// it is judged again, once, against that configuration (read from its file, which must be
+/// that revision): the client entry (its secrets and enrolment settings) and each role the
+/// enrolment names (still active, and the same role) must be unchanged. A change elsewhere in
+/// the configuration (the brand, another client) lets it through.
+///
+/// # Errors
+/// `Refused` (`realm_not_ready`, retry) when it no longer holds or the file is not the store's
+/// revision yet; a store failure.
+fn still_allowed(
+    tx: &rusqlite::Transaction,
+    decided: &RealmConfig,
+    config_path: &std::path::Path,
+    realm_id: &RealmId,
+    client_id: ClientId,
+    roles: &[RoleName],
+) -> Result<(), StoreError> {
+    let current = nbm_store::config_copy::revision(tx)?;
+    if current == decided.realm.revision {
+        return Ok(());
+    }
+    let retry = |why: String| {
+        StoreError::Refused(NbmError::new(
+            ErrorCode::RealmNotReady,
+            None,
+            format!("realm {realm_id}: {why}"),
+            "Retry the request.",
+        ))
+    };
+    let now = nbm_store::read_config(config_path, realm_id).map_err(|e| {
+        retry(format!(
+            "its configuration revision {current} can't be read yet: {}",
+            e.message
+        ))
+    })?;
+    if now.realm.revision != current {
+        return Err(retry(format!(
+            "its configuration file is at revision {}, the store at {current}",
+            now.realm.revision
+        )));
+    }
+    let client = |cfg: &RealmConfig| {
+        cfg.clients
+            .iter()
+            .find(|c| c.client_id == client_id)
+            .cloned()
+    };
+    let role =
+        |cfg: &RealmConfig, name: &RoleName| cfg.roles.iter().find(|r| r.name == *name).cloned();
+    let same_roles = roles.iter().all(|name| {
+        let after = role(&now, name);
+        after == role(decided, name) && after.is_some_and(|r| r.state == RoleState::Active)
+    });
+    if client(&now) != client(decided) || !same_roles {
+        return Err(retry(format!(
+            "the client or its enrolment roles changed in configuration revision {current} while this request was in flight"
+        )));
+    }
+    Ok(())
+}
+
 async fn enrol(
     Path((_realm,)): Path<(String,)>,
     realm: RealmCtx,
     ip: ClientIp,
     rid: RequestId,
+    Extension(ticket): Extension<ShareTicket>,
     req: Request,
 ) -> Response {
-    match create(&realm, &ip, &rid, req).await {
+    match create(&realm, &ip, &rid, &ticket, req).await {
         Ok(r) | Err(r) => r,
     }
 }

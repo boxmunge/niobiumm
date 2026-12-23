@@ -37,9 +37,10 @@ async fn probe(
     Path((_realm,)): Path<(String,)>,
     realm: RealmCtx,
     ip: ClientIp,
+    axum::Extension(ticket): axum::Extension<crate::mw::source_share::ShareTicket>,
     req: Request,
 ) -> Response {
-    let admitted = match throttled_form(&state, &realm, &ip, req).await {
+    let admitted = match throttled_form(&state, &realm, &ip, &ticket, req).await {
         Ok((_, p)) => super::verify(&realm, &ip, ROUTE, &p).await.map(|_| ()),
         Err(r) => Err(r),
     };

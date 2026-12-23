@@ -380,15 +380,37 @@ async fn layer_order_keeps_xff_inside_the_token() {
     );
     assert!(r.headers().contains_key("x-request-id"));
     assert_eq!(r.headers()["x-frame-options"], "DENY");
+    // The forwarded address is resolved before the source share and the body limit, so a
+    // request without one gets the misconfiguration answer, never a share's 503.
     let r = send(&state, bad_xff(token, Some("70000"))).await;
     assert_eq!(
         r.status(),
-        StatusCode::PAYLOAD_TOO_LARGE,
-        "body limit before XFF"
+        StatusCode::BAD_REQUEST,
+        "XFF before the body limit"
     );
-    let r = send(&state, bad_xff(token, None)).await;
-    assert_eq!(r.status(), StatusCode::BAD_REQUEST, "XFF checked last");
     assert!(r.headers().contains_key("x-request-id"));
+    let r = send(&state, bad_xff(token, None)).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::BAD_REQUEST,
+        "XFF before the source share"
+    );
+    let oversize = HttpRequest::builder()
+        .method("POST")
+        .uri("/r/shop/x")
+        .header("host", AUTH)
+        .header("x-idp-proxy", token)
+        .header("x-forwarded-for", "192.0.2.1")
+        .header("x-forwarded-proto", "https")
+        .header("content-length", "70000")
+        .body(Body::empty())
+        .unwrap();
+    let r = send(&state, oversize).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "then the body limit"
+    );
     let r = send(
         &state,
         HttpRequest::builder()

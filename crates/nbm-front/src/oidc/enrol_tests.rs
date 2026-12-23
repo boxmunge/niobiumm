@@ -544,3 +544,73 @@ async fn enrol_refused_when_the_configuration_moved_on_during_the_request() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{v}");
     assert_eq!(front.query_i64("SELECT COUNT(*) FROM invites"), 0);
 }
+
+/// Writes revision `rev + 1` of the configuration, changed by `f`, and commits that revision
+/// in the store, as admin does; the request in flight still holds `decided`.
+fn commit_next_revision(front: &Front, f: impl FnOnce(&mut nbm_store::RealmConfig)) {
+    let mut cfg = (*front.config()).clone();
+    cfg.realm.revision += 1;
+    f(&mut cfg);
+    write_config(&front.env.paths.config_dir(), &cfg).unwrap();
+    front.sql(&format!(
+        "UPDATE config_copy SET revision = {}",
+        cfg.realm.revision
+    ));
+}
+
+async fn judged_again(
+    front: &Front,
+    decided: std::sync::Arc<nbm_store::RealmConfig>,
+    client: ClientId,
+) -> Result<(), nbm_types::NbmError> {
+    let realm = front.realm().await;
+    let (path, id) = (realm.store.config_path(), realm.realm_id);
+    realm
+        .store
+        .write(move |tx| super::still_allowed(tx, &decided, &path, &id, client, &[role("member")]))
+        .await
+}
+
+/// A configuration change that leaves the client and its roles alone (another role added,
+/// say) does not refuse an enrolment decided under the revision before it.
+#[tokio::test]
+async fn enrol_goes_through_a_revision_that_changes_something_else() {
+    let front = Front::new();
+    with_roles(&front);
+    let (id, _) = enrolling(&front, "shop-app", &["member"], false);
+    let decided = front.config();
+    commit_next_revision(&front, |cfg| {
+        cfg.roles.push(RoleEntry {
+            name: role("extra"),
+            state: RoleState::Active,
+            disabled_at: None,
+            created_at: 2,
+        });
+    });
+    judged_again(&front, decided, id).await.unwrap();
+}
+
+/// A change to the client's enrolment, or to a role it names, still refuses it for a retry.
+#[tokio::test]
+async fn enrol_refused_when_the_revision_changes_its_client_or_roles() {
+    let front = Front::new();
+    with_roles(&front);
+    let (id, _) = enrolling(&front, "shop-app", &["member"], false);
+    let decided = front.config();
+    commit_next_revision(&front, |cfg| {
+        let r = cfg
+            .roles
+            .iter_mut()
+            .find(|r| r.name == role("member"))
+            .unwrap();
+        r.state = RoleState::Disabled;
+    });
+    let err = judged_again(&front, decided.clone(), id).await.unwrap_err();
+    assert_eq!(err.code, nbm_types::ErrorCode::RealmNotReady);
+    commit_next_revision(&front, |cfg| {
+        let c = cfg.clients.iter_mut().find(|c| c.client_id == id).unwrap();
+        c.enrolment = None;
+    });
+    let err = judged_again(&front, decided, id).await.unwrap_err();
+    assert_eq!(err.code, nbm_types::ErrorCode::RealmNotReady);
+}

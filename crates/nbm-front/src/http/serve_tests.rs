@@ -19,6 +19,7 @@ const SHORT: Limits = Limits {
     },
     place_wait: Duration::from_millis(300),
     place_waiters: 2,
+    wind_down_batch: 1,
 };
 
 /// More than the socket buffers on both ends hold.
@@ -160,6 +161,61 @@ async fn idle_connections_give_way_to_a_new_one_at_the_cap() {
     let _silent = TcpStream::connect(addr).await.unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(get_ok(addr).await);
+}
+
+/// A connection kept alive after one answer.
+async fn kept_alive(addr: SocketAddr) -> TcpStream {
+    let mut s = send(addr, "/").await;
+    let mut buf = [0u8; 64];
+    let n = s.read(&mut buf).await.unwrap();
+    assert!(buf.get(..n).unwrap().starts_with(b"HTTP/1.1 200"));
+    s
+}
+
+#[tokio::test]
+async fn only_the_oldest_connections_give_way_at_the_cap() {
+    let limits = Limits {
+        head_timeout: Duration::from_secs(30),
+        ..SHORT
+    };
+    let (addr, _stop, _) = start(limits).await;
+    let mut oldest = kept_alive(addr).await;
+    let mut newer = kept_alive(addr).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(get_ok(addr).await);
+    assert!(closed_within(&mut oldest, Duration::from_secs(2))
+        .await
+        .is_some());
+    assert!(
+        closed_within(&mut newer, Duration::from_millis(300))
+            .await
+            .is_none(),
+        "only the oldest connection was asked to close"
+    );
+    newer
+        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let n = newer.read(&mut buf).await.unwrap();
+    assert!(buf.get(..n).unwrap().starts_with(b"HTTP/1.1 200"));
+}
+
+#[tokio::test]
+async fn a_connection_send_buffer_is_capped() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = TcpStream::connect(addr).await.unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    cap_send_buffer(&stream).unwrap();
+    let size = socket2::SockRef::from(&stream).send_buffer_size().unwrap();
+    // Linux reports twice what was set (its bookkeeping overhead); macOS reports it as set.
+    let want = if cfg!(target_os = "linux") {
+        2 * SEND_BUFFER
+    } else {
+        SEND_BUFFER
+    };
+    assert_eq!(size, want);
 }
 
 #[tokio::test]

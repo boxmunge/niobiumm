@@ -9,10 +9,16 @@ const MIB: u64 = 1024 * 1024;
 /// runtime and admin's own allocations.
 const ADMIN: u64 = 48 * MIB;
 
-/// front runs under `mem_limit: 96m`: 64 MiB for SQLite (realm stores and the cache) leaves
-/// 32 MiB for the binary, the HTTP stack and request buffers. Front bounds the last two
-/// itself (`nbm_front::http::serve::BOUNDED_BYTES`); the test below keeps room for both.
-const FRONT: u64 = 64 * MIB;
+/// front runs under `mem_limit: 96m`: 60 MiB for SQLite (realm stores and the cache) leaves
+/// 36 MiB for the binary, the HTTP stack and request buffers. Front bounds the last two
+/// itself (`nbm_front::http::serve::BOUNDED_BYTES`); the test below keeps room for both, and
+/// headroom for what front does not count.
+const FRONT: u64 = 60 * MIB;
+
+/// What front's memory limit keeps free beyond everything counted: answers being built by
+/// handlers, answers sent past the answer-byte budget, and allocator slack.
+#[cfg(test)]
+const FRONT_HEADROOM: u64 = 4 * MIB;
 
 /// Caps SQLite's heap for `role`'s process, so a statement that would outgrow it fails
 /// cleanly. The signer opens no SQLite database.
@@ -52,11 +58,11 @@ mod tests {
         mib * MIB
     }
 
-    /// Front's SQLite heap, what its connection, request and rate-count bounds allow, and
-    /// 8 MiB for the binary and runtime fit under its memory limit.
+    /// Front's SQLite heap, what its connection, request and rate-count bounds allow, 8 MiB
+    /// for the binary and runtime, and the headroom fit under its memory limit.
     #[test]
     fn front_bounds_fit_under_its_memory_limit() {
-        let need = FRONT + nbm_front::http::serve::BOUNDED_BYTES + 8 * MIB;
+        let need = FRONT + nbm_front::http::serve::BOUNDED_BYTES + 8 * MIB + FRONT_HEADROOM;
         assert!(need <= mem_limit("front"), "front needs {need} bytes");
     }
 

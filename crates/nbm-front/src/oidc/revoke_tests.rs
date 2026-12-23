@@ -178,6 +178,20 @@ async fn revoke_access_token_denies_jti() {
     assert_eq!(count(&s, "families", "revoked_at IS NULL"), 1);
 }
 
+/// An access token whose family is already revoked is no longer live: revoking it answers
+/// `200` and writes nothing.
+#[tokio::test]
+async fn revoking_an_access_token_that_is_no_longer_live_writes_nothing() {
+    let mut s = shop().await;
+    let v = issued(&mut s, "openid").await;
+    assert_empty_ok(&revoke(&s, &rt(&v)).await);
+    assert_eq!(userinfo_status(&s, &at(&v)).await, StatusCode::UNAUTHORIZED);
+    let before = snapshot(&s);
+    assert_empty_ok(&revoke(&s, &at(&v)).await);
+    assert_eq!(snapshot(&s), before);
+    assert_eq!(count(&s, "deny_jti", "1"), 0);
+}
+
 /// The deny row lives exactly as long as the token would have.
 #[tokio::test]
 async fn revoked_access_tokens_deny_row_is_purged_after_exp() {

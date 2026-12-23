@@ -1,15 +1,17 @@
 //! `POST /r/<realm>/revoke` (RFC 7009; contract §4.7). The client authenticates as at `/token`
 //! (the failure buckets are shared), and its requests count towards the same per-client
-//! request volume. A refresh token revokes its whole family; an access token
-//! goes on the deny list by `jti` until its own `exp`. Anything else answers `200` with
-//! nothing written and nothing said: an unknown, malformed, expired or foreign-client token
-//! is indistinguishable from a revoked one. `token_type_hint` is accepted and ignored: both
+//! request volume. A refresh token revokes its whole family; a live access token (one
+//! userinfo would still accept) goes on the deny list by `jti` until its own `exp`. Only a
+//! revocation that changes state is written and journaled. Anything else answers `200` with
+//! nothing written and nothing said: an unknown, malformed, expired, already revoked, no
+//! longer live or foreign-client token is indistinguishable from a revoked one. `token_type_hint` is accepted and ignored: both
 //! kinds are recognisable by shape, and a wrong hint must not change the answer (RFC 7009
 //! §2.1). Revoking twice is fine, so a token already revoked or denied is not refused.
 use super::bearer::{self, Expiry};
 use super::token::client_auth;
 use super::token::grant::refresh_hash;
 use super::token::{invalid_client, invalid_request, read_form, unavailable};
+use super::userinfo;
 use crate::audit_origin::Origin;
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
@@ -21,7 +23,7 @@ use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use nbm_store::{audit, deny, members, refresh, StoreError};
-use nbm_types::{ClientId, Ulid};
+use nbm_types::ClientId;
 use rusqlite::Transaction;
 use serde_json::json;
 
@@ -33,7 +35,7 @@ const MISSING: &str = "A revocation request needs token.";
 /// What the request asks to revoke, already narrowed to this client's own tokens.
 enum Target {
     Family([u8; 32]),
-    Jti { jti: Ulid, exp: i64 },
+    Access(Box<bearer::AccessClaims>),
 }
 
 /// The refresh token or live access token `text` is, or `None` for anything else, a token of
@@ -44,10 +46,7 @@ fn target(realm: &RealmCtx, client: ClientId, text: &str, now: i64) -> Option<Ta
     }
     let c = bearer::verify_access(realm, text, now, Expiry::Ignore).ok()?;
     // An expired token is already unusable: nothing to deny.
-    (c.aud == client && now < c.exp).then_some(Target::Jti {
-        jti: c.jti,
-        exp: c.exp,
-    })
+    (c.aud == client && now < c.exp).then(|| Target::Access(Box::new(c)))
 }
 
 /// One transaction: the revocation and its staged event, or nothing at all.
@@ -60,11 +59,16 @@ fn apply(
 ) -> Result<Vec<Staged>, StoreError> {
     let actor = ClaimedActor::Client(client);
     match what {
-        Target::Jti { jti, exp } => {
-            let new = deny::insert(tx, jti, *exp)?;
+        Target::Access(c) => {
+            // A token that is no longer live (its family revoked, its session ended, already
+            // denied) is refused everywhere already: denying it changes nothing.
+            if userinfo::live(tx, c, origin.at, epoch)?.is_err() {
+                return Ok(Vec::new());
+            }
+            let new = deny::insert(tx, &c.jti, c.exp)?;
             Ok(if new {
                 vec![Staged {
-                    event: FrontEvent::JtiDenied { jti: *jti },
+                    event: FrontEvent::JtiDenied { jti: c.jti },
                     actor,
                 }]
             } else {

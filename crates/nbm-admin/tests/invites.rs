@@ -418,7 +418,10 @@ async fn member_list_refuses_an_answer_longer_than_one_line() {
     l.sql(&id, &add(0, 100));
     let v = l.members("shop").await;
     assert!(v.to_string().len() <= 524_288);
-    assert_eq!(ok("member.list", &v)["members"].as_array().unwrap().len(), 100);
+    assert_eq!(
+        ok("member.list", &v)["members"].as_array().unwrap().len(),
+        100
+    );
     l.sql(&id, &add(100, 300));
     let v = l.members("shop").await;
     assert_eq!(refused(&v), ("cap_exceeded".into(), None), "{v}");

@@ -53,7 +53,9 @@ fn invite(
 fn empty_store_counts_are_zero() {
     let (_d, path) = fresh();
     let store = admin(&path);
-    let s = store.read_tx(|tx| stats::realm_stats(tx, 100, &[])).unwrap();
+    let s = store
+        .read_tx(|tx| stats::realm_stats(tx, 100, &[]))
+        .unwrap();
     assert_eq!(s, stats::RealmStats::default());
 }
 

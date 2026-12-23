@@ -1,9 +1,11 @@
 #!/bin/sh
-# Usage: check-dco.sh [base [head]]   (defaults: origin/main, HEAD)
+# Usage: check-dco.sh [base [head [pr-author-login [pr-author-type]]]]   (defaults: origin/main, HEAD, none)
 # DCO gate: every commit in base..head must carry a `Signed-off-by: Name <email>` trailer
 # matching its author, with two exemptions:
 #  - the bot identity dependabot.yml configures, matched by exact name AND email (an author
-#    name is free text, so a "[bot]" substring proves nothing);
+#    name is free text, so a "[bot]" substring proves nothing), and only when the pull request
+#    itself was opened by dependabot[bot] with type Bot. A run without that pull request
+#    context exempts nothing;
 #  - a merge commit whose every parent is reachable from base or was itself accepted in this
 #    run (it adds no change of its own beyond conflict resolution, which review covers).
 #    Any other merge needs its own sign-off.
@@ -13,6 +15,10 @@ set -u
 cd "$(dirname "$0")/.." || exit 2
 base=${1:-origin/main}
 head=${2:-HEAD}
+pr_login=${3:-}
+pr_type=${4:-}
+bot_pr=0
+[ "$pr_login" = 'dependabot[bot]' ] && [ "$pr_type" = Bot ] && bot_pr=1
 git rev-parse --verify --quiet "$base^{commit}" >/dev/null || { echo "FAIL: base $base not found" >&2; exit 2; }
 git rev-parse --verify --quiet "$head^{commit}" >/dev/null || { echo "FAIL: head $head not found" >&2; exit 2; }
 status=0
@@ -22,7 +28,7 @@ trap 'rm -f "$accepted"' EXIT
 # Parents before children, so a merge sees its parents' verdicts.
 for c in $(git rev-list --reverse --topo-order "$base..$head"); do
   who=$(git log -1 --format='%an <%ae>' "$c")
-  if [ "$who" = 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>' ]; then
+  if [ "$bot_pr" = 1 ] && [ "$who" = 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>' ]; then
     echo "$c" >>"$accepted"
     continue
   fi

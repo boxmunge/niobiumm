@@ -6,12 +6,13 @@
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use nbm_journal::{Event, JournalLine};
-use nbm_store::member_admin::{self, may_reinvite, HoldingIds, Refusal};
+use nbm_store::member_admin::{
+    self, end_holdings, may_reinvite, HoldingCounts, HoldingScope, Refusal,
+};
 pub(crate) use nbm_store::member_admin::{REASON_DISABLED, REASON_REINVITED};
 use nbm_store::members::{
-    clear_user_access, credential_ids, delete_credentials, end_session, insert_invite,
-    orphaned_gids, orphaned_sids, pending_invite_ids_for, set_state, user_facts, void_invite,
-    NewInvite, UserState,
+    clear_user_access, credential_ids, delete_credentials, end_session, insert_invite, set_state,
+    user_facts, void_invite, NewInvite, UserState,
 };
 use nbm_store::StoreError;
 use nbm_types::{pointer_push, ErrorCode, InviteId, NbmError, UserId};
@@ -44,15 +45,14 @@ pub(crate) struct Ended {
     pub invites_voided: u64,
 }
 
-fn len(n: usize) -> Result<u64, StoreError> {
-    u64::try_from(n).map_err(|_| StoreError::Tampered("a holding count exceeds u64".into()))
+/// What a recovered sweep must still end of one member's holdings.
+#[derive(Debug)]
+pub(crate) struct Holdings<'a> {
+    user: &'a UserId,
+    scope: HoldingScope<'a>,
 }
 
-/// Holdings of one member to end: [`HoldingIds`] plus the admin journal lines for them.
-#[derive(Debug, Default)]
-pub(crate) struct Holdings(HoldingIds);
-
-impl Holdings {
+impl<'a> Holdings<'a> {
     /// What a recovered `op` (a sweep) must still end for `user`. After a disable that is
     /// every live holding. After a reinvite it is the sessions and families whose passkey
     /// is gone and every bound invite but `keep` (the reinvite's own), so a sign-in through
@@ -64,32 +64,28 @@ impl Holdings {
     pub(crate) fn left_after(
         tx: &Transaction,
         op: &str,
-        user: &UserId,
-        keep: Option<&InviteId>,
+        user: &'a UserId,
+        keep: Option<&'a InviteId>,
     ) -> Result<Self, StoreError> {
-        match (op, keep) {
-            (DISABLE_SWEEP, None) => Ok(Self(HoldingIds::live(tx, user)?)),
+        let scope = match (op, keep) {
+            (DISABLE_SWEEP, None) => HoldingScope::All,
             // A member disabled since the crash keeps no invite: everything live is voided.
             (REINVITE_SWEEP, Some(_))
                 if user_facts(tx, user)?.is_some_and(|f| f.state == UserState::Disabled) =>
             {
-                Ok(Self(HoldingIds::live(tx, user)?))
+                HoldingScope::All
             }
-            (REINVITE_SWEEP, Some(keep)) => Ok(Self(HoldingIds {
-                sids: orphaned_sids(tx, user)?,
-                gids: orphaned_gids(tx, user)?,
-                invites: pending_invite_ids_for(tx, user)?
-                    .into_iter()
-                    .filter(|i| i != keep)
-                    .collect(),
-            })),
-            _ => Err(StoreError::Tampered(format!(
-                "{op} is not a member sweep, or its kept invite is wrong"
-            ))),
-        }
+            (REINVITE_SWEEP, Some(keep)) => HoldingScope::Orphaned { keep },
+            _ => {
+                return Err(StoreError::Tampered(format!(
+                    "{op} is not a member sweep, or its kept invite is wrong"
+                )))
+            }
+        };
+        Ok(Self { user, scope })
     }
 
-    /// Ends these holdings with `reason` and counts them.
+    /// Ends these holdings with `reason`, set-wise, and counts them.
     ///
     /// # Errors
     /// `Sqlite` on failure.
@@ -99,19 +95,20 @@ impl Holdings {
         reason: &'static str,
         now: i64,
     ) -> Result<Ended, StoreError> {
-        self.0.end(tx, reason, now)?;
-        Ended::of(&self.0)
+        Ok(Ended::of(end_holdings(
+            tx, self.user, self.scope, reason, now,
+        )?))
     }
 }
 
 impl Ended {
     /// The counts of holdings just ended.
-    fn of(ids: &HoldingIds) -> Result<Self, StoreError> {
-        Ok(Self {
-            sessions_ended: len(ids.sids.len())?,
-            families_revoked: len(ids.gids.len())?,
-            invites_voided: len(ids.invites.len())?,
-        })
+    fn of(c: HoldingCounts) -> Self {
+        Self {
+            sessions_ended: c.sessions,
+            families_revoked: c.families,
+            invites_voided: c.invites,
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -187,7 +184,7 @@ fn refused(tx: &Transaction, user: &UserId, r: Refusal) -> Result<StoreError, St
 /// the realm's last active admin; otherwise a store failure.
 pub(crate) fn disable(tx: &Transaction, user: &UserId, now: i64) -> Result<Ended, StoreError> {
     match member_admin::disable(tx, user, now)? {
-        Ok(d) => Ended::of(&d.ended),
+        Ok(d) => Ok(Ended::of(d.ended)),
         Err(r) => Err(refused(tx, user, r)?),
     }
 }
@@ -266,9 +263,13 @@ pub(crate) fn reinvite(
         ));
     }
     clear_user_access(tx, user)?;
-    let held = HoldingIds::live(tx, user)?;
-    held.end(tx, REASON_REINVITED, now)?;
-    let ended = Ended::of(&held)?;
+    let ended = Ended::of(end_holdings(
+        tx,
+        user,
+        HoldingScope::All,
+        REASON_REINVITED,
+        now,
+    )?);
     insert_invite(tx, &rows.invite)?;
     Ok((ended, removed))
 }

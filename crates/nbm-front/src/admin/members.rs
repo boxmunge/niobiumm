@@ -9,12 +9,12 @@ use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
 use crate::session::SessionCtx;
-use crate::stage::{FrontEvent, RevokeReason};
+use crate::stage::FrontEvent;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use nbm_store::config::RoleState;
-use nbm_store::member_admin::{self, HoldingIds, Refusal};
+use nbm_store::member_admin::{self, Refusal};
 use nbm_store::members;
 use nbm_store::sessions::{self, EndReason, EndScope};
 use nbm_store::StoreError;
@@ -122,27 +122,6 @@ pub(super) fn refused<T>(
 ) -> Result<Outcome<T>, StoreError> {
     let name = members::user_facts(tx, user)?.map_or_else(String::new, |f| f.display_name);
     Ok(Err(Deny::Refused(r, name)))
-}
-
-/// The lines the socket journals for holdings a disable or reinvite ended, in its order.
-pub(super) fn holding_events(
-    user: UserId,
-    ended: &HoldingIds,
-    reason: RevokeReason,
-) -> Vec<FrontEvent> {
-    let sessions = ended
-        .sids
-        .iter()
-        .map(|&sid| FrontEvent::SessionEnded { user_id: user, sid });
-    let families = ended
-        .gids
-        .iter()
-        .map(|&gid| FrontEvent::FamilyRevoked { gid, reason });
-    let invites = ended
-        .invites
-        .iter()
-        .map(|&invite_id| FrontEvent::InviteVoided { invite_id });
-    sessions.chain(families).chain(invites).collect()
 }
 
 pub(super) fn draft(event: &'static str, user: &UserId, details: Value) -> AuditDraft {
@@ -318,7 +297,7 @@ pub(super) async fn admin_flag(
 
 fn disable(
     tx: &Transaction,
-    actor_sid: nbm_types::Ulid,
+    actor: UserId,
     user: UserId,
     now: i64,
 ) -> Result<Outcome<()>, StoreError> {
@@ -329,9 +308,9 @@ fn disable(
     let ended = &done.ended;
     let mut events = Vec::new();
     let details = json!({
-        "sessions_ended": ended.sids.len(),
-        "families_revoked": ended.gids.len(),
-        "invites_voided": ended.invites.len(),
+        "sessions_ended": ended.sessions,
+        "families_revoked": ended.families,
+        "invites_voided": ended.invites,
     });
     // Disabling a disabled member records no `user.disabled`. Anything it still held is
     // ended and audited as the socket's recovery sweep does it (spec §12).
@@ -343,9 +322,11 @@ fn disable(
     } else {
         vec![draft("user.holdings_ended", &user, details)]
     };
-    events.extend(holding_events(user, ended, RevokeReason::UserDisabled));
+    // The one `user.disabled` stands for every holding it ended, as the socket's line does;
+    // the counts ride along in the audit record.
     Ok(Ok(Effect {
-        ended_own_session: ended.sids.contains(&actor_sid),
+        // Every session of the member ended, the actor's own among them when it is theirs.
+        ended_own_session: actor == user && ended.sessions > 0,
         ..effect((), events, audits)
     }))
 }
@@ -386,7 +367,7 @@ pub(super) async fn member_state(
         &ip,
         STATE_ROUTE,
         move |tx, actor, now| match wanted {
-            Wanted::Disabled => disable(tx, actor.public_sid, user, now),
+            Wanted::Disabled => disable(tx, actor.user_id, user, now),
             Wanted::Active => enable(tx, user, now),
         },
     )

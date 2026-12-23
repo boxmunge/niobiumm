@@ -169,7 +169,7 @@ fn reinvite_guard_signable() {
 }
 
 #[test]
-fn disable_ends_holdings_and_reports_ids() {
+fn disable_ends_holdings_and_reports_counts() {
     let sql = member_sql(A, "Ann", false, 1, 1)
         + &member_sql(B, "Bob", false, 1, 2)
         + &holdings_sql(A, B)
@@ -185,7 +185,11 @@ fn disable_ends_holdings_and_reports_ids() {
         ended,
         Disabled {
             changed: true,
-            ended: pre
+            ended: HoldingCounts {
+                sessions: 2,
+                families: 2,
+                invites: 1
+            }
         }
     );
     assert!(s.tx(|tx| HoldingIds::live(tx, &uid(A))).is_empty());
@@ -233,11 +237,8 @@ fn reinvite_removes_all_passkeys_and_inserts_bound_invite() {
     let new = invite_for(A, 7);
     let done = s.tx(|tx| reinvite(tx, &uid(A), &new, NOW)).unwrap();
     assert_eq!(done.passkeys_removed, 2);
-    assert_eq!(done.ended.sids, ulids(&HOLD_LIVE_SIDS));
-    assert_eq!(
-        done.ended.invites,
-        [InviteId::parse(HOLD_PENDING_INVITE).unwrap()]
-    );
+    assert_eq!(done.ended.sessions, 2);
+    assert_eq!(done.ended.invites, 1);
     assert_eq!(
         s.i64(&format!(
             "SELECT COUNT(*) FROM credentials WHERE user_id = '{A}'"

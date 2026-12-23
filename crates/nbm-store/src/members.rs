@@ -153,6 +153,16 @@ pub(crate) fn user_id(table: &str, id: &str, s: &str) -> Result<UserId, StoreErr
 /// with [`shown_display_name`].
 pub(crate) const DISPLAY_NAME_SQL: &str = "substr(display_name, 1, 257)";
 
+/// Characters read of a stored id (one more than an invite id's 30) and of a role name (one
+/// more than 64): a longer value is read cut short, fails to parse and is refused.
+pub(crate) const ID_READ: u32 = 31;
+pub(crate) const ROLE_READ: u32 = 65;
+
+/// The SQL that reads `col` bounded to its first `n` characters.
+pub(crate) fn bounded(col: &str, n: u32) -> String {
+    format!("substr({col}, 1, {n})")
+}
+
 /// What a stored display name with nothing visible to show reads as.
 pub const NAME_NOT_SHOWN: &str = "(name not shown)";
 
@@ -244,9 +254,14 @@ pub fn other_signable_admins(tx: &Transaction, user: &UserId) -> Result<u64, Sto
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if any row is malformed.
 pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
-    let mut roles: BTreeMap<String, Vec<RoleName>> = BTreeMap::new();
+    let mut roles: BTreeMap<UserId, Vec<RoleName>> = BTreeMap::new();
     let mut stmt = tx
-        .prepare("SELECT user_id, role FROM user_roles ORDER BY user_id, role")
+        .prepare(&format!(
+            "SELECT {}, {} FROM user_roles r JOIN users u ON u.user_id = r.user_id \
+             ORDER BY r.user_id, r.role",
+            bounded("r.user_id", ID_READ),
+            bounded("r.role", ROLE_READ)
+        ))
         .map_err(|e| sql(tx, e))?;
     let pairs = stmt
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
@@ -254,14 +269,18 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
     for p in pairs {
         let (uid, name) = p.map_err(|e| sql(tx, e))?;
         let parsed = role("user_roles", &uid, &name)?;
-        roles.entry(uid).or_default().push(parsed);
+        roles
+            .entry(user_id("user_roles", &uid, &uid)?)
+            .or_default()
+            .push(parsed);
     }
     let mut stmt = tx
         .prepare(&format!(
-            "SELECT u.user_id, {DISPLAY_NAME_SQL}, u.state, u.realm_admin, u.created_at, \
+            "SELECT {}, {DISPLAY_NAME_SQL}, u.state, u.realm_admin, u.created_at, \
              (SELECT COUNT(*) FROM credentials c WHERE c.user_id = u.user_id), \
              (SELECT MAX(c.last_used_at) FROM credentials c WHERE c.user_id = u.user_id) \
-             FROM users u ORDER BY u.created_at, u.user_id"
+             FROM users u ORDER BY u.created_at, u.user_id",
+            bounded("u.user_id", ID_READ)
         ))
         .map_err(|e| sql(tx, e))?;
     let rows = stmt
@@ -281,15 +300,16 @@ pub fn list_members(tx: &Transaction) -> Result<Vec<MemberRow>, StoreError> {
     for row in rows {
         let (id, display_name, st, admin, created_at, passkeys, last) =
             row.map_err(|e| sql(tx, e))?;
+        let user = user_id("users", &id, &id)?;
         out.push(MemberRow {
-            user_id: user_id("users", &id, &id)?,
+            roles: roles.remove(&user).unwrap_or_default(),
+            user_id: user,
             display_name: shown_display_name(&display_name),
             state: state("users", &id, &st)?,
             realm_admin: flag("users", &id, admin)?,
             passkeys: count("users", &id, passkeys)?,
             last_sign_in_at: last,
             created_at,
-            roles: roles.remove(&id).unwrap_or_default(),
         });
     }
     Ok(out)
@@ -310,6 +330,21 @@ pub fn listing_size(tx: &Transaction, now: i64) -> Result<u64, StoreError> {
         )
         .map_err(|e| sql(tx, e))?;
     count("users", "*", n)
+}
+
+/// How many role assignments [`list_members`] would read.
+///
+/// # Errors
+/// `Sqlite` on failure; `Tampered` if a count is out of range.
+pub fn listing_role_rows(tx: &Transaction) -> Result<u64, StoreError> {
+    let n: i64 = tx
+        .query_row(
+            "SELECT count(*) FROM user_roles r JOIN users u ON u.user_id = r.user_id",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| sql(tx, e))?;
+    count("user_roles", "*", n)
 }
 
 /// Invites neither consumed, voided nor expired at `now`, oldest first.
@@ -418,42 +453,11 @@ fn ulids(table: &str, rows: Vec<String>) -> Result<Vec<Ulid>, StoreError> {
 pub fn live_sids(tx: &Transaction, user: &UserId) -> Result<Vec<Ulid>, StoreError> {
     let rows = strings(
         tx,
-        "SELECT public_sid FROM sessions WHERE user_id = ?1 AND ended_at IS NULL \
-         ORDER BY public_sid",
+        "SELECT substr(public_sid, 1, 31) FROM sessions WHERE user_id = ?1 \
+         AND ended_at IS NULL ORDER BY public_sid",
         &user.to_string(),
     )?;
     ulids("sessions", rows)
-}
-
-/// Public ids of the user's sessions that have not ended and whose passkey is gone (or
-/// unrecorded): what a passkey removal leaves usable only by mistake.
-///
-/// # Errors
-/// `Sqlite` on failure; `Tampered` if an id does not parse.
-pub fn orphaned_sids(tx: &Transaction, user: &UserId) -> Result<Vec<Ulid>, StoreError> {
-    let rows = strings(
-        tx,
-        "SELECT s.public_sid FROM sessions s WHERE s.user_id = ?1 AND s.ended_at IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.id = s.credential_id \
-         AND c.user_id = s.user_id) ORDER BY s.public_sid",
-        &user.to_string(),
-    )?;
-    ulids("sessions", rows)
-}
-
-/// Public ids of the user's unrevoked families whose passkey is gone (or unrecorded).
-///
-/// # Errors
-/// `Sqlite` on failure; `Tampered` if an id does not parse.
-pub fn orphaned_gids(tx: &Transaction, user: &UserId) -> Result<Vec<Ulid>, StoreError> {
-    let rows = strings(
-        tx,
-        "SELECT f.public_gid FROM families f WHERE f.user_id = ?1 AND f.revoked_at IS NULL \
-         AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.id = f.credential_id \
-         AND c.user_id = f.user_id) ORDER BY f.public_gid",
-        &user.to_string(),
-    )?;
-    ulids("families", rows)
 }
 
 /// Ends a session that has not ended and drops its gate sessions and codes; a no-op otherwise.
@@ -489,8 +493,8 @@ pub fn end_session(tx: &Transaction, sid: &str, reason: &str, now: i64) -> Resul
 pub fn live_gids(tx: &Transaction, user: &UserId) -> Result<Vec<Ulid>, StoreError> {
     let rows = strings(
         tx,
-        "SELECT public_gid FROM families WHERE user_id = ?1 AND revoked_at IS NULL \
-         ORDER BY public_gid",
+        "SELECT substr(public_gid, 1, 31) FROM families WHERE user_id = ?1 \
+         AND revoked_at IS NULL ORDER BY public_gid",
         &user.to_string(),
     )?;
     ulids("families", rows)
@@ -532,7 +536,7 @@ pub fn pending_invite_ids_for(
 ) -> Result<Vec<InviteId>, StoreError> {
     invite_ids(
         tx,
-        "SELECT invite_id FROM invites WHERE (for_user_id = ?1 \
+        "SELECT substr(invite_id, 1, 31) FROM invites WHERE (for_user_id = ?1 \
          OR (client_id IS NULL AND created_by = 'admin_page:' || ?1)) \
          AND consumed_at IS NULL AND voided_at IS NULL ORDER BY invite_id",
         user,
@@ -550,7 +554,7 @@ pub fn pending_invite_ids_created_by(
 ) -> Result<Vec<InviteId>, StoreError> {
     invite_ids(
         tx,
-        "SELECT invite_id FROM invites WHERE client_id IS NULL \
+        "SELECT substr(invite_id, 1, 31) FROM invites WHERE client_id IS NULL \
          AND created_by = 'admin_page:' || ?1 \
          AND consumed_at IS NULL AND voided_at IS NULL ORDER BY invite_id",
         user,

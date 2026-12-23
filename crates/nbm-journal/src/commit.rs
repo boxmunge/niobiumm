@@ -298,11 +298,12 @@ struct Built {
 
 /// Steps 2-4: the outbox rows, the op's effects, and the lines. An op's lines must follow
 /// every row staged before it, so an op whose commit can't take all of them stops here,
-/// before its effects, with [`Failure::Backlog`].
+/// before its effects, with [`Failure::Backlog`] (unless it is [`Order::MayPrecedeStaged`]).
 fn build_lines(
     ctx: &CommitCtx<'_>,
     tx: &Transaction,
     op: Option<&OpCommit<'_>>,
+    order: Order,
 ) -> Result<Built, Failure> {
     let batch = if is_finalise(op) {
         Batch {
@@ -312,7 +313,7 @@ fn build_lines(
     } else {
         read_staged(tx)?
     };
-    if batch.more && op.is_some() {
+    if batch.more && op.is_some() && order == Order::AfterEveryStaged {
         return Err(Failure::Backlog);
     }
     let mut accepted = Vec::new();
@@ -486,6 +487,40 @@ pub fn commit(
     store: &mut Store,
     op: Option<OpCommit<'_>>,
 ) -> Result<Head, NbmError> {
+    commit_ordered(ctx, store, op, Order::AfterEveryStaged)
+}
+
+/// [`commit`] for an op whose lines and store effects commute with every event `front` can
+/// stage (a key change: replay gives its line no store effect, and no staged event reads
+/// the realm's keys). Its commit takes at most one batch of staged rows ahead of its own
+/// lines and leaves the rest staged for the next flush, so rows staged while the op ran
+/// (`front` keeps staging during key generation) can never make it refuse.
+///
+/// # Errors
+/// As [`commit`], except that a large outbox never refuses the op.
+pub fn commit_commuting(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    op: OpCommit<'_>,
+) -> Result<Head, NbmError> {
+    commit_ordered(ctx, store, Some(op), Order::MayPrecedeStaged)
+}
+
+/// Where an op's lines go relative to the staged rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// After every staged row: a backlog is journaled first.
+    AfterEveryStaged,
+    /// After at most one batch; rows beyond it are journaled by the next flush.
+    MayPrecedeStaged,
+}
+
+fn commit_ordered(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    op: Option<OpCommit<'_>>,
+    order: Order,
+) -> Result<Head, NbmError> {
     if let Some(r) = ctx.journal.realm_id() {
         if r != ctx.realm_id {
             return Err(internal(
@@ -506,12 +541,12 @@ pub fn commit(
         .into());
     }
     for _ in 0..MAX_COMMITS {
-        match commit_once(ctx, store, op.as_ref())? {
+        match commit_once(ctx, store, op.as_ref(), order)? {
             Once::Done { head, more } if !more || op.is_some() => return Ok(head),
             Once::Done { .. } => {}
             Once::Backlog => {
                 refuse_drain_over_own_intent(ctx)?;
-                commit_once(ctx, store, None)?;
+                commit_once(ctx, store, None, order)?;
             }
         }
     }
@@ -554,6 +589,7 @@ fn commit_once(
     ctx: &mut CommitCtx<'_>,
     store: &mut Store,
     op: Option<&OpCommit<'_>>,
+    order: Order,
 ) -> Result<Once, NbmError> {
     check_open_intent(ctx, op)?;
     check_journal_extends_witness(ctx)?;
@@ -563,7 +599,7 @@ fn commit_once(
     let mut more = false;
     let committed = store.write_tx(|tx| {
         let run = check_store_not_behind(ctx, tx, op)
-            .and_then(|()| build_lines(ctx, tx, op))
+            .and_then(|()| build_lines(ctx, tx, op, order))
             .and_then(|b| {
                 more = b.more;
                 write_through(ctx, tx, op, b.lines, b.ids)

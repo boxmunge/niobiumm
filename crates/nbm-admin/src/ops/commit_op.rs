@@ -4,8 +4,8 @@
 use crate::fault_point;
 use crate::paths::Paths;
 use nbm_journal::{
-    commit, witness_intent_path, write_intent, Actor, CommitCtx, Event, IntentExtra, IntentRecord,
-    JournalFile, OpCommit,
+    commit, commit_commuting, witness_intent_path, write_intent, Actor, CommitCtx, Event,
+    IntentExtra, IntentRecord, JournalFile, OpCommit,
 };
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::{open_store, write_config, Head, OpenMode, RealmConfig, StoreError};
@@ -132,6 +132,19 @@ pub struct Commit<'a> {
 /// # Errors
 /// Anything the commit refuses; the intent then stays for start-up recovery.
 pub fn run(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmError> {
+    run_ordered(c, journal, false)
+}
+
+/// [`run`] for a key change, whose line commutes with every staged event: rows staged while
+/// it ran are left for the next flush instead of refusing it (`nbm_journal::commit_commuting`).
+///
+/// # Errors
+/// As [`run`].
+pub fn run_key_change(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmError> {
+    run_ordered(c, journal, true)
+}
+
+fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Result<(), NbmError> {
     let file_target = match (c.write_file, c.target) {
         (false, _) => None,
         (true, Some(t)) => Some(t),
@@ -215,7 +228,11 @@ pub fn run(c: Commit<'_>, journal: &mut JournalFile) -> Result<(), NbmError> {
         clock: c.clock,
         actor: c.who.journal_actor(),
     };
-    commit(&mut ctx, &mut store, Some(op)).map(drop)
+    if commuting {
+        commit_commuting(&mut ctx, &mut store, op).map(drop)
+    } else {
+        commit(&mut ctx, &mut store, Some(op)).map(drop)
+    }
 }
 
 /// An intent record with no lines yet: the op's first step with a visible effect has not

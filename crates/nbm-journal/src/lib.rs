@@ -28,7 +28,9 @@ mod tail;
 pub mod witness;
 
 pub use anchor::{reanchor, Anchor};
-pub use commit::{commit, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES};
+pub use commit::{
+    commit, commit_commuting, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES,
+};
 pub use error::JournalError;
 pub use export::{export_journal, Exported};
 pub use file::{JournalFile, Summary};

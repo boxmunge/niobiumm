@@ -83,8 +83,10 @@ pub(crate) async fn run(
     if !(change.due)(&current, now) {
         return Ok(None);
     }
-    // The op's line must follow every row staged before it, and the intent written next
-    // leaves no room for a flush in the commit: journal them first.
+    // The op's line follows every row staged before it starts: journal them first, as the
+    // intent written next leaves no room for a flush. Rows staged later, while the signer
+    // makes the keys, may follow the line instead (`run_key_change`), so they can't make
+    // the commit refuse.
     let (p, a2, drain_clock) = (paths.clone(), a.clone(), Arc::clone(&clock));
     let head = ctx
         .pool
@@ -228,7 +230,7 @@ impl Job {
             }
             bridge.run(reqs)
         };
-        commit_op::run(
+        commit_op::run_key_change(
             commit_op::Commit {
                 paths: &self.paths,
                 realm_id: id,

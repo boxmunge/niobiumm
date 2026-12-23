@@ -214,6 +214,7 @@ fn repeats_survive_a_stop_without_flush() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("a.jsonl");
     let mut log = AuditLog::open(path.clone(), Policy::DEFAULT, 100).unwrap();
+    log.held.gap = std::time::Duration::ZERO;
     for i in 0..5 {
         log.record(100 + i, &sig("u1", None)).unwrap();
     }
@@ -248,6 +249,7 @@ fn counts_survive_a_stop_while_every_file_is_full() {
         ..SMALL
     };
     let mut log = AuditLog::open(path.clone(), policy, 0).unwrap();
+    log.held.gap = std::time::Duration::ZERO;
     let mut at = 0;
     let mut signed = 0_u64;
     // Count lines every checkpoint fill the reserved files too.
@@ -307,4 +309,35 @@ fn a_full_window_table_fits_its_memory_share() {
     let bytes = slots + strings;
     // The signer's memory limit is 32 MiB; the table may use an eighth of it.
     assert!(bytes <= 4 * 1024 * 1024, "{bytes} bytes");
+}
+
+fn held_inode(path: &std::path::Path) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata(path.with_extension("held.json")).unwrap().ino()
+}
+
+/// Repeats of a key the held file already names are written to it at most every
+/// `WRITE_GAP`; a new key is written before its signature returns. A kill inside the gap
+/// loses only those repeats, never the key.
+#[test]
+fn held_counts_of_a_known_key_are_written_at_most_every_gap() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("a.jsonl");
+    let mut log = AuditLog::open(path.clone(), Policy::DEFAULT, 100).unwrap();
+    log.record(100, &sig("u1", None)).unwrap();
+    // The first repeat: its key is new to the file, which is written before it returns.
+    log.record(100, &sig("u1", None)).unwrap();
+    let first = held_inode(&path);
+    for _ in 0..200 {
+        log.record(100, &sig("u1", None)).unwrap();
+    }
+    assert_eq!(held_inode(&path), first, "rewritten on every repeat");
+    // Once the gap has passed, everything held is written.
+    std::thread::sleep(crate::audit_held::WRITE_GAP);
+    log.save_held().unwrap();
+    assert_ne!(held_inode(&path), first);
+    // A kill now loses nothing.
+    drop(log);
+    let log = AuditLog::open(path, Policy::DEFAULT, 200).unwrap();
+    assert_eq!(log.held.total(), 201);
 }

@@ -52,6 +52,7 @@ build() {
     --driver-opt "image=$BUILDKIT" --bootstrap >/dev/null || exit 1
   docker buildx build --builder "$builder" --platform "$platforms" \
     --build-arg "NBM_VERSION=$version" --build-arg "SOURCE_DATE_EPOCH=$epoch" \
+    --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
     --provenance=false --sbom=false \
     --output "type=oci,dest=$out,rewrite-timestamp=true" . || exit 1
 }

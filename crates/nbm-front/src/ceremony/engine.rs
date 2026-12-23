@@ -1,7 +1,8 @@
 //! The start and finish halves every WebAuthn ceremony shares (spec §5).
 //!
-//! A start is volume-limited per address, then inserted under the open-ceremony caps in one
-//! write. A finish is failure-limited per address; in one transaction it consumes the ceremony
+//! A start is volume-limited per address, then checked against the open-ceremony caps with
+//! reads alone and, if they allow it, inserted under them in one write. A start the caps refuse
+//! takes no write lock, and uses up its address's starts for the minute. A finish is failure-limited per address; in one transaction it consumes the ceremony
 //! row, takes a savepoint and runs the ceremony's own effects (verification included, on the
 //! blocking pool). A failure rolls back to the savepoint, so the row stays consumed while
 //! nothing else the effects did survives; the failure is then counted against the address.
@@ -130,17 +131,33 @@ pub async fn start(
         state: state_blob,
     };
     let caps = Caps::from(&eff);
-    match realm
+    let (cookie, ip_key) = (row.bound_cookie_hash, row.ip_key_hash);
+    let inserted = realm
         .store
-        .write(move |tx| ceremonies::insert(tx, &row, now, &caps))
-        .await
-    {
-        Ok(Inserted::Ok) => Ok(id),
-        Ok(Inserted::Capped { retry_after, limit }) => {
+        .write_unless(
+            move |tx| ceremonies::check(tx, &cookie, &ip_key, now, &caps),
+            move |tx| ceremonies::insert(tx, &row, now, &caps),
+        )
+        .await;
+    let inserted = match inserted {
+        Ok(Ok(i)) => i,
+        Ok(Err(capped)) => capped.into(),
+        Err(e) => return Err(StartError::Failed(e)),
+    };
+    match inserted {
+        Inserted::Ok => Ok(id),
+        Inserted::Capped { retry_after, limit } => {
+            // A start the caps refuse uses up the address's starts for this minute, so its
+            // next attempts are refused here without reaching the store.
+            let window = state.volume().ceremony_start.use_up(
+                &realm.realm_id,
+                &key,
+                now,
+                eff.ceremony_starts_per_ip_per_min,
+            );
             rate::throttled_by(realm, Some(limit));
-            Err(StartError::Throttled(retry_after))
+            Err(StartError::Throttled(retry_after.max(window)))
         }
-        Err(e) => Err(StartError::Failed(e)),
     }
 }
 
@@ -405,6 +422,9 @@ pub async fn finish<T: Send + 'static>(
     }
 }
 
+#[cfg(test)]
+#[path = "start_tests.rs"]
+mod start_tests;
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 pub(crate) mod tests;

@@ -976,8 +976,8 @@ Over a limit, the response is `429` with `Retry-After` and a plain page or JSON 
 
 | Bucket | Limit | Counted in | Settable |
 |---|---|---|---|
-| Ceremony starts, per IP key | 300/min | memory | `ceremony_starts_per_ip_per_min` |
-| Open ceremonies | 200 per IP key; 3 per pre-auth cookie; 20,000 per realm | the `ceremonies` table itself | `ceremonies_per_ip`, `ceremonies_per_realm`; the 3 per cookie is fixed |
+| Ceremony starts, per IP key | 300/min; a start an open-ceremony cap refuses uses up the rest of its IP key's minute | memory | `ceremony_starts_per_ip_per_min` |
+| Open ceremonies | 200 per IP key; 3 per pre-auth cookie; 20,000 per realm. A start is checked against them with reads first, so one they refuse never takes the store's write lock | the `ceremonies` table itself | `ceremonies_per_ip`, `ceremonies_per_realm`; the 3 per cookie is fixed |
 | Ceremony finish failures | 10 per 10 min per pre-auth cookie → that cookie blocked for 10 min (memory); 300 per 10 min per IP key → that IP key blocked for 10 min (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Invite start with an invalid token | 10 per 10 min per pre-auth cookie (memory); 300 per 10 min per IP key (store) | memory and store | the per-IP 300 is `failures_per_ip_per_10min`; the 10 per browser is fixed |
 | Authorize, per IP key | 600/min | memory | `authorize_per_ip_per_min` |

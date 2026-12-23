@@ -387,6 +387,13 @@ impl VolumeLimiter {
         }
     }
 
+    /// Uses up `key`'s remaining requests in the current window: it is throttled until the
+    /// window ends. Returns the seconds until then.
+    pub fn use_up(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> u64 {
+        self.table.raise_to(realm, &MemKey::of(key), now, limit);
+        until_window_end(now, self.window)
+    }
+
     #[cfg(test)]
     pub(crate) fn keys(&self, realm: &RealmId) -> usize {
         self.table.len(realm)

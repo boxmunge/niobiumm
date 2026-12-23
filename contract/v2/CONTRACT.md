@@ -1,12 +1,14 @@
 # niobiumm contract v2
 
-Status: Contract 2.3. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.4. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
 
 Contract 2.3: a clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind, a journal quota and a journal free-space floor, restore refinements, and a per-client count for `/revoke` (see "Changes in 2.3"). Schema and store changes: additive schema changes (the health warning codes, the `journal_quota_mib` limit key and the `journal.export` result members); store schema 4, migrated forward automatically when `admin` starts, with an older binary refusing the newer store as `store_too_new` without changing it; the journal and witness formats are unchanged. The image label and `health.contract` stay `2`.
+
+Contract 2.4: gate cookies hidden by quoting, enrolment cancel and replacement, `max_age` at completion, and client-authentication counters (see "Changes in 2.4"). It changes no schema, store or journal format; the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -71,6 +73,15 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing. While the realm's journal is held (free space low, over quota, or a full outbox), revoking a live access token revokes its whole refresh family instead, which RFC 7009 allows. `front` also drops a request body that, after a 2-second grace, arrives slower than 1 KiB/s on average.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 - §6.1: `restore.finalise` may take up to 30 seconds, as `export.snapshot` may, and the client timeout for it is 45 seconds. `restore.finalise` holds the instance configuration lock for its whole run, so `realm.apply`, `realm.tombstone`, realm creation and the finalise of other realms queue behind it; reads and other realms' member ops do not.
+
+## Changes in 2.4
+
+Contract 2.4 adds to 2.3 and removes no field or shape.
+
+- §5.1, §5.3, §7.1: `front` reads no gate cookie from a request in which a parser honouring double quotes (a quote opening anywhere or only at the start of a value, with or without backslash escapes) would still be inside a quoted value where a gate cookie's pair begins. The check, the callback and gate sign-out answer such a request with a `400` page (`data-page="gate-cookie-unreadable"`) asking the member to clear the site's cookies; nothing is started or written. Quoting that opens only after every gate pair no longer hides a gate cookie. A stripper's duty under vector 9 is unchanged.
+- §4.3: the enrolment page's Cancel is a `POST` from the page, checked against `Origin` and the page's transaction; a cross-site request cannot cancel a sign-up. An `/authorize` without `enrolment`, in a browser whose pending transaction carries a live enrolment, sends the browser (`303`) back to the enrolment page, where the sign-up can be finished or cancelled, instead of replacing it. An `/authorize` answered with an error leaves the enrolment token usable.
+- §4.3: a session authenticated in a later second than the pending transaction began satisfies it, `max_age` included, however long the browser takes to continue; `max_age=0` is judged as `prompt=login`.
+- §4.4, §4.7, §4.10: the client-authentication failure counters, per client and per address, never refuse a request whose secret verifies, and the per-client request volume counts only such requests.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

@@ -5,7 +5,7 @@
 use crate::chain::ChainState;
 use crate::error::JournalError;
 use crate::fault_point;
-use crate::file::JournalFile;
+use crate::file::{JournalFile, MAX_LINE_BYTES};
 use crate::intent::{read_intent, remove_intent, write_intent, IntentRecord};
 use crate::line::{Actor, Event, JournalLine, Origin};
 use crate::staged::{Refusal, StagedEvent, MAX_STAGED_BYTES};
@@ -19,8 +19,18 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-/// Spec §4.3 step 2: outbox rows read per commit.
-pub const OUTBOX_BATCH: usize = 10_000;
+/// Spec §4.3 step 2: the most outbox rows one commit reads. A larger outbox is journaled
+/// in several commits, so what one commit holds in memory (its lines and its intent record)
+/// stays small whatever `front` has staged.
+pub const OUTBOX_BATCH: usize = 256;
+
+/// The most staged bytes one commit reads: a commit stops before the row that would pass
+/// this (it always takes at least one row).
+pub const OUTBOX_BATCH_BYTES: usize = 256 * 1024;
+
+/// The most commits one call runs. Reaching it means rows are staged faster than they can be
+/// journaled; the call fails loudly instead of holding the realm lock indefinitely.
+const MAX_COMMITS: usize = 4096;
 
 /// The intent's `op` for a plain flush; `front` reads it to tell a flush from other ops.
 const FLUSH: &str = nbm_store::witness::FLUSH_INTENT_OP;
@@ -142,6 +152,11 @@ impl Builder {
             details,
         )
         .ok_or_else(|| fail("seq overflows".into()))?;
+        // Never write a line any reader would refuse.
+        let len = line.to_line_bytes().len().saturating_sub(1);
+        if u64::try_from(len).map_or(true, |n| n > MAX_LINE_BYTES) {
+            return Err(fail(format!("it is {len} bytes, over {MAX_LINE_BYTES}")));
+        }
         self.state.accept(&line).map_err(fail)?;
         self.lines.push(line);
         Ok(())
@@ -216,15 +231,22 @@ fn check_journal_extends_witness(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
 /// One outbox row: its `staging_id` and the parsed event or the refusal.
 type StagedRow = (i64, Result<StagedEvent, Refusal>);
 
-/// Spec §4.3 step 2: up to `OUTBOX_BATCH` rows in staging order. A row over
-/// `MAX_STAGED_BYTES`, or not text or blob, is refused without loading its bytes.
-fn read_staged(tx: &Transaction) -> Result<Vec<StagedRow>, StoreError> {
+/// One commit's share of the outbox, and whether rows remain after it.
+struct Batch {
+    rows: Vec<StagedRow>,
+    more: bool,
+}
+
+/// Spec §4.3 step 2: rows in staging order, at most `OUTBOX_BATCH` of them and at most
+/// `OUTBOX_BATCH_BYTES` (always at least one). A row over `MAX_STAGED_BYTES`, or not text
+/// or blob, is refused without loading its bytes.
+fn read_staged(tx: &Transaction) -> Result<Batch, StoreError> {
     let sq = |e| StoreError::Sqlite {
         path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
         source: e,
     };
-    let limit =
-        i64::try_from(OUTBOX_BATCH).map_err(|_| StoreError::Tampered("batch size".into()))?;
+    let limit = i64::try_from(OUTBOX_BATCH.saturating_add(1))
+        .map_err(|_| StoreError::Tampered("batch size".into()))?;
     let max =
         i64::try_from(MAX_STAGED_BYTES).map_err(|_| StoreError::Tampered("row limit".into()))?;
     let mut stmt = tx
@@ -235,36 +257,68 @@ fn read_staged(tx: &Transaction) -> Result<Vec<StagedRow>, StoreError> {
              FROM journal_outbox ORDER BY staging_id LIMIT ?1",
         )
         .map_err(sq)?;
-    let rows = stmt
-        .query_map(rusqlite::params![limit, max], |r| {
-            let id: i64 = r.get(0)?;
-            let typed: bool = r.get(2)?;
-            let parsed = match r.get_ref(1)? {
-                ValueRef::Text(b) | ValueRef::Blob(b) => StagedEvent::parse(b),
-                _ if typed => Err(Refusal::TooLarge),
-                _ => Err(Refusal::BadJson),
-            };
-            Ok((id, parsed))
-        })
-        .map_err(sq)?;
-    rows.map(|r| r.map_err(sq)).collect()
+    let mut query = stmt.query(rusqlite::params![limit, max]).map_err(sq)?;
+    let mut batch = Batch {
+        rows: Vec::new(),
+        more: false,
+    };
+    let mut bytes = 0_usize;
+    while let Some(r) = query.next().map_err(sq)? {
+        let id: i64 = r.get(0).map_err(sq)?;
+        let typed: bool = r.get(2).map_err(sq)?;
+        let value = r.get_ref(1).map_err(sq)?;
+        let size = match value {
+            ValueRef::Text(b) | ValueRef::Blob(b) => b.len(),
+            _ => 0,
+        };
+        let full = batch.rows.len() >= OUTBOX_BATCH
+            || (!batch.rows.is_empty() && bytes.saturating_add(size) > OUTBOX_BATCH_BYTES);
+        if full {
+            batch.more = true;
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        let parsed = match value {
+            ValueRef::Text(b) | ValueRef::Blob(b) => StagedEvent::parse(b),
+            _ if typed => Err(Refusal::TooLarge),
+            _ => Err(Refusal::BadJson),
+        };
+        batch.rows.push((id, parsed));
+    }
+    Ok(batch)
 }
 
-/// Steps 2-4: the outbox rows, the op's effects, and the lines.
+/// What one commit journals: its lines, the outbox rows it consumes, and whether more
+/// rows were staged than it took.
+struct Built {
+    lines: Vec<JournalLine>,
+    ids: Vec<i64>,
+    more: bool,
+}
+
+/// Steps 2-4: the outbox rows, the op's effects, and the lines. An op's lines must follow
+/// every row staged before it, so an op whose commit can't take all of them stops here,
+/// before its effects, with [`Failure::Backlog`].
 fn build_lines(
     ctx: &CommitCtx<'_>,
     tx: &Transaction,
     op: Option<&OpCommit<'_>>,
-) -> Result<(Vec<JournalLine>, Vec<i64>), Failure> {
-    let rows = if is_finalise(op) {
-        Vec::new()
+) -> Result<Built, Failure> {
+    let batch = if is_finalise(op) {
+        Batch {
+            rows: Vec::new(),
+            more: false,
+        }
     } else {
         read_staged(tx)?
     };
+    if batch.more && op.is_some() {
+        return Err(Failure::Backlog);
+    }
     let mut accepted = Vec::new();
     let mut reasons: BTreeMap<&'static str, u64> = BTreeMap::new();
-    let mut ids = Vec::with_capacity(rows.len());
-    for (id, parsed) in rows {
+    let mut ids = Vec::with_capacity(batch.rows.len());
+    for (id, parsed) in batch.rows {
         ids.push(id);
         match parsed {
             Ok(e) => accepted.push(e),
@@ -318,13 +372,19 @@ fn build_lines(
         })?;
         b.push(Origin::Admin, event, subject, b.actor.clone(), details)?;
     }
-    Ok((b.lines, ids))
+    Ok(Built {
+        lines: b.lines,
+        ids,
+        more: batch.more,
+    })
 }
 
 /// A failure inside the store transaction: a store error, or anything else.
 enum Failure {
     Store(StoreError),
     Other(NbmError),
+    /// An op found more staged rows than one commit takes; nothing was written.
+    Backlog,
 }
 
 impl From<StoreError> for Failure {
@@ -383,9 +443,18 @@ fn write_through(
         write_intent(ctx.witness_dir, ctx.realm_id, &intent)
             .map_err(|e| io_failed(&intent_path, &e))?;
     }
-    ctx.journal
-        .append(&intent.lines)
-        .map_err(|e| io_failed(ctx.journal.path(), &e))?;
+    if let Err(e) = ctx.journal.append(&intent.lines) {
+        let err = io_failed(ctx.journal.path(), &e);
+        // Nothing reached the journal and nothing outside the store happened: the store
+        // transaction rolls back, so the intent has nothing left to recover and goes too,
+        // and a retry can run at once.
+        let effects_outside = op.and_then(|o| o.after_intent).is_some() || is_finalise(op);
+        if !ctx.journal.is_poisoned() && !effects_outside {
+            remove_intent(ctx.witness_dir, ctx.realm_id)
+                .map_err(|re| io_failed(&intent_path, &re))?;
+        }
+        return Err(err.into());
+    }
     fault_point!("commit.appended");
     intent.step = "appended".into();
     write_intent(ctx.witness_dir, ctx.realm_id, &intent)
@@ -396,15 +465,22 @@ fn write_through(
     Ok((head, Some(intent)))
 }
 
-/// Runs one journal commit (spec §4.3 steps 1-9) and returns the new head.
+/// Runs the journal commit (spec §4.3 steps 1-9) and returns the new head.
+///
+/// The outbox is journaled in bounded commits ([`OUTBOX_BATCH`], [`OUTBOX_BATCH_BYTES`]).
+/// A plain flush (`op` `None`) commits until the outbox is empty. An op's own commit runs
+/// once every row staged before it has been journaled, so its lines always come after them:
+/// while more than one batch is staged it first runs plain flush commits.
 ///
 /// The caller holds the realm's op lock; `ctx.journal` holds the journal's `flock`. If
-/// anything fails after the intent is written, the intent stays for start-up recovery and
+/// anything fails after an intent is written, the intent stays for start-up recovery and
 /// every later commit refuses until it has run.
 ///
 /// # Errors
 /// An open intent from another op; a store failure (step 1's schema re-check included); an
-/// invalid admin line; any journal, intent or witness I/O error.
+/// invalid admin line; any journal, intent or witness I/O error; an outbox that keeps
+/// refilling for `MAX_COMMITS` commits; an op that wrote its own intent before the commit
+/// while more than one batch is staged (drain first with a plain flush).
 pub fn commit(
     ctx: &mut CommitCtx<'_>,
     store: &mut Store,
@@ -429,14 +505,69 @@ pub fn commit(
         }
         .into());
     }
-    check_open_intent(ctx, op.as_ref())?;
+    for _ in 0..MAX_COMMITS {
+        match commit_once(ctx, store, op.as_ref())? {
+            Once::Done { head, more } if !more || op.is_some() => return Ok(head),
+            Once::Done { .. } => {}
+            Once::Backlog => {
+                refuse_drain_over_own_intent(ctx)?;
+                commit_once(ctx, store, None)?;
+            }
+        }
+    }
+    Err(internal(
+        format!(
+            "the outbox of {} still held staged events after {MAX_COMMITS} journal commits",
+            ctx.realm_id
+        ),
+        "Check health for the realm; front is staging events faster than admin can journal them. Retry once it settles.",
+    ))
+}
+
+/// An op that wrote its own intent (no lines yet) before the commit can't be preceded by a
+/// plain flush, which needs the intent file for its own record.
+fn refuse_drain_over_own_intent(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
+    if read_intent(ctx.witness_dir, ctx.realm_id)?.is_none() {
+        return Ok(());
+    }
+    Err(internal(
+        format!(
+            "more than one batch of staged events is waiting in {}; they must be journaled before this op's intent is written",
+            ctx.realm_id
+        ),
+        "Retry: the next flush journals them first.",
+    ))
+}
+
+/// What one commit did.
+enum Once {
+    Done {
+        head: Head,
+        more: bool,
+    },
+    /// An op found more staged rows than one commit takes; nothing was written.
+    Backlog,
+}
+
+/// One bounded commit.
+fn commit_once(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    op: Option<&OpCommit<'_>>,
+) -> Result<Once, NbmError> {
+    check_open_intent(ctx, op)?;
     check_journal_extends_witness(ctx)?;
 
     let mut failure = None;
+    let mut backlog = false;
+    let mut more = false;
     let committed = store.write_tx(|tx| {
-        let run = check_store_not_behind(ctx, tx, op.as_ref())
-            .and_then(|()| build_lines(ctx, tx, op.as_ref()))
-            .and_then(|(lines, ids)| write_through(ctx, tx, op.as_ref(), lines, ids));
+        let run = check_store_not_behind(ctx, tx, op)
+            .and_then(|()| build_lines(ctx, tx, op))
+            .and_then(|b| {
+                more = b.more;
+                write_through(ctx, tx, op, b.lines, b.ids)
+            });
         run.map_err(|f| match f {
             Failure::Store(e) => e,
             Failure::Other(e) => {
@@ -444,15 +575,22 @@ pub fn commit(
                 // Any error rolls the transaction back; the real one is in `failure`.
                 StoreError::Migration("journal commit aborted".into())
             }
+            Failure::Backlog => {
+                backlog = true;
+                StoreError::Migration("journal commit deferred".into())
+            }
         })
     });
+    if backlog {
+        return Ok(Once::Backlog);
+    }
     let (head, intent) = match (committed, failure) {
         (_, Some(e)) => return Err(e),
         (Err(e), None) => return Err(e.into()),
         (Ok(v), None) => v,
     };
     let Some(mut intent) = intent else {
-        return Ok(head);
+        return Ok(Once::Done { head, more });
     };
     fault_point!("commit.store_committed");
     let intent_path = witness_intent_path(ctx.witness_dir, ctx.realm_id);
@@ -461,7 +599,7 @@ pub fn commit(
         .map_err(|e| io_failed(&intent_path, &e))?;
     write_head(ctx.witness_dir, ctx.realm_id, head).map_err(|e| io_failed(ctx.witness_dir, &e))?;
     fault_point!("commit.witness_written");
-    if is_finalise(op.as_ref()) {
+    if is_finalise(op) {
         // Finalise's tail (generation, registry) runs next and removes the intent itself.
         intent.step = "witness_written".into();
         write_intent(ctx.witness_dir, ctx.realm_id, &intent)
@@ -469,5 +607,5 @@ pub fn commit(
     } else {
         remove_intent(ctx.witness_dir, ctx.realm_id).map_err(|e| io_failed(&intent_path, &e))?;
     }
-    Ok(head)
+    Ok(Once::Done { head, more })
 }

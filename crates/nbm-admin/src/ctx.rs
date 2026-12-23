@@ -117,7 +117,7 @@ impl SignerHandle {
 }
 
 enum Table {
-    Open(InstanceJournal),
+    Open(Box<InstanceJournal>),
     /// `instance.jsonl` was written by a newer version; the realm set comes from the
     /// registry and every realm is `journal_too_new` (contract §9.1).
     TooNew(BTreeMap<RealmId, RealmEntry>),
@@ -206,7 +206,7 @@ impl RealmTable {
             InstanceJournal::create(&path)
         };
         let table = match opened {
-            Ok(j) => Table::Open(j),
+            Ok(j) => Table::Open(Box::new(j)),
             Err(JournalError::TooNew { .. }) => {
                 let reg = nbm_store::read_registry(&paths.config_dir())?;
                 Table::TooNew(
@@ -344,8 +344,10 @@ impl RealmTable {
 }
 
 pub struct Ctx {
-    /// Held by every `realm.apply` before its realm lock: slugs and gate hosts are shared
-    /// between realms, so changes to them run one at a time.
+    /// Held, before the realm lock, only by what changes state shared between realms (slugs,
+    /// gate hosts, the realm set, the registry): `realm.apply`, `realm.tombstone`,
+    /// `restore.finalise`, recovery and start-up migration. Every other op takes only its
+    /// realm's lock, so one realm's slow work never delays another realm's ops.
     pub config_lock: AsyncMutex<()>,
     pub paths: Paths,
     pub signer: SignerHandle,

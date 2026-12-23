@@ -426,7 +426,7 @@ Every revocation (disabling or reinviting a member included) also moves the jour
 
 **The journal commit** is the only way a line enters a realm journal. `admin` runs it, holding the realm's op lock and an exclusive `flock` on the journal file, both for a plain flush and inside every journaled admin op (§10):
 1. `BEGIN IMMEDIATE` on the store, then re-check `schema_version` (§2.2). `front`'s writes now wait.
-2. Read up to 10,000 outbox rows in `staging_id` order. Parse each as untrusted JSON of at most 4 KiB: the event must be in `front`'s allowed list, its subject must match that event's field schema exactly, and every id must be well-formed. An accepted row becomes a `front`-origin line. A refused row is counted, with a short reason.
+2. Read outbox rows in `staging_id` order: at most 256 rows and 256 KiB per commit, so one commit's memory stays small. A larger outbox is journaled in several commits. A plain flush commits until the outbox is empty. An admin op first flushes until what is left fits one commit, so its own lines always follow every row staged before it. Parse each as untrusted JSON of at most 4 KiB: the event must be in `front`'s allowed list, its subject must match that event's field schema exactly, and every id must be well-formed. An accepted row becomes a `front`-origin line. A refused row is counted, with a short reason.
 3. For an admin op, make the op's store changes in this transaction.
 4. Build every line in memory, in this order: the accepted `front` lines; one `journal.refused {count, reasons}` if anything was refused; then the op's own `admin`-origin lines. Number them on from the journal's own head, which `admin` reads from the file and caches (**never** from the store). Stamp `at` and `origin`, and chain the hashes.
 5. Write the intent record (§10), holding the head before this commit, the exact lines, and the consumed `staging_id` values.
@@ -436,6 +436,8 @@ Every revocation (disabling or reinviting a member included) also moves the jour
 9. Remove the intent record.
 
 `admin` never re-reads its own lines from the store.
+
+**Journal quota.** Each realm journal has a quota (1 GiB). Past it, `admin` keeps `witness/<realm_id>.journal-full`, and while that marker exists `front` refuses changes that grant access. `front` also refuses them while the realm's outbox holds 2,048 rows or more. Changes that remove access are always staged, and `admin` journals every staged row and every op whatever the journal's size, so `member.disable` and the other revocations always work. Health warns from three quarters of the quota.
 
 **Refused staged events** are discarded (deleted in step 7), recorded by the `admin`-origin `journal.refused` entry, and reported in `health` as the realm warning `journal_refused`. They **never** take the realm offline.
 

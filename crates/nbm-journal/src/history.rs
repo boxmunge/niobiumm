@@ -75,7 +75,7 @@ fn verify(
             offset,
         });
     }
-    Ok((first, s.state.head))
+    Ok((first, s.verified.state.head))
 }
 
 /// The superseded file `first` links to and the head that file must end at; `None` when

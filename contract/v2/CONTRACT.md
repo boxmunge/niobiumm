@@ -6,7 +6,7 @@ Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It chang
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
 
-Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind (see "Changes in 2.3"). No schema changes; the image label and `health.contract` stay `2`.
+Contract 2.3: an additive clarification of the cookie-strip vector 9 and the text rule, and changes to what revocation, rotation and enrolment leave behind (see "Changes in 2.3"). Additive schema changes only (two new health warning codes); the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -49,7 +49,7 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 
 ## Changes in 2.3
 
-Contract 2.3 changes no schema and no result shape. The `niobiumm.contract` image label and `health.contract` stay `2`.
+Contract 2.3 is additive. No shape is removed or changed, and the `niobiumm.contract` image label and `health.contract` stay `2`.
 
 - §7.1 vector 9 has one outcome. A stripper tokenises the `Cookie` header exactly as `front` does: it splits on every `;` whatever quoting surrounds it, trims, takes the name as the text before the first `=`, and removes every pair whose name is a gate cookie name. `a="x;__Host-bm-gate=y"` therefore reaches the app as `a="x`. Before 2.3 the row also allowed passing that line through unchanged, which would let a gate cookie hidden inside a quoted value reach the app. `front` for its part reads no gate cookie from a `Cookie` header in which a double-quoted region spans a `;`.
 - The text rule (§6.5) applies to: the realm's `display_name`; a member's display name at invite or enrolment sign-up; passkey names; `name_hint` on `invite.create`, on the admin page's invite form and on `/enrol`; and the brand's `logo.alt` and text slots (§6.21). It also refuses bidirectional embeddings, overrides and isolates (U+202A to U+202E, U+2066 to U+2069), U+200B, U+2060 to U+2064, U+FEFF, U+2028, U+2029 and U+FFF9 to U+FFFB, in addition to control characters. Zero-width joiners and non-joiners are still allowed.
@@ -59,6 +59,7 @@ Contract 2.3 changes no schema and no result shape. The `niobiumm.contract` imag
 - §6.5: an apply that leaves an existing client with no `redirect_uris` (gate-only) removes its secret and revokes its refresh families, journaled as a detection-only `client.secret_rotated` entry and one `family.revoked` entry per family. A client with no `redirect_uris` never authenticates at `/token`, `/revoke` or `/enrol`. An apply that removes a client, or removes a client's `enrolment`, voids that client's outstanding enrolments; giving it `enrolment` again revives none of them.
 - §6.10: `revoke_previous: true` also voids every outstanding enrolment the client created.
 - §6.15: `retire_previous_now: true` also retires any key still `retiring` from an earlier rotation, and deletes its private key, so only the two new keys remain in JWKS.
+- §2.3, §6.16: a realm journal has a quota. `witness/<realm_id>.journal-full` exists while the journal is over it, and the realm warnings `journal_near_quota` and `journal_over_quota` report it. While it is over, `front` refuses changes that grant access; it never refuses one that removes access, and no admin-socket op is refused for it.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
@@ -149,7 +150,7 @@ Paths are inside the containers. The control plane chooses the host paths and se
 | `/var/lib/niobiumm/data` | rw | | rw | `realms/<realm_id>.sqlite` (with `-wal` and `-shm`), one file per realm: members, passkeys, role assignments, invites, sessions, tokens, audit. Also `outbox-pending/<realm_id>`, the empty marker files `front` touches to ask `admin` to flush the journal. | **Only** through `export.snapshot`. A raw copy of a live file is not a backup. |
 | `/var/lib/niobiumm/config` | ro | | rw | `registry.json` (the derived slug and gate-host index) and `<realm_id>.json`: the realm's configuration. It holds the realm settings (the brand included), roles, clients, secret hashes, redirect URIs, gate routes and public keys. Also `assets/<realm_id>/<sha256>`, the brand image files stored by `asset.put` (§6.22). Only `admin` writes any of it. | **Never.** The configuration is derived: `restore.finalise` rebuilds it from the journal's `realm.applied` entries (§9.3). Brand images are not in the journal; the control plane keeps their source files and puts them again after a rebuild (§6.22). |
 | `/var/lib/niobiumm/journal` | | | rw | `instance.jsonl`, plus `<realm_id>.jsonl` per realm. `admin` is the only writer. | Its own off-box stream, through `journal.export`. Never restored together with realm data. |
-| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one) | **Never.** |
+| `/var/lib/niobiumm/witness` | ro | | rw | `<realm_id>.gen` (the data generation), `<realm_id>.head` (the journal's last `seq` and `hash` as `admin` last wrote them), and `<realm_id>.intent` (`admin`'s record of an operation in progress, present only during one), and `<realm_id>.journal-full` (empty, present while the realm journal is over its quota, §6.16) | **Never.** |
 | `/var/lib/niobiumm/keys` | | rw | | Private signing keys | **Never.** A restore always replaces keys (§9). |
 | `/var/lib/niobiumm/export` | | | rw | Output of `export.snapshot`, `journal.export` and `audit.export` | The control plane collects files from here and deletes them. |
 | `/run/niobiumm/signer` | ro | rw | ro | `signer.sock` (mode 0660, group 64100; signer is a member through supplementary group 64100). `front` and `admin` mount it read-only, so they can connect but can't replace the socket. `admin` also checks, with `SO_PEERCRED`, that the socket it connected to belongs to uid 64102. | n/a |
@@ -918,6 +919,8 @@ Journaled as a detection-only `keys.rotated` entry.
   - `signer_throttled`;
   - `no_signable_admin`: the realm has no active realm admin with a passkey (§6.6);
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
+  - `journal_near_quota`: the realm journal holds three quarters or more of its quota (1 GiB);
+  - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work.
 
   The list may be empty. Unknown codes are a contract change.
 - The top-level `warnings` list carries instance-level conditions with the same shape. Today that is only `unknown_store`, which names the file but belongs to no realm. It may be empty.

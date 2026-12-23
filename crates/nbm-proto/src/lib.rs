@@ -4,5 +4,5 @@
 mod client;
 mod signer;
 
-pub use client::{CallError, SignerClient, IDLE_CLOSE, STOP_GRACE};
+pub use client::{CallError, SignerClient, IDLE_CLOSE, SIGNER_FRONT_CONNECTIONS, STOP_GRACE};
 pub use signer::{SignerCode, SignerRequest, SignerResponse, TokenKind};

@@ -7,12 +7,14 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
+use crate::audit_held::Held;
+
 /// How long one count window runs; its first signature is written in full.
 pub const COUNT_WINDOW_SECS: i64 = 3_600;
 /// Longest a count is held in memory before its line is written.
 pub const CHECKPOINT_SECS: i64 = 600;
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CountKey {
     pub realm_id: String,
     pub kind: &'static str,
@@ -91,12 +93,27 @@ impl Counts {
         )
     }
 
-    /// Marks `key`'s line written: its counts start again from zero.
-    pub fn written(&mut self, key: &CountKey) {
-        if let Some(t) = self.open.get_mut(key) {
-            t.count = 0;
+    /// Marks `key`'s line written: its counts start again from zero. Returns how many it
+    /// covered.
+    pub fn written(&mut self, key: &CountKey) -> u64 {
+        self.open.get_mut(key).map_or(0, |t| {
             t.first_at = None;
-        }
+            std::mem::take(&mut t.count)
+        })
+    }
+
+    /// Takes over counts a previous run left unwritten, as a window that is already over, so
+    /// its line is written at the next sweep.
+    pub fn restore(&mut self, key: CountKey, h: Held, now: i64) {
+        self.open.insert(
+            key,
+            Tally {
+                opened_at: now.saturating_sub(COUNT_WINDOW_SECS),
+                first_at: Some(h.first_at),
+                last_at: h.last_at,
+                count: h.count,
+            },
+        );
     }
 
     /// Forgets every window that is over and has nothing unwritten (every such window when

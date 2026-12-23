@@ -21,6 +21,10 @@ pub const IDLE_CLOSE: Duration = Duration::from_secs(30);
 /// inside the 10 s. A 5 s grace would reach 10 s and race the SIGKILL.
 pub const STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// Most connections the signer keeps open at once for front; a further one is answered
+/// `throttled`. Front keeps its own use below this.
+pub const SIGNER_FRONT_CONNECTIONS: usize = 64;
+
 /// A response line longer than this is an error, never truncated.
 const MAX_LINE: u64 = 64 * 1024;
 const CONNECT_WINDOW: Duration = Duration::from_secs(30);

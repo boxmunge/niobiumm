@@ -11,7 +11,7 @@ use crate::rate::VolumeLimiters;
 use crate::rate_browser::BrowserFailures;
 use crate::rate_table::KeyBudget;
 use crate::FrontConfig;
-use nbm_proto::SignerClient;
+use nbm_proto::{SignerClient, SIGNER_FRONT_CONNECTIONS};
 use nbm_store::Pool;
 use nbm_types::paths::Paths;
 use nbm_types::{Clock, ErrorCode, NbmError};
@@ -20,6 +20,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 
 /// Where the signer listens and the uid it must run as.
 #[derive(Debug, Clone)]
@@ -40,23 +42,72 @@ const _: () = assert!(
         < crate::http::serve::HANDLER_TIMEOUT.as_secs()
 );
 
-impl SignerLink {
-    /// A new connection to the signer for a request, refused unless the socket belongs to
-    /// `uid`. Waits up to [`SIGNER_CONNECT_WINDOW`] for the signer; each call is bounded by
-    /// [`SIGNER_CALL_TIMEOUT`].
-    ///
-    /// # Errors
-    /// The signer is unreachable or the socket belongs to another uid.
-    pub async fn connect(&self) -> Result<SignerClient, NbmError> {
-        SignerClient::connect_with_timeouts(
-            &self.sock,
-            self.uid,
-            SIGNER_CONNECT_WINDOW,
-            SIGNER_CALL_TIMEOUT,
-        )
-        .await
+/// Request connections to the signer open at once. The signer refuses front connections
+/// beyond its share; the rest of that share is left for the health watcher and the probes.
+pub const SIGNER_SLOTS: usize = SIGNER_FRONT_CONNECTIONS - 8;
+const _: () = assert!(SIGNER_SLOTS > 0 && SIGNER_SLOTS < SIGNER_FRONT_CONNECTIONS);
+static SIGNER_SLOT: Semaphore = Semaphore::const_new(SIGNER_SLOTS);
+
+/// A request's connection to the signer, holding one of the [`SIGNER_SLOTS`] until dropped.
+pub struct SignerConn {
+    client: SignerClient,
+    _slot: SemaphorePermit<'static>,
+}
+
+impl std::ops::Deref for SignerConn {
+    type Target = SignerClient;
+    fn deref(&self) -> &SignerClient {
+        &self.client
     }
 }
+
+impl std::ops::DerefMut for SignerConn {
+    fn deref_mut(&mut self) -> &mut SignerClient {
+        &mut self.client
+    }
+}
+
+impl SignerLink {
+    /// A new connection to the signer for a request, refused unless the socket belongs to
+    /// `uid`. Waits for a free slot and then for the signer, both within
+    /// [`SIGNER_CONNECT_WINDOW`]; each call is bounded by [`SIGNER_CALL_TIMEOUT`].
+    ///
+    /// # Errors
+    /// No slot frees within the window, the signer is unreachable, or the socket belongs to
+    /// another uid.
+    pub async fn connect(&self) -> Result<SignerConn, NbmError> {
+        let start = Instant::now();
+        let slot = match tokio::time::timeout(SIGNER_CONNECT_WINDOW, SIGNER_SLOT.acquire()).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) | Err(_) => {
+                return Err(NbmError::new(
+                    ErrorCode::Internal,
+                    None,
+                    format!(
+                        "all {SIGNER_SLOTS} signer connections stayed busy for {}s",
+                        SIGNER_CONNECT_WINDOW.as_secs()
+                    ),
+                    "the signer is slow to answer; check its health and load",
+                ))
+            }
+        };
+        let client = SignerClient::connect_with_timeouts(
+            &self.sock,
+            self.uid,
+            SIGNER_CONNECT_WINDOW.saturating_sub(start.elapsed()),
+            SIGNER_CALL_TIMEOUT,
+        )
+        .await?;
+        Ok(SignerConn {
+            client,
+            _slot: slot,
+        })
+    }
+}
+
+#[cfg(test)]
+#[path = "state_signer_tests.rs"]
+mod signer_tests;
 
 struct Inner {
     paths: Paths,

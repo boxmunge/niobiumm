@@ -1,8 +1,72 @@
 //! Token-bucket rate limits (spec §2.4): 20/s per (realm, aud) with burst 100,
-//! 200/s per realm, and the "throttled" health flag.
+//! 200/s per realm, and the "throttled" health flag. Also the bound on open connections per
+//! caller, which with [`MAX_LINE`] bounds what connections can hold in memory.
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use nbm_types::RealmId;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Longest request line the signer reads.
+pub const MAX_LINE: usize = 64 * 1024;
+/// Most connections open at once from front, from admin, and from the signer's own uid (its
+/// health check). Each caller has its own share, so one can't crowd out another.
+pub const FRONT_CONNECTIONS: usize = nbm_proto::SIGNER_FRONT_CONNECTIONS;
+pub const ADMIN_CONNECTIONS: usize = 16;
+pub const OWN_CONNECTIONS: usize = 4;
+/// What one connection may hold at most: a request line and its read buffer.
+const PER_CONNECTION: usize = MAX_LINE + 8 * 1024;
+// Every connection at its largest stays well inside the signer's 32 MiB.
+const _: () = assert!(
+    (FRONT_CONNECTIONS + ADMIN_CONNECTIONS + OWN_CONNECTIONS) * PER_CONNECTION <= 8 * 1024 * 1024
+);
+
+/// Which share of the connections a caller uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Front,
+    Admin,
+    Own,
+}
+
+/// The open-connection shares.
+pub struct Connections {
+    front: Arc<Semaphore>,
+    admin: Arc<Semaphore>,
+    own: Arc<Semaphore>,
+}
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self {
+            front: Arc::new(Semaphore::new(FRONT_CONNECTIONS)),
+            admin: Arc::new(Semaphore::new(ADMIN_CONNECTIONS)),
+            own: Arc::new(Semaphore::new(OWN_CONNECTIONS)),
+        }
+    }
+}
+
+impl Connections {
+    /// A place for one more connection in `share`, held until the permit drops; `None` when
+    /// the share is in use.
+    pub fn admit(&self, share: Share) -> Option<OwnedSemaphorePermit> {
+        let s = match share {
+            Share::Front => &self.front,
+            Share::Admin => &self.admin,
+            Share::Own => &self.own,
+        };
+        s.clone().try_acquire_owned().ok()
+    }
+
+    /// The most connections `share` may have open.
+    pub const fn most(share: Share) -> usize {
+        match share {
+            Share::Front => FRONT_CONNECTIONS,
+            Share::Admin => ADMIN_CONNECTIONS,
+            Share::Own => OWN_CONNECTIONS,
+        }
+    }
+}
 
 const AUD_RATE: u64 = 20;
 const AUD_BURST: u64 = 100;

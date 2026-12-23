@@ -84,9 +84,11 @@ pub(crate) fn check_store_place(path: &Path) -> Result<(), StoreError> {
         return Err(refused(
             path,
             format!(
-                "is owned by user {}, not by admin's user {}; a store must have the data directory's owner",
+                "is owned by user {}, not by admin's user {}; a store must have the data directory's owner (chown {} {})",
                 m.uid(),
-                euid()
+                euid(),
+                euid(),
+                path.display()
             ),
         ));
     }

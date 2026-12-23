@@ -160,7 +160,11 @@ async fn run(
         &g.gid,
         sid,
     );
-    match mint::sign_both(state, realm, id, at).await {
+    let (family_id, gid) = (g.family_id, g.gid);
+    let cleanup = move |realm: RealmCtx, e| async move {
+        undo(&realm, old, new, family_id, gid, now, e).await
+    };
+    match mint::sign_both_or_clean_up(state, realm, id, at, cleanup).await {
         Ok(Minted {
             id_token,
             access_token,
@@ -171,9 +175,7 @@ async fn run(
                 "id_token": id_token, "refresh_token": token, "scope": g.scope,
             }),
         )),
-        Err(e) => Err(down(
-            undo(realm, old, new, g.family_id, g.gid, now, e).await,
-        )),
+        Err(e) => Err(down(e)),
     }
 }
 

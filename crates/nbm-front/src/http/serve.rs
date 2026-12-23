@@ -8,7 +8,8 @@
 //! - [`HEAD_TIMEOUT`] to send a request head, which is also how long a kept-alive
 //!   connection may sit idle between requests.
 //! - [`BODY_PLACES`] requests with a body at once (`mw::body_limit`), each body at most
-//!   64 KiB, arriving within [`BODY_TIMEOUT`] and held until its response: 8 MiB. Bodies are
+//!   64 KiB, arriving within [`BODY_TIMEOUT`] and no slower than [`BODY_MIN_RATE`] after
+//!   [`BODY_GRACE`], and held until its response: 8 MiB. Bodies are
 //!   read before admission, so a body sent slowly holds a body place, not a handler's.
 //! - [`MAX_IN_FLIGHT`] requests served at once (`mw::admission`), each for at most
 //!   [`HANDLER_TIMEOUT`].
@@ -37,8 +38,13 @@ pub const MAX_HEAD: usize = 32 * 1024;
 /// How long a client may take to send a request head, idle time on a kept-alive connection
 /// included. Longer than the proxy needs: it sends each head whole.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a request body may take to arrive once its head has been read. Answered `408`.
+/// The longest a request body may take to arrive once its head has been read. Answered `408`.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a body may take before it must keep pace with [`BODY_MIN_RATE`].
+pub const BODY_GRACE: Duration = Duration::from_secs(2);
+/// After [`BODY_GRACE`], each byte received buys `1 / BODY_MIN_RATE` seconds more: a body
+/// that falls below this many bytes per second, on average, is answered `408`.
+pub const BODY_MIN_RATE: u64 = 1024;
 /// The most requests with a body read or held at once; the rest wait up to
 /// [`IN_FLIGHT_WAIT`], then get `503`.
 pub const BODY_PLACES: usize = 128;

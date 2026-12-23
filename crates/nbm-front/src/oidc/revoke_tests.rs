@@ -178,6 +178,37 @@ async fn revoke_access_token_denies_jti() {
     assert_eq!(count(&s, "families", "revoked_at IS NULL"), 1);
 }
 
+/// While the journal is held, revoking a live access token revokes its family: one journal
+/// line for the family, and no new token can be refreshed from it.
+#[tokio::test]
+async fn revoking_an_access_token_while_the_journal_is_held_revokes_its_family() {
+    let mut s = shop().await;
+    let v = issued(&mut s, "openid").await;
+    let gid = claims(&s, &v)["gid"].as_str().unwrap().to_owned();
+    let marker = nbm_store::witness::witness_journal_full_path(
+        &s.front.env.paths.witness_dir(),
+        &s.front.env.id,
+    );
+    std::fs::write(&marker, b"").unwrap();
+    let outbox = count(&s, "journal_outbox", "1");
+    assert_empty_ok(&revoke(&s, &at(&v)).await);
+    assert_eq!(count(&s, "journal_outbox", "1"), outbox + 1);
+    let row = s.front.sql_blobs("SELECT event_json FROM journal_outbox");
+    let row: Value = serde_json::from_slice(row.last().unwrap()).unwrap();
+    assert_eq!(row["event"], "family.revoked");
+    assert_eq!(count(&s, "deny_jti", "1"), 0);
+    let reason = s.front.sql_text(&format!(
+        "SELECT revoke_reason FROM families WHERE public_gid = '{gid}'"
+    ));
+    assert_eq!(reason, "revoked");
+    assert_eq!(userinfo_status(&s, &at(&v)).await, StatusCode::UNAUTHORIZED);
+    assert_invalid_grant(&s.refresh(&rt(&v), None).await);
+    // The family is gone, so the same token again writes nothing.
+    let before = snapshot(&s);
+    assert_empty_ok(&revoke(&s, &at(&v)).await);
+    assert_eq!(snapshot(&s), before);
+}
+
 /// An access token whose family is already revoked is no longer live: revoking it answers
 /// `200` and writes nothing.
 #[tokio::test]

@@ -8,6 +8,7 @@ use rusqlite::Transaction;
 use std::fs::{OpenOptions, Permissions};
 use std::io;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::Path;
 use std::sync::Arc;
 
 impl RealmStore {
@@ -27,29 +28,6 @@ impl RealmStore {
     /// The witness directory `admin` writes and `front` reads.
     pub(crate) fn witness_dir(&self) -> std::path::PathBuf {
         self.inner.paths.witness_dir()
-    }
-
-    /// Creates the empty marker if it is absent (mode 0660), on the store pool. An existing
-    /// marker is left as it is: `admin` deletes it before flushing, so one that exists still
-    /// announces the rows staged since.
-    pub(crate) async fn touch_outbox_marker(&self) -> io::Result<()> {
-        let path = self.outbox_marker();
-        self.inner
-            .pool
-            .run(move || {
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o660)
-                    .open(&path)
-                {
-                    // The umask may have narrowed the mode.
-                    Ok(f) => f.set_permissions(Permissions::from_mode(0o660)),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                    Err(e) => Err(e),
-                }
-            })
-            .await
     }
 
     /// Runs `op` on the open connection after the restore checks pass. The outer error is a
@@ -140,11 +118,56 @@ impl RealmStore {
         self.finish(r)
     }
 
+    /// As `write`, for a change that stages journal events: `f` also answers whether it staged
+    /// any. When it did, the outbox marker is touched on the same pool thread straight after
+    /// the commit, so every such commit leaves its marker even when the caller stops waiting
+    /// (a handler timeout, a client gone). A marker that cannot be touched is handed to
+    /// `touch_failed`, on that thread, for the caller to log.
+    ///
+    /// # Errors
+    /// As `write`.
+    pub(crate) async fn write_staged<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Transaction) -> Result<(T, bool), StoreError> + Send + 'static,
+        touch_failed: impl FnOnce(&Path, io::Error) + Send + 'static,
+    ) -> Result<T, NbmError> {
+        let marker = self.outbox_marker();
+        let r = self
+            .with_store(move |s| {
+                let (out, staged) = s.write_tx(f)?;
+                if staged {
+                    if let Err(e) = create_marker(&marker) {
+                        touch_failed(&marker, e);
+                    }
+                }
+                Ok(out)
+            })
+            .await;
+        self.finish(r)
+    }
+
     /// As `write`, but hands the store's own error back unlogged.
     pub(crate) async fn write_raw<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
     ) -> Result<Result<T, StoreError>, NbmError> {
         self.with_store(move |s| s.write_tx(f)).await
+    }
+}
+
+/// Creates the empty marker at `path` if it is absent (mode 0660). An existing marker is left
+/// as it is: `admin` deletes it before flushing, so one that exists still announces the rows
+/// staged since.
+fn create_marker(path: &Path) -> io::Result<()> {
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o660)
+        .open(path)
+    {
+        // The umask may have narrowed the mode.
+        Ok(f) => f.set_permissions(Permissions::from_mode(0o660)),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
     }
 }

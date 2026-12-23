@@ -236,7 +236,11 @@ async fn run(
         &gid,
         (!offline).then_some(&granted.sid),
     );
-    match mint::sign_both(state, realm, id, at).await {
+    match mint::sign_both_or_clean_up(state, realm, id, at, move |realm, e| async move {
+        revoke_undelivered(&realm, gid, now, e).await
+    })
+    .await
+    {
         Ok(Minted {
             id_token,
             access_token,
@@ -252,20 +256,24 @@ async fn run(
             }
             Ok(no_store_json(StatusCode::OK, &body))
         }
-        Err(e) => {
-            let g = gid.to_string();
-            let revoked = realm
-                .store
-                .write(move |tx| members::revoke_family(tx, &g, "not_delivered", now))
-                .await;
-            Err(down(match revoked {
-                Ok(()) => e,
-                Err(r) => broken(format!(
-                    "{}; the undelivered family was not revoked: {}",
-                    e.message, r.message
-                )),
-            }))
-        }
+        Err(e) => Err(down(e)),
+    }
+}
+
+/// Revokes the family `gid` `not_delivered`: its tokens never reached the client. Returns the
+/// error to answer with.
+async fn revoke_undelivered(realm: &RealmCtx, gid: Ulid, now: i64, e: NbmError) -> NbmError {
+    let g = gid.to_string();
+    let revoked = realm
+        .store
+        .write(move |tx| members::revoke_family(tx, &g, "not_delivered", now))
+        .await;
+    match revoked {
+        Ok(()) => e,
+        Err(r) => broken(format!(
+            "{}; the undelivered family was not revoked: {}",
+            e.message, r.message
+        )),
     }
 }
 

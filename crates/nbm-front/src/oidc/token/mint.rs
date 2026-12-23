@@ -5,6 +5,7 @@ use crate::realm_ctx::RealmCtx;
 use nbm_proto::{SignerClient, SignerRequest, TokenKind};
 use nbm_types::{ErrorCode, NbmError};
 use serde_json::Value;
+use std::future::Future;
 
 /// The two signed tokens of a grant response.
 pub struct Minted {
@@ -54,4 +55,43 @@ pub async fn sign_both(
         id_token,
         access_token,
     })
+}
+
+/// As [`sign_both`], and on failure runs `cleanup` with the error, answering with what it
+/// returns. Both run as a task of their own, so a request that stops waiting (the handler
+/// timeout, a client gone) still finishes the cleanup: a grant that committed and was not
+/// delivered is always undone or revoked.
+///
+/// # Errors
+/// What `cleanup` returns.
+pub async fn sign_both_or_clean_up<F, Fut>(
+    state: &AppState,
+    realm: &RealmCtx,
+    claims_id: Value,
+    claims_at: Value,
+    cleanup: F,
+) -> Result<Minted, NbmError>
+where
+    F: FnOnce(RealmCtx, NbmError) -> Fut + Send + 'static,
+    Fut: Future<Output = NbmError> + Send,
+{
+    let (state, realm) = (state.clone(), realm.clone());
+    let task = tokio::spawn(async move {
+        match sign_both(&state, &realm, claims_id, claims_at).await {
+            Ok(m) => Ok(m),
+            Err(e) => Err(cleanup(realm, e).await),
+        }
+    });
+    match task.await {
+        Ok(r) => r,
+        Err(e) => match e.try_into_panic() {
+            Ok(p) => std::panic::resume_unwind(p),
+            Err(e) => Err(NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("the signing task ended without an answer: {e}"),
+                "Report this as a bug.",
+            )),
+        },
+    }
 }

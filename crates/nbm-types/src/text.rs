@@ -21,6 +21,35 @@ fn is_layout_char(c: char) -> bool {
     )
 }
 
+/// True for a character that draws nothing on its own: whitespace, the Unicode
+/// `Default_Ignorable_Code_Point` set (which includes the joiners, variation selectors, the
+/// Hangul fillers and the tag characters), and the braille blank U+2800. Text needs at least
+/// one character outside this set; inside text these characters stay allowed.
+fn is_blank_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{061C}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFF8}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 /// NFC-normalises `input`, counts characters (`min..=max`), refuses control
 /// characters and bidi or invisible layout characters, and returns the normalised string. `field` is the JSON Pointer
 /// the error points at.
@@ -53,13 +82,10 @@ pub fn text_rule(input: &str, min: usize, max: usize, field: &str) -> Result<Str
         )
         .at(field));
     }
-    if nfc
-        .chars()
-        .all(|c| c == '\u{200C}' || c == '\u{200D}' || c.is_whitespace())
-    {
+    if nfc.chars().all(is_blank_char) {
         return Err(NbmError::invalid(
             "The text must contain at least one visible character",
-            "Add a letter, digit or symbol; spaces and joiners alone are not enough.",
+            "Add a letter, digit or symbol; spaces, joiners and blank fillers alone are not enough.",
         )
         .at(field));
     }
@@ -113,6 +139,16 @@ mod tests {
             "\u{200D}\u{200C}",
             " \u{200D} ",
             "\u{3000}",
+            "\u{3164}",
+            "\u{115F}\u{1160}",
+            "\u{FFA0}",
+            "\u{2800}\u{2800}",
+            "\u{00AD}",
+            "\u{034F}",
+            "\u{FE0F}",
+            "\u{180E}",
+            "\u{E0020}",
+            " \u{3164} ",
         ] {
             let e = text_rule(t, 1, 64, "/x").unwrap_err();
             assert_eq!(e.field.as_deref(), Some("/x"), "{t:?}");
@@ -127,6 +163,8 @@ mod tests {
             "\u{1F468}\u{200D}\u{1F469}",
             "\u{5E9}\u{5DC}\u{5D5}\u{5DD}",
             "Zo\u{eb}",
+            "\u{2764}\u{FE0F}",
+            "a\u{3164}b",
         ] {
             assert_eq!(text_rule(ok, 1, 64, "/x").unwrap(), ok);
         }

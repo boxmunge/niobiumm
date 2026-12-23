@@ -120,23 +120,45 @@ async fn resolve_host_another_realm_claims_is_unavailable() {
 }
 
 #[tokio::test]
-async fn host_is_unavailable_while_another_realms_configuration_cannot_be_used() {
+async fn another_realms_unusable_configuration_holds_back_only_hosts_it_claimed() {
     use crate::cache::fixtures::{sample_config, REALM_B};
     let env = Env::new();
     let club = sample_config(REALM_B, "club", "auth.club.example.com", &[]);
     with_second_realm(&env, &club, "auth.club.example.com");
-    let (state, _) = env.state();
-    assert!(resolve(&state, &host(GATE), None).await.is_ok());
-    let path = env.paths.config(&club.realm.realm_id);
-    std::fs::write(&path, b"{").unwrap();
     let (state, cap) = env.state();
+    assert!(resolve(&state, &host(GATE), None).await.is_ok());
+    std::fs::write(env.paths.config(&club.realm.realm_id), b"{").unwrap();
+    // The club's last good configuration did not list GATE: the shop keeps serving it.
+    assert!(resolve(&state, &host(GATE), None).await.is_ok());
+    assert!(cap.lines().iter().any(|l| l["event"] == "config_invalid"));
+    // A process that never loaded the club's configuration goes by the registry.
+    let (fresh, _) = env.state();
+    assert!(resolve(&fresh, &host(GATE), None).await.is_ok());
+}
+
+#[tokio::test]
+async fn host_an_unusable_configuration_last_claimed_is_unavailable() {
+    use crate::cache::fixtures::{sample_config, REALM_B};
+    let env = Env::new();
+    let mut club = sample_config(
+        REALM_B,
+        "club",
+        "auth.club.example.com",
+        &["club.example.com"],
+    );
+    club.gate_routes[0].host = host(GATE);
+    nbm_store::write_config(&env.paths.config_dir(), &club).unwrap();
+    let mut reg = nbm_store::Registry::build(std::slice::from_ref(&env.config), &[]).unwrap();
+    let other = nbm_store::Registry::build(std::slice::from_ref(&club), &[]).unwrap();
+    reg.slugs.extend(other.slugs);
+    nbm_store::write_registry(&env.paths.config_dir(), &reg).unwrap();
+    let (state, cap) = env.state();
+    assert!(resolve(&state, &host(GATE), None).await.is_err());
+    std::fs::write(env.paths.config(&club.realm.realm_id), b"{").unwrap();
     let e = resolve(&state, &host(GATE), None).await.err().unwrap();
     assert_eq!(e, Unresolved::Unavailable);
-    assert!(cap
-        .lines()
-        .iter()
-        .any(|l| l["event"] == "registry_disagrees"
-            && l["msg"].as_str().unwrap().contains("cannot be used")));
+    assert!(state.configs().get(&club.realm.realm_id).is_err());
+    assert!(cap.lines().iter().any(|l| l["event"] == "config_invalid"));
 }
 
 #[tokio::test]

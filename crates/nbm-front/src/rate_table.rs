@@ -5,7 +5,9 @@
 //! [`MAX_COUNTED_KEYS`] keys take under [`MAX_COUNTS_BYTES`]. Ended windows are dropped when
 //! a realm's table is next touched, when a full budget is met, and by [`spawn_sweeper`] once
 //! a minute. One realm holds at most a quarter of the budget, so keys sent to one realm never
-//! take the room of the others. When the budget, or the realm's share of it, is full a new key
+//! take the room of the others. Each realm's first keys (its reserved share) come from a
+//! reserve the other realms' further keys cannot use, so a realm keeps room to count in
+//! however busy the rest are. When the budget, or the realm's share of it, is full a new key
 //! is not counted and the request proceeds, as for the store's bucket table: nothing is ever
 //! refused for lack of room.
 use crate::log::{Level, Line, Logger};
@@ -28,17 +30,26 @@ pub const MAX_COUNTS_BYTES: u64 = 4 * 1024 * 1024;
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// The keys every table holds, against [`MAX_COUNTED_KEYS`], and each realm's share.
+///
+/// A realm's first `reserved` keys need only room in the whole budget. Its keys beyond those
+/// (its excess) also need room among the excess of every realm together, which is capped at
+/// `max - reserve`: so at least `reserve` keys stay for reserved shares, enough for
+/// `reserve / reserved` realms at once whatever the others do.
 pub struct KeyBudget {
     used: Mutex<Used>,
     max: usize,
     per_realm: usize,
+    reserved: usize,
+    reserve: usize,
     logger: Logger,
 }
 
-/// Keys held, in all and per realm. A realm holding none has no entry.
+/// Keys held, in all, beyond reserved shares, and per realm. A realm holding none has no
+/// entry.
 #[derive(Default)]
 struct Used {
     all: usize,
+    excess: usize,
     realms: HashMap<RealmId, usize>,
 }
 
@@ -48,23 +59,34 @@ impl KeyBudget {
         Self::with_max(MAX_COUNTED_KEYS, logger)
     }
 
+    /// A budget of `max` keys: a quarter at most for one realm, and reserved shares of
+    /// `max / 256` keys with a reserve of 64 of them (128 keys each and a quarter of
+    /// [`MAX_COUNTED_KEYS`]).
     pub(crate) fn with_max(max: usize, logger: Logger) -> Arc<Self> {
         Arc::new(Self {
             used: Mutex::new(Used::default()),
             max,
             per_realm: max.div_ceil(4),
+            reserved: max / 256,
+            reserve: (max / 256).saturating_mul(64),
             logger,
         })
     }
 
-    /// One key for `realm`, unless the budget or the realm's share is full.
+    /// One key for `realm`, unless the budget, the realm's share, or (beyond the realm's
+    /// reserved share) the room outside the reserve is full.
     fn take(&self, realm: &RealmId) -> bool {
         let mut used = lock(&self.used);
         let mine = used.realms.get(realm).copied().unwrap_or(0);
-        if used.all >= self.max || mine >= self.per_realm {
+        let beyond_reserved = mine >= self.reserved;
+        let excess_full = used.excess >= self.max.saturating_sub(self.reserve);
+        if used.all >= self.max || mine >= self.per_realm || (beyond_reserved && excess_full) {
             return false;
         }
         used.all = used.all.saturating_add(1);
+        if beyond_reserved {
+            used.excess = used.excess.saturating_add(1);
+        }
         used.realms.insert(*realm, mine.saturating_add(1));
         true
     }
@@ -77,11 +99,16 @@ impl KeyBudget {
         }
         let mut used = lock(&self.used);
         used.all = used.all.saturating_sub(n);
-        if let Some(mine) = used.realms.get_mut(realm) {
-            *mine = mine.saturating_sub(n);
-            if *mine == 0 {
-                used.realms.remove(realm);
-            }
+        let old = used.realms.get(realm).copied().unwrap_or(0);
+        let new = old.saturating_sub(n);
+        let freed = old
+            .saturating_sub(self.reserved)
+            .saturating_sub(new.saturating_sub(self.reserved));
+        used.excess = used.excess.saturating_sub(freed);
+        if new == 0 {
+            used.realms.remove(realm);
+        } else {
+            used.realms.insert(*realm, new);
         }
     }
 

@@ -104,7 +104,26 @@ enum StoreRead {
     Read(Box<(Meta, RealmStats)>),
     TooNew,
     NotMigrated(Box<Meta>),
-    Unreadable { tampered: bool },
+    /// Not in WAL mode, in a realm awaiting finalise: a snapshot taken by an earlier
+    /// version, put back. Finalise puts it in WAL mode.
+    PutBackNotWal(Box<Meta>),
+    Unreadable {
+        tampered: bool,
+    },
+}
+
+/// A store not in WAL mode is normal only as a put-back snapshot awaiting finalise; in any
+/// other realm it is refused like a store that fails its checks.
+fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
+    match nbm_store::to_wal::meta_unless_wal(&paths.store(id), id) {
+        Ok(Some(m)) if restored(paths, id, &m) => StoreRead::PutBackNotWal(Box::new(m)),
+        Ok(Some(_)) | Err(StoreError::Tampered(_) | StoreError::SymlinkedPath(_)) => {
+            StoreRead::Unreadable { tampered: true }
+        }
+        Err(StoreError::TooNew(_)) => StoreRead::TooNew,
+        // Switched to WAL mode since the open: read again on the next inspection.
+        Ok(None) | Err(_) => StoreRead::Unreadable { tampered: false },
+    }
 }
 
 fn read_store(paths: &Paths, id: &RealmId, now: i64) -> StoreRead {
@@ -120,6 +139,7 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64) -> StoreRead {
         })
     });
     match opened {
+        Err(StoreError::NotWal(_)) => not_wal(paths, id),
         Ok(Ok(read)) => StoreRead::Read(read),
         Ok(Err(m)) => StoreRead::NotMigrated(m),
         Err(StoreError::TooNew(_)) => StoreRead::TooNew,
@@ -191,6 +211,11 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
             } else {
                 RealmState::StoreNotMigrated
             };
+            out.meta = Some(*m);
+            return out;
+        }
+        StoreRead::PutBackNotWal(m) => {
+            out.state = RealmState::AwaitingFinalise;
             out.meta = Some(*m);
             return out;
         }

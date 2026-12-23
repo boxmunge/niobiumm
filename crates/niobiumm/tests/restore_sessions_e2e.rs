@@ -61,8 +61,13 @@ fn member(
 
 /// The sessions live in `snap` and the newest `created_at` of its runtime rows.
 fn snapshot_counts(snap: &Path) -> (i64, i64) {
-    let c = rusqlite::Connection::open_with_flags(snap, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap();
+    // Immutable: a read-only open of a WAL-mode file would leave -wal and -shm beside it.
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI;
+    let c = rusqlite::Connection::open_with_flags(
+        format!("file:{}?immutable=1", snap.display()),
+        flags,
+    )
+    .unwrap();
     let live: i64 = c
         .query_row(
             "SELECT count(*) FROM sessions WHERE ended_at IS NULL",

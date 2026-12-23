@@ -238,6 +238,16 @@ pub fn downgrade_to_v2(path: &std::path::Path) {
     .expect("downgrade to v2");
 }
 
+/// Puts a store file in rollback-journal (DELETE) mode, as `export.snapshot` wrote its copies
+/// before snapshots were kept in WAL mode. Its `-wal` and `-shm` are gone afterwards.
+pub fn to_delete_mode(path: &std::path::Path) {
+    let raw = rusqlite::Connection::open(path).expect("open the store");
+    let mode: String = raw
+        .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+        .expect("switch to DELETE mode");
+    assert_eq!(mode, "delete");
+}
+
 /// Undoes migrations v4, v3 and v2 on a store file, leaving exactly the v1 schema.
 pub fn downgrade_to_v1(path: &std::path::Path) {
     downgrade_to_v2(path);

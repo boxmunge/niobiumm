@@ -140,21 +140,28 @@ fn audit_tail(tx: &Transaction) -> Result<(), StoreError> {
     }
 }
 
-/// Check 2's store half: the defensive open, `PRAGMA integrity_check` and the audit tail.
-pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta, NbmError> {
-    let to_nbm = |e: StoreError| match e {
-        StoreError::Tampered(_) | StoreError::SymlinkedPath(_) => integrity(slug),
+/// How finalise reports a store finding.
+pub(super) fn store_error(slug: &str) -> impl Fn(StoreError) -> NbmError + '_ {
+    move |e| match e {
+        StoreError::Tampered(_) | StoreError::SymlinkedPath(_) | StoreError::NotWal(_) => {
+            integrity(slug)
+        }
         StoreError::TooNew(_) => not_ready(slug, "store_too_new"),
         other => other.into(),
-    };
-    let store = open_store(&paths.store(id), id, OpenMode::Admin).map_err(to_nbm)?;
-    restore::integrity_check(&store).map_err(to_nbm)?;
+    }
+}
+
+/// Check 2's store half: the defensive open, `PRAGMA integrity_check` and the audit tail.
+pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta, NbmError> {
+    let to_nbm = store_error(slug);
+    let store = open_store(&paths.store(id), id, OpenMode::Admin).map_err(&to_nbm)?;
+    restore::integrity_check(&store).map_err(&to_nbm)?;
     store
         .read_tx(|tx| {
             audit_tail(tx)?;
             meta::get(tx)
         })
-        .map_err(to_nbm)
+        .map_err(&to_nbm)
 }
 
 fn gap(

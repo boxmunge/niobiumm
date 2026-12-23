@@ -38,6 +38,7 @@ mod schema;
 pub mod sessions;
 pub mod snapshot;
 pub mod stats;
+pub mod to_wal;
 pub mod witness;
 
 pub use config::{

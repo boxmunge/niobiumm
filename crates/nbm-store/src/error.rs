@@ -8,6 +8,9 @@ pub enum StoreError {
     Tampered(String),
     /// The store's schema is newer than this binary (`store_too_new`).
     TooNew(u32),
+    /// The store is not in WAL mode: a snapshot taken by an earlier version, put back.
+    /// `restore.finalise` puts it in WAL mode; nothing else opens it.
+    NotWal(PathBuf),
     /// A path component is a symbolic link; the path must be canonical.
     SymlinkedPath(PathBuf),
     /// A migration list is inconsistent or a step produced the wrong schema.
@@ -54,6 +57,7 @@ impl std::fmt::Display for StoreError {
             // Details may quote store text; they are kept to one escaped, bounded line.
             Self::Tampered(d) => write!(f, "store failed verification: {}", line(d)),
             Self::TooNew(v) => write!(f, "store schema {v} is newer than this binary"),
+            Self::NotWal(p) => write!(f, "the store {} is not in WAL mode", p.display()),
             Self::SymlinkedPath(p) => write!(
                 f,
                 "the store path {} contains a symbolic link; the store path must not contain symbolic links",
@@ -95,6 +99,12 @@ impl From<StoreError> for NbmError {
                 None,
                 msg,
                 "Restore the realm from a snapshot (restore.finalise).",
+            ),
+            StoreError::NotWal(_) => NbmError::new(
+                ErrorCode::RealmNotReady,
+                None,
+                msg,
+                "Run restore.finalise: it puts a snapshot taken by an earlier version in WAL mode.",
             ),
             StoreError::TooNew(_) => NbmError::new(
                 ErrorCode::RealmNotReady,

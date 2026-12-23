@@ -12,7 +12,8 @@
 //! - still under the guard, the real connection must be in WAL mode. A connection in WAL
 //!   mode never looks for a rollback journal again, so the guard can be released. A store
 //!   in any other mode is refused rather than switched: switching reads the header again,
-//!   outside the guard, and that read would play a journal back.
+//!   outside the guard, and that read would play a journal back. `to_wal` switches such a
+//!   store through a copy in a directory `front` can't reach.
 use crate::error::StoreError;
 use crate::open::sidecar;
 use rusqlite::{Connection, OpenFlags};
@@ -46,8 +47,8 @@ pub(crate) fn refuse_journal(path: &Path) -> Result<(), StoreError> {
 
 /// A read-only connection holding a read transaction on the store (see the module doc).
 pub(crate) struct ReadGuard {
-    // Held only for its lock; dropping it ends the read transaction.
-    _held: Connection,
+    // Held for its lock; dropping it ends the read transaction.
+    held: Connection,
 }
 
 fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
@@ -63,6 +64,16 @@ fn first_byte_read(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 impl ReadGuard {
+    /// The journal mode the guard's connection read from the store's header.
+    ///
+    /// # Errors
+    /// `Sqlite` on failure.
+    pub(crate) fn journal_mode(&self, path: &Path) -> Result<String, StoreError> {
+        self.held
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(sq(path))
+    }
+
     /// # Errors
     /// `Tampered` when a hot journal is beside the store; `Sqlite` otherwise.
     pub(crate) fn take(path: &Path) -> Result<Self, StoreError> {
@@ -73,7 +84,7 @@ impl ReadGuard {
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
         match first_byte_read(&conn) {
-            Ok(_) => Ok(Self { _held: conn }),
+            Ok(_) => Ok(Self { held: conn }),
             Err(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code == READONLY_ROLLBACK => {
                 Err(journal_present(&sidecar(path, "-journal")))
             }
@@ -87,7 +98,8 @@ impl ReadGuard {
 /// tampering.
 ///
 /// # Errors
-/// `Tampered` as above, or when the store is not in WAL mode; `Sqlite` for any other failure.
+/// `Tampered` as above; `NotWal` when the store is not in WAL mode; `Sqlite` for any other
+/// failure.
 pub(crate) fn first_read(
     conn: &Connection,
     path: &Path,
@@ -99,12 +111,7 @@ pub(crate) fn first_read(
     drop(guard);
     match read {
         Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(()),
-        Ok(mode) => Err(StoreError::Tampered(format!(
-            "{} is in journal mode {mode}, not wal; admin opens a store only in WAL mode. \
-             A snapshot taken by an earlier version is switched with \
-             sqlite3 <file> 'PRAGMA journal_mode=WAL' before it is put in place",
-            path.display()
-        ))),
+        Ok(_) => Err(StoreError::NotWal(path.to_path_buf())),
         Err(e) => {
             refuse_journal(path)?;
             Err(sq(path)(e))

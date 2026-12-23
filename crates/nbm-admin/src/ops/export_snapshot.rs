@@ -182,6 +182,7 @@ fn awaiting_copy(j: &Job) -> Result<(Head, SnapshotCopy), NbmError> {
         ));
     }
     let to_nbm = store_err(&j.slug);
+    crate::to_wal::ensure_wal(&j.paths, &j.id, &to_nbm)?;
     let store = open_store(&path, &j.id, OpenMode::Admin).map_err(&to_nbm)?;
     let copy = write_snapshot(&store, &j.tmp, j.generation, None).map_err(&to_nbm)?;
     let nothing = Head {

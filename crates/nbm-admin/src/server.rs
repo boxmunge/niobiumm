@@ -208,6 +208,7 @@ impl Server {
         let paths = Paths::new(root);
         ensure_outbox_pending(&paths)?;
         ensure_stores_dir(&paths)?;
+        crate::to_wal::clear(&paths)?;
         let realms = RealmTable::load(&paths)?;
         let signer = tokio::select! {
             s = SignerHandle::connect(paths.clone(), cfg.signer_uid, cfg.signer_window) => s?,

@@ -114,6 +114,54 @@ impl SharedDir {
         list(self.fd.as_fd(), max)
     }
 
+    /// Creates the regular file `name`, which must not exist, at `mode`.
+    ///
+    /// # Errors
+    /// When it exists or can't be created.
+    pub fn create_file(&self, name: &CStr, mode: rfs::RawMode) -> io::Result<std::fs::File> {
+        let fd = rfs::openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode),
+        )?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Opens the entry `name` for reading without following it or blocking on it; `None`
+    /// when it isn't there.
+    ///
+    /// # Errors
+    /// When it is a symbolic link or can't be opened.
+    pub fn open_entry(&self, name: &CStr) -> io::Result<Option<std::fs::File>> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match rfs::openat(&self.fd, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io::Error::from(e)),
+        }
+    }
+
+    /// Renames the entry `name` to `to_name` in `to`, replacing what is there, and fsyncs
+    /// both directories.
+    ///
+    /// # Errors
+    /// When the rename or a sync fails.
+    pub fn rename_to(&self, name: &CStr, to: &SharedDir, to_name: &CStr) -> io::Result<()> {
+        rfs::renameat(&self.fd, name, &to.fd, to_name)?;
+        rfs::fsync(&to.fd)?;
+        rfs::fsync(&self.fd)?;
+        Ok(())
+    }
+
+    /// The directory's group.
+    ///
+    /// # Errors
+    /// When it can't be read.
+    pub fn gid(&self) -> io::Result<u32> {
+        Ok(rfs::fstat(&self.fd)?.st_gid)
+    }
+
     /// Whether an entry `name` is there, whatever it is (never followed).
     ///
     /// # Errors

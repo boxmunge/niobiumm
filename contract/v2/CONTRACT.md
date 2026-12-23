@@ -1,10 +1,12 @@
 # niobiumm contract v2
 
-Status: Contract 2.2. Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.3. Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
 Contract 2.2: a rename plus the resource budget, with no semantic change (see "Changes in 2.2"). The image label and `health.contract` stay `2`.
+
+Contract 2.3: changes to what revocation, rotation and enrolment leave behind (see "Changes in 2.3"). No schema changes; the image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -44,6 +46,16 @@ Contract 2.2 is two things and nothing else: a rename, and the resource budget. 
 
 - The rename: the project is now niobiumm, and every name derived from the old project name uses `niobiumm` (long form) or `nbm` (short form). That covers the image label prefix `niobiumm.` and the entrypoint `/niobiumm` (§2.1); the mount and socket directories `/var/lib/niobiumm/…`, `/run/niobiumm/…` and `/etc/niobiumm/` (§2.3; file and socket names are unchanged); the token prefixes `nbmcs_`, `nbmrt_`, `nbmac_`, `nbmiv_` and `nbmen_` (§1), which keep their length; the cookie prefix `__Host-nbm-` (§7); the discovery member `nbm_enrolment_endpoint` (§4.2); and the schema `$id` base `https://niobiumm.example/contract/v2/`. A schema's `$id` is the only change to any file in `schemas/`. A control plane renames and changes nothing else.
 - §2.5 (new): the per-role resource budget (fixed thread counts, minimum and recommended `pids_limit`, recommended `mem_limit`), published as `resource-budget.json`, with its schema `resource-budget.schema.json` beside it (outside `schemas/`).
+
+## Changes in 2.3
+
+Contract 2.3 changes no schema and no result shape. The `niobiumm.contract` image label and `health.contract` stay `2`.
+
+- §4.3: an enrolment token is accepted by one `/authorize` request. That request detaches the token from the enrolment, and the sign-up continues through that browser's authorization transaction until it finishes or the transaction expires; its pages can be reloaded. The same token presented again is refused like a used link. To send the user back after **Cancel** or an expired transaction, the app creates a new enrolment. Supersedes "`/authorize` does not consume the enrolment, so reloading the page doesn't burn it" and the last sentence of the **Cancel** option.
+- §4.10: one client holds at most its share of `live_enrolments_per_realm`: the cap divided evenly between the clients that have `enrolment`, rounded up. Over its share, `/enrol` answers `429` with `Retry-After` and `temporarily_unavailable`, as for the realm cap.
+- §6.5: an apply that leaves an existing client with no `redirect_uris` (gate-only) removes its secret and revokes its refresh families, journaled as a detection-only `client.secret_rotated` entry and one `family.revoked` entry per family. A client with no `redirect_uris` never authenticates at `/token`, `/revoke` or `/enrol`. An apply that removes a client, or removes a client's `enrolment`, voids that client's outstanding enrolments; giving it `enrolment` again revives none of them.
+- §6.10: `revoke_previous: true` also voids every outstanding enrolment the client created.
+- §6.15: `retire_previous_now: true` also retires any key still `retiring` from an earlier rotation, and deletes its private key, so only the two new keys remain in JWKS.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 
@@ -289,11 +301,11 @@ The discovery document contains exactly these members, with exactly these values
 - It is checked **after** the client and redirect URI are validated, so every error here redirects with `state` and `iss`.
 - `prompt=none` together with `enrolment` → `invalid_request`.
 - An enrolment that is unknown, expired, already consumed, voided, or created by a different client → `access_denied` with `error_description` "The sign-up link has expired or was already used." The answer is one and the same for all of these cases.
-- `/authorize` does not consume the enrolment, so reloading the page doesn't burn it. It is consumed only when the enrolment (or the existing-member sign-in below) finishes.
+- `/authorize` accepts the enrolment token once and detaches it from the enrolment; the sign-up then continues through that browser's authorization transaction, whose pages can be reloaded. The token presented again is refused as above. The enrolment is consumed only when the enrolment (or the existing-member sign-in below) finishes.
 - Instead of the sign-in page, the user sees the **enrolment page**, branded like every realm page. It offers three options:
   1. **Create a passkey.** The invite ceremony, with the display name pre-filled from the enrolment's `name_hint`.
   2. **Sign in with an existing passkey.** The normal sign-in ceremony. On success the enrolment is consumed and its roles are added to the existing member (never removed). The app receives that member's existing `sub`.
-  3. **Cancel.** Redirects to `redirect_uri` with `error=access_denied`, `error_description` "The user cancelled the sign-up.", `state` and `iss`. The enrolment stays live until it expires, so the app can send the user back.
+  3. **Cancel.** Redirects to `redirect_uri` with `error=access_denied`, `error_description` "The user cancelled the sign-up.", `state` and `iss`. To send the user back, the app creates a new enrolment.
 - On success authorization continues exactly as after a sign-in, and the code is bound as above.
 - With a live realm session in the browser, the page offers to continue as that member (option 2 without a ceremony, unless `max_age` or `prompt=login` requires one) or to create a new passkey instead (option 1, which ends that session).
 
@@ -431,7 +443,7 @@ The value is returned once; only its hash is stored. It is single-use and **boun
 
 **Errors** are `{"error": <OAuth error code>, "error_description": <sentence>, "field": <RFC 6901 pointer or null>}`. Every problem with the body is `invalid_request` with `field` naming the member: an unknown or malformed member, a `roles` entry outside `enrolment.roles` or not active, a `name_hint` that is out of length or sent when `enrolment.name_hint` is `false`, and a `ttl_seconds` outside its range. The gate client is `invalid_client`.
 
-**Limits:** per-client and per-realm limits come from the realm's `limits` (§6.5): `enrolments_per_client_per_10min` and `live_enrolments_per_realm`. Over either, the answer is `429` with `Retry-After` and the `error` value `temporarily_unavailable`. A realm that isn't `ready` answers `503`.
+**Limits:** per-client and per-realm limits come from the realm's `limits` (§6.5): `enrolments_per_client_per_10min` and `live_enrolments_per_realm`, of which one client holds at most an even share (the cap divided by the number of clients with `enrolment`, rounded up). Over any of these, the answer is `429` with `Retry-After` and the `error` value `temporarily_unavailable`. A realm that isn't `ready` answers `503`.
 
 ## 5. Gate endpoints
 
@@ -794,7 +806,7 @@ After this:
 ### 6.10 `client.rotate`
 
 `args: {"realm": "shop", "label": "shop", "revoke_previous": false, "revoke_families": false}`. Both flags are optional (default `false`).
-- `revoke_previous: true` makes the previous secret invalid at once, with no grace period. Use it when a secret has leaked.
+- `revoke_previous: true` makes the previous secret invalid at once, with no grace period, and voids every outstanding enrolment the client created (§4.10). Use it when a secret has leaked.
 - `revoke_families: true` also revokes every refresh family of this client, so every user of the app must sign in again (silently, while their realm session lives).
 
 Journaled as a detection-only `client.secret_rotated` entry.
@@ -863,7 +875,7 @@ In one transaction, this deletes every passkey the user has, ends every session,
 
 A new key becomes `active` at once, and a fresh `next` key is generated.
 - By default the previous active key becomes `retiring` for 24 hours, so tokens already issued keep validating.
-- With `retire_previous_now: true` it is retired at once: it is removed from JWKS and its private key is deleted. Use it when the key may be compromised. Every token it signed stops validating as soon as relying parties refetch JWKS.
+- With `retire_previous_now: true` it is retired at once: it is removed from JWKS and its private key is deleted. So is any key still `retiring` from an earlier rotation. Use it when the key may be compromised. Every token it signed stops validating as soon as relying parties refetch JWKS.
 
 Journaled as a detection-only `keys.rotated` entry.
 

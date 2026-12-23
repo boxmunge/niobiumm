@@ -6,7 +6,7 @@ use crate::error::StoreError;
 use rusqlite::{types::ValueRef, Connection};
 use sha2::{Digest, Sha256};
 
-pub const STORE_SCHEMA: u32 = 3;
+pub const STORE_SCHEMA: u32 = 4;
 
 /// Never run `ANALYZE` or `PRAGMA optimize` on a store: `sqlite_stat1` would add a
 /// `sqlite_master` row and make every store look tampered.
@@ -29,6 +29,41 @@ pub const SCHEMA_V3_HASH: [u8; 32] = [
     0xf5, 0x71, 0x7b, 0x60, 0x8e, 0x1f, 0x28, 0xe9, 0xd7, 0x32, 0x43, 0xd4, 0xd0, 0x46, 0xe3, 0x95,
     0xe8, 0x3b, 0x9b, 0x04, 0x20, 0x59, 0x10, 0xd9, 0x98, 0x5a, 0x39, 0x7a, 0x2b, 0xa9, 0x4b, 0x9d,
 ];
+
+/// Hash of `sqlite_master` for a v4 store (v3 plus the migration below).
+pub const SCHEMA_V4_HASH: [u8; 32] = [
+    0x1a, 0x9b, 0xcc, 0x2c, 0x9f, 0x85, 0x5b, 0xd1, 0x8e, 0x5f, 0xdb, 0x4c, 0x08, 0x77, 0xed, 0xda,
+    0x25, 0xc7, 0x13, 0xbc, 0x48, 0x02, 0x2c, 0x4e, 0xe6, 0x7d, 0x1a, 0x3f, 0xbb, 0x5d, 0xa0, 0xda,
+];
+
+/// Migration v4 `credential_rows_not_reused`: a passkey's row id is never given to a later
+/// passkey, so a session or family that names a removed passkey's row can never come to name
+/// another one. SQLite can't add `AUTOINCREMENT` to a table in place, so the rows move through
+/// a copy into the table declared afresh; every row keeps its id. An older binary refuses the
+/// store on its version before reading it.
+pub(crate) const MIGRATION_V4: &str = "
+CREATE TABLE credentials_v3 AS SELECT * FROM credentials;
+DROP TABLE credentials;
+CREATE TABLE credentials (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL REFERENCES users (user_id),
+  credential_id BLOB NOT NULL UNIQUE,
+  passkey BLOB NOT NULL,
+  name TEXT NOT NULL,
+  backup_eligible INTEGER NOT NULL CHECK (backup_eligible IN (0, 1)),
+  backup_state INTEGER NOT NULL CHECK (backup_state IN (0, 1)),
+  counter INTEGER NOT NULL CHECK (counter >= 0),
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  flagged_counter_regression INTEGER NOT NULL CHECK (flagged_counter_regression IN (0, 1))
+) STRICT;
+INSERT INTO credentials (id, user_id, credential_id, passkey, name, backup_eligible,
+  backup_state, counter, created_at, last_used_at, flagged_counter_regression)
+  SELECT id, user_id, credential_id, passkey, name, backup_eligible, backup_state, counter,
+  created_at, last_used_at, flagged_counter_regression FROM credentials_v3 ORDER BY id;
+DROP TABLE credentials_v3;
+CREATE INDEX credentials_by_user ON credentials (user_id);
+";
 
 /// Migration v3 `ceremony_key_indexes`: the per-address and per-cookie ceremony caps are
 /// counted from an index of that key's rows, never by visiting every live ceremony.

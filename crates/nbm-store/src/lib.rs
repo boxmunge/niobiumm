@@ -56,4 +56,6 @@ pub use pool::Pool;
 pub use registry::{
     read_registry, write_registry, PendingRealm, Registry, RegistryEntry, RegistryState,
 };
-pub use schema::{schema_hash, SCHEMA_V1_HASH, SCHEMA_V2_HASH, SCHEMA_V3_HASH, STORE_SCHEMA};
+pub use schema::{
+    schema_hash, SCHEMA_V1_HASH, SCHEMA_V2_HASH, SCHEMA_V3_HASH, SCHEMA_V4_HASH, STORE_SCHEMA,
+};

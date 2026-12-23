@@ -315,6 +315,11 @@ async fn finalise_migrates_restored_v2_snapshot() {
     finalise_migrates_restored_snapshot(nbm_testkit::seed::downgrade_to_v2).await;
 }
 
+#[tokio::test]
+async fn finalise_migrates_restored_v3_snapshot() {
+    finalise_migrates_restored_snapshot(nbm_testkit::seed::downgrade_to_v3).await;
+}
+
 async fn finalise_migrates_restored_snapshot(downgrade: fn(&Path)) {
     let l = live().await;
     let id = shop(&l).await;

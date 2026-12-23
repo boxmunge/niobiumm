@@ -286,7 +286,8 @@ mod tests {
         ] {
             let p = plan(query);
             assert!(
-                p.iter().all(|l| l.starts_with("SEARCH") && l.contains(index)),
+                p.iter()
+                    .all(|l| l.starts_with("SEARCH") && l.contains(index)),
                 "{query}: {p:?}"
             );
         }

@@ -25,8 +25,7 @@ pub struct Purged {
 
 /// A session is dead once it has been ended, or has passed its idle or absolute expiry, more
 /// than a day ago (`?1`). Nothing sets `ended_at` on a session that simply expires.
-const DEAD_SESSION: &str =
-    "(ended_at < ?1 OR idle_expires_at < ?1 OR absolute_expires_at < ?1)";
+const DEAD_SESSION: &str = "(ended_at < ?1 OR idle_expires_at < ?1 OR absolute_expires_at < ?1)";
 
 /// Deletes, as of `now`: codes, ceremonies and denied-token entries past their expiry; rate
 /// buckets whose window has ended; sessions ended or expired more than a day ago that no

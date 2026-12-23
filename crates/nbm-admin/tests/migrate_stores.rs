@@ -2,7 +2,7 @@
 mod common;
 use common::apply::placed_back_v1_snapshot;
 use common::*;
-use nbm_testkit::seed::{downgrade_to_v1, downgrade_to_v2};
+use nbm_testkit::seed::{downgrade_to_v1, downgrade_to_v2, downgrade_to_v3};
 use nbm_testkit::snapshot::StoreSnapshot;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -37,6 +37,11 @@ async fn start_up_migrates_a_v1_store_before_anything_uses_it() {
 #[tokio::test]
 async fn start_up_migrates_a_v2_store_before_anything_uses_it() {
     start_up_migrates_before_anything_uses_it(downgrade_to_v2).await;
+}
+
+#[tokio::test]
+async fn start_up_migrates_a_v3_store_before_anything_uses_it() {
+    start_up_migrates_before_anything_uses_it(downgrade_to_v3).await;
 }
 
 #[tokio::test]

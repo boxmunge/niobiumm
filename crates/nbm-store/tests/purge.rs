@@ -225,9 +225,11 @@ fn purge_removes_sessions_that_expired_without_being_ended() {
                 .unwrap();
             assert_eq!(left, ["sid3", "sid4"]);
             let gates: i64 = tx
-                .query_row("SELECT COUNT(*) FROM gate_sessions WHERE session_hash = ?1", [h(3)], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT COUNT(*) FROM gate_sessions WHERE session_hash = ?1",
+                    [h(3)],
+                    |r| r.get(0),
+                )
                 .unwrap();
             assert_eq!((gates, count(tx, "gate_sessions")), (1, 1));
             Ok(())

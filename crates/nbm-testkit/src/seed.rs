@@ -196,9 +196,38 @@ pub fn staged_sql(event: &str, subject: &serde_json::Value, claimed_at: i64) -> 
     )
 }
 
-/// Undoes migration v3 on a store file, leaving exactly the v2 schema (the store an m4
-/// binary wrote).
+/// Undoes migration v4 on a store file, leaving exactly the v3 schema.
+pub fn downgrade_to_v3(path: &std::path::Path) {
+    let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
+    raw.execute_batch(
+        "CREATE TABLE credentials_v4 AS SELECT * FROM credentials;
+         DROP TABLE credentials;
+         CREATE TABLE credentials (
+  id INTEGER PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users (user_id),
+  credential_id BLOB NOT NULL UNIQUE,
+  passkey BLOB NOT NULL,
+  name TEXT NOT NULL,
+  backup_eligible INTEGER NOT NULL CHECK (backup_eligible IN (0, 1)),
+  backup_state INTEGER NOT NULL CHECK (backup_state IN (0, 1)),
+  counter INTEGER NOT NULL CHECK (counter >= 0),
+  created_at INTEGER NOT NULL,
+  last_used_at INTEGER,
+  flagged_counter_regression INTEGER NOT NULL CHECK (flagged_counter_regression IN (0, 1))
+) STRICT;
+         INSERT INTO credentials SELECT * FROM credentials_v4;
+         DROP TABLE credentials_v4;
+         CREATE INDEX credentials_by_user ON credentials (user_id);
+         UPDATE meta SET store_schema = 3;
+         PRAGMA user_version = 3;",
+    )
+    .expect("downgrade to v3");
+}
+
+/// Undoes migrations v4 and v3 on a store file, leaving exactly the v2 schema (the store an
+/// m4 binary wrote).
 pub fn downgrade_to_v2(path: &std::path::Path) {
+    downgrade_to_v3(path);
     let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
     raw.execute_batch(
         "DROP INDEX ceremonies_by_ip;
@@ -209,7 +238,7 @@ pub fn downgrade_to_v2(path: &std::path::Path) {
     .expect("downgrade to v2");
 }
 
-/// Undoes migrations v3 and v2 on a store file, leaving exactly the v1 schema.
+/// Undoes migrations v4, v3 and v2 on a store file, leaving exactly the v1 schema.
 pub fn downgrade_to_v1(path: &std::path::Path) {
     downgrade_to_v2(path);
     let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");

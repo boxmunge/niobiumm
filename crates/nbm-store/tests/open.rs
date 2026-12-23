@@ -146,10 +146,10 @@ fn wrong_realm_id_detected() {
 #[test]
 fn store_too_new_detected() {
     let (_d, path) = fresh();
-    raw(&path).pragma_update(None, "user_version", 4).unwrap();
+    raw(&path).pragma_update(None, "user_version", 5).unwrap();
     assert!(matches!(
         open_store(&path, &realm(), OpenMode::Admin),
-        Err(StoreError::TooNew(4))
+        Err(StoreError::TooNew(5))
     ));
 }
 
@@ -173,7 +173,13 @@ fn trusted_schema_off_and_defensive_on() {
         assert_eq!(q("cell_size_check"), 1);
         assert_eq!(q("foreign_keys"), 1);
         assert_eq!(q("synchronous"), 2);
-        assert_eq!(q("busy_timeout"), 5000);
+        // Admin waits for the write lock with its own busy handler instead (open.rs).
+        let busy = if matches!(mode, OpenMode::Front) {
+            5000
+        } else {
+            0
+        };
+        assert_eq!(q("busy_timeout"), busy);
         assert_eq!(q("cache_size"), 64);
         assert_eq!(q("temp_store"), 2);
         assert_eq!(s.pragma_text("journal_mode").unwrap(), "wal");
@@ -314,7 +320,8 @@ fn store_one_version_newer_is_refused_and_left_byte_identical() {
     {
         let c = raw(&path);
         c.pragma_update(None, "user_version", newer).unwrap();
-        c.execute("UPDATE meta SET store_schema = ?1", [newer]).unwrap();
+        c.execute("UPDATE meta SET store_schema = ?1", [newer])
+            .unwrap();
     }
     let before = dir_bytes(d.path());
     assert_eq!(before.len(), 1, "only the store file is on disk");

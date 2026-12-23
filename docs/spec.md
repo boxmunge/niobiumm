@@ -337,7 +337,7 @@ Everything here can be written by `front`. `admin` reads it only as untrusted in
 
 Pending authorize requests, gate transactions and form tokens have **no** table. They live in MAC-protected cookies (§2.3).
 
-**Store schema 2** (contract 2) adds `invites.client_id`, `invites.enrolment_outcome` and `codes.enrolment` (migration `app_enrolment`). **Store schema 3** adds the indexes `ceremonies (ip_key_hash, expires_at)` and `ceremonies (bound_cookie_hash, expires_at)` (migration `ceremony_key_indexes`), so a ceremony start counts the per-address and per-cookie caps from that key's rows alone. Migrations follow §2.6.
+**Store schema 2** (contract 2) adds `invites.client_id`, `invites.enrolment_outcome` and `codes.enrolment` (migration `app_enrolment`). **Store schema 3** adds the indexes `ceremonies (ip_key_hash, expires_at)` and `ceremonies (bound_cookie_hash, expires_at)` (migration `ceremony_key_indexes`), so a ceremony start counts the per-address and per-cookie caps from that key's rows alone. **Store schema 4** declares `credentials.id` `AUTOINCREMENT` (migration `credential_rows_not_reused`), so a removed passkey's row id is never given to a later passkey and a session or family that names it never comes to name another. Every row keeps its id. Migrations follow §2.6.
 
 **Purging ended sessions.** `purge_expired` deletes an ended or expired session row only when no family that is still live (not revoked and not past its `absolute_expires_at`) names its `session_hash`. An offline family outlives its session, and its refreshed ID token still carries that session's `sid`, `auth_time` and `amr`, so the row stays while the family does. The cost is at most one session row per live offline family.
 

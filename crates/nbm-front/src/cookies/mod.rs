@@ -26,16 +26,25 @@ pub fn origin_matches(headers: &HeaderMap, host: &Host) -> bool {
         .is_some_and(|rest| rest == host.as_str().as_bytes())
 }
 
-/// True when a double-quoted region of the header contains a `;`. A proxy that strips gate
-/// cookies splits on every `;` and one that honours quotes does not; a header they would read
-/// differently is not trusted for any cookie.
-fn quote_spans_separator(bytes: &[u8]) -> bool {
+/// Every gate cookie name starts with this (contract §7).
+const GATE_PREFIX: &[u8] = b"__Host-bm-gate";
+
+/// True when a double-quoted region of the request's `Cookie` headers, read as one line joined
+/// with `; ` the way a proxy may join them, contains a `;`. A proxy that strips gate cookies
+/// splits on every `;` and one that honours quotes does not, so no gate cookie is read from
+/// such a request.
+fn quote_spans_separator(headers: &HeaderMap) -> bool {
     let mut open = false;
-    for &b in bytes {
-        match b {
-            b'"' => open = !open,
-            b';' if open => return true,
-            _ => {}
+    for h in headers.get_all(COOKIE) {
+        if open {
+            return true;
+        }
+        for &b in h.as_bytes() {
+            match b {
+                b'"' => open = !open,
+                b';' if open => return true,
+                _ => {}
+            }
         }
     }
     false
@@ -45,15 +54,15 @@ fn quote_spans_separator(bytes: &[u8]) -> bool {
 /// `Cookie` headers. A repeated name is ambiguous (a sibling subdomain can plant a second copy
 /// of a non-`__Host-` cookie) and reads as absent; so does a value holding a byte outside
 /// visible ASCII, space and tab. Headers are read as bytes, pair by pair: such a byte in
-/// another cookie's pair is skipped with it, so it never hides the one asked for. A header
-/// whose quoting hides a `;` reads as absent.
+/// another cookie's pair is skipped with it, so it never hides the one asked for. A gate cookie
+/// reads as absent when quoting in the `Cookie` headers hides a `;`; other cookies ignore quotes.
 #[must_use]
 pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    if name.as_bytes().starts_with(GATE_PREFIX) && quote_spans_separator(headers) {
+        return None;
+    }
     let mut found: Option<&'a [u8]> = None;
     for h in headers.get_all(COOKIE) {
-        if quote_spans_separator(h.as_bytes()) {
-            return None;
-        }
         for pair in h.as_bytes().split(|b| *b == b';') {
             let pair = pair.trim_ascii();
             let Some(eq) = pair.iter().position(|b| *b == b'=') else {
@@ -154,6 +163,22 @@ mod tests {
         // Quotes that never span a separator are ordinary values.
         let h = cookies(&[b"a=\"x\"; __Host-bm-gate=S"]);
         assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+        // A quote left open at the end of one header spans the join into the next.
+        let h = cookies(&[b"a=\"x", b"__Host-bm-gate-txn=S"]);
+        assert_eq!(cookie(&h, "__Host-bm-gate-txn"), None);
+        let h = cookies(&[b"__Host-bm-gate=S", b"a=\"x"]);
+        assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+    }
+
+    #[test]
+    fn stray_quote_never_hides_a_non_gate_cookie() {
+        let name = "__Host-nbm-s-shop";
+        let apart = cookies(&[b"a=\"x", b"__Host-nbm-s-shop=v.t"]);
+        assert_eq!(cookie(&apart, name), Some("v.t"));
+        let spanning = cookies(&[b"x=\"y; z=1", b"__Host-nbm-s-shop=v.t"]);
+        assert_eq!(cookie(&spanning, name), Some("v.t"));
+        let same = cookies(&[b"a=\"x; __Host-nbm-s-shop=v.t"]);
+        assert_eq!(cookie(&same, name), Some("v.t"));
     }
 
     #[test]

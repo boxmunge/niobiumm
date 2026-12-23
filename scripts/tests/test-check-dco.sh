@@ -26,8 +26,30 @@ git reset -q --hard HEAD~1
 git commit -q --allow-empty -m "someone else's sign-off" -m "Signed-off-by: Other Person <other@example.com>"
 sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "sign-off by another person fails" || bad "sign-off by another person fails"
 git reset -q --hard HEAD~1
-git commit -q --allow-empty -m "bot" --author="dependabot[bot] <1+dependabot[bot]@users.noreply.github.com>"
-sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1 && ok "bot commit exempt" || bad "bot commit exempt"
+git commit -q --allow-empty -m "bot" --author="dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1 && ok "the configured bot identity is exempt" || bad "the configured bot identity is exempt"
+git reset -q --hard HEAD~1
+git commit -q --allow-empty -m "lookalike" --author="other[bot] <other@example.com>"
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "a [bot] name that is not the configured identity fails" || bad "a [bot] name that is not the configured identity fails"
+git reset -q --hard HEAD~1
+git commit -q --allow-empty -m "lookalike email" --author="dependabot[bot] <other@example.com>"
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1; [ "$?" = 1 ] && ok "the bot name with another email fails" || bad "the bot name with another email fails"
+git reset -q --hard HEAD~1
+git checkout -q -b side
+git commit -q --allow-empty -m "side work" -s
+git checkout -q main
+git commit -q --allow-empty -m "main work" -s
+git merge -q --no-ff side -m "merge of signed work" >/dev/null 2>&1
+sh scripts/check-dco.sh "$base" HEAD >/dev/null 2>&1 && ok "an unsigned merge of checked commits passes" || bad "an unsigned merge of checked commits passes"
+git reset -q --hard "$base"
+git checkout -q -b side2
+git commit -q --allow-empty -m "unsigned side work"
+git checkout -q main
+git commit -q --allow-empty -m "main work 2" -s
+git merge -q --no-ff side2 -m "merge of unsigned work" >/dev/null 2>&1
+out=$(sh scripts/check-dco.sh "$base" HEAD 2>&1); rc=$?
+[ "$rc" = 1 ] && ok "an unsigned merge of an unsigned commit fails" || bad "an unsigned merge of an unsigned commit fails (rc $rc)"
+git reset -q --hard "$base"
 sh scripts/check-dco.sh nosuchref HEAD >/dev/null 2>&1; [ "$?" = 2 ] && ok "unknown base exits 2" || bad "unknown base exits 2"
 [ "$fail" = 0 ] && echo "check-dco ok"
 exit $fail

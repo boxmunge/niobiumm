@@ -7,8 +7,9 @@
 //! A put-back store that is not in WAL mode (a snapshot taken by an earlier version): it is
 //! awaiting finalise at start, finalise puts it in WAL mode through admin's own copy, and an
 //! interrupted conversion leaves the put-back file as it was. A store not in WAL mode in a
-//! realm that is not awaiting finalise is refused. The copy is made beside the store and
-//! renamed over it only while it is still admin's own file.
+//! realm that is not awaiting finalise is refused. The copy is made in a private directory
+//! inside the store directory and renamed over the store only while it is still admin's own
+//! file.
 mod common;
 use common::apply::*;
 use common::crash::{arm, copy_root, disarm, restart};
@@ -16,18 +17,22 @@ use common::restore::*;
 use common::Env;
 use nbm_testkit::seed::{downgrade_to_v2, member_sql, to_delete_mode};
 use serde_json::{json, Value};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Fault-point observers are process-wide: the tests that convert a store run one at a time.
 static CONVERSIONS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Conversion copies (and their SQLite files) in `dir`.
+/// Private work directories, and conversion copies an earlier version made, in `dir`.
 fn copies(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().path())
-        .filter(|p| p.to_string_lossy().contains(".sqlite.to-wal."))
+        .filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            name.starts_with(".admin-work.") || name.contains(".sqlite.to-wal.")
+        })
         .collect()
 }
 
@@ -210,6 +215,80 @@ async fn a_stale_wal_beside_an_old_snapshot_is_refused_untouched() {
     );
 }
 
+/// A `-wal` beside an old snapshot, empty or holding frames, is refused before anything
+/// opens the store: it can't switch the conversion off by making the store read as WAL.
+#[tokio::test]
+async fn a_wal_beside_an_old_snapshot_is_refused_untouched() {
+    let _one = CONVERSIONS.lock().await;
+    let (l, id, snap) = two_realms_and_old_snapshot().await;
+    let frames = l.env.lib("data/frames.sqlite");
+    {
+        let c = rusqlite::Connection::open(&frames).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+        )
+        .unwrap();
+        std::fs::copy(
+            l.env.lib("data/frames.sqlite-wal"),
+            l.env.lib("data/frames.wal"),
+        )
+        .unwrap();
+    }
+    for wal in [
+        Vec::new(),
+        std::fs::read(l.env.lib("data/frames.wal")).unwrap(),
+    ] {
+        let r = restore(&l.env, &id, &snap, Signer::Plain, |env| {
+            std::fs::write(env.lib(&format!("data/realms/{id}.sqlite-wal")), &wal).unwrap();
+        })
+        .await;
+        let s = ok(
+            "realm.status",
+            &r.admin.call("realm.status", json!({"realm": "shop"})).await,
+        );
+        assert_eq!(s["state"], "awaiting_finalise", "{s}");
+        let v = finalise(&r.admin, json!({"realm": "shop"})).await;
+        assert_eq!(refused(&v).0, "conflict", "{v}");
+        assert_eq!(
+            std::fs::read(r.env.store_path(&id)).unwrap(),
+            std::fs::read(&snap).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(r.env.lib(&format!("data/realms/{id}.sqlite-wal"))).unwrap(),
+            wal
+        );
+    }
+}
+
+/// A journal placed beside the copy while it is being made is refused, never played back,
+/// and the file it names stays.
+#[tokio::test]
+async fn a_journal_beside_the_copy_is_refused_and_the_file_it_names_stays() {
+    let _one = CONVERSIONS.lock().await;
+    let (l, id, snap) = two_realms_and_old_snapshot().await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    let realms = r.env.lib("data/realms");
+    let target = r.env.lib("data/other-mj0123459ab");
+    let (dir, t, name) = (realms.clone(), target.clone(), format!("{id}.sqlite"));
+    nbm_journal::fault::set_observer(Some(Box::new(move |point| {
+        if point != "to_wal.copied" {
+            return;
+        }
+        if let [work] = copies(&dir).as_slice() {
+            nbm_testkit::seed::place_hot_journal(&work.join(&name), &t);
+        }
+    })));
+    let v = finalise(&r.admin, json!({"realm": "shop"})).await;
+    nbm_journal::fault::set_observer(None);
+    assert!(refused(&v).0 != "ok", "{v}");
+    assert!(target.exists(), "the named file was removed");
+    assert!(copies(&realms).is_empty());
+    assert_eq!(
+        std::fs::read(r.env.store_path(&id)).unwrap(),
+        std::fs::read(&snap).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn a_copy_replaced_before_the_rename_is_refused_and_the_realm_stays_awaiting_finalise() {
     let _one = CONVERSIONS.lock().await;
@@ -219,16 +298,21 @@ async fn a_copy_replaced_before_the_rename_is_refused_and_the_realm_stays_awaiti
     let decoy = r.env.lib("data/decoy");
     std::fs::copy(&snap, &decoy).unwrap();
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let (dir, d, s) = (realms.clone(), decoy.clone(), seen.clone());
-    nbm_journal::fault::set_observer(Some(Box::new(move |name| {
-        if name != "to_wal.before_rename" {
+    let (dir, d, s, name) = (
+        realms.clone(),
+        decoy.clone(),
+        seen.clone(),
+        format!("{id}.sqlite"),
+    );
+    nbm_journal::fault::set_observer(Some(Box::new(move |point| {
+        if point != "to_wal.before_rename" {
             return;
         }
-        // The copy is made in the store's own directory, so the rename stays on one
-        // filesystem; it is replaced there by another file.
+        // The copy is made in a directory inside the store's own one, so the rename stays
+        // on one filesystem; it is replaced there by another file.
         let found = copies(&dir);
-        if let [copy] = found.as_slice() {
-            std::fs::rename(&d, copy).unwrap();
+        if let [work] = found.as_slice() {
+            std::fs::rename(&d, work.join(&name)).unwrap();
         }
         s.lock().unwrap().extend(found);
     })));
@@ -278,8 +362,16 @@ async fn leftover_copies_are_removed_at_start_without_being_followed() {
     .unwrap();
     // A name the conversion no longer uses is not in admin's way.
     std::fs::write(env.lib("data/admin-work"), b"").unwrap();
+    let work = realms.join(".admin-work.00112233aabbccdd");
+    std::fs::create_dir(&work).unwrap();
+    std::fs::write(work.join(format!("{id}.sqlite")), b"x").unwrap();
+    // One admin can't open or remove is left as it is, and start-up goes on.
+    let stuck = realms.join(".admin-work.ffeeddccbbaa9988");
+    std::fs::create_dir_all(stuck.join("inner")).unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o000)).unwrap();
     let r = restart(env).await;
-    assert!(copies(&r.env.lib("data/realms")).is_empty());
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(copies(&r.env.lib("data/realms")), vec![stuck]);
     assert_eq!(std::fs::read(&outside).unwrap(), b"kept");
     let s = ok(
         "realm.status",

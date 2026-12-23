@@ -1,13 +1,14 @@
 //! A put-back store that is not in WAL mode (a snapshot taken by an earlier version) is put
 //! in WAL mode by `restore.finalise`, and by `export.snapshot` of a realm awaiting it, never
-//! by an ordinary open. The store is copied under the read guard into a new file beside it
-//! in `data/realms/`, with a name nobody can know in advance, created through a handle on
-//! that directory with `O_EXCL` and mode 0600. The copy is switched and checked there,
-//! fsynced, and renamed over the store, within the one directory, only if the store is
-//! still the file that was copied. Every check on the copy goes through admin's own file
-//! descriptor, and after the rename the store's name must hold that same file. The put-back
-//! file is left as it is until that rename, so an interrupted conversion leaves the realm
-//! awaiting finalise as before; start-up removes whatever copy it left.
+//! by an ordinary open. Before any connection is opened, its header is read through admin's
+//! own descriptor, and a `-wal`, `-shm` or `-journal` beside it is refused. The store is then
+//! copied under the read guard into a private directory admin makes inside `data/realms/`
+//! (see [`SharedDir::private_dir`]), where nobody else can add a file beside the copy. The
+//! copy is switched and checked there, fsynced, and renamed over the store, within the one
+//! filesystem, only if the store is still the file that was copied. After the rename the
+//! store's name must hold that same file. The put-back file is left as it is until that
+//! rename, so an interrupted conversion leaves the realm awaiting finalise as before;
+//! start-up removes whatever work directory it left.
 use crate::paths::Paths;
 use crate::shared_dir::SharedDir;
 use nbm_store::to_wal::{copy_unless_wal, switch_copy};
@@ -19,10 +20,10 @@ use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
-/// What every copy's name holds, after the realm id: `<id>.sqlite.to-wal.<16 hex>`.
+/// What the name of every private directory admin builds a store in starts with.
+pub const WORK_TAG: &str = ".admin-work.";
+/// Names an earlier version gave its conversion copies: `<id>.sqlite.to-wal.<16 hex>`.
 const COPY_TAG: &str = ".sqlite.to-wal.";
-/// The SQLite files a copy may leave beside it.
-const SIDECARS: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 /// The most store-directory entries the start-up clean-up looks at.
 const CLEAR_SCAN_MAX: usize = 4096;
 
@@ -46,18 +47,21 @@ fn cstring(s: String) -> Result<CString, NbmError> {
     })
 }
 
-/// Whether `name` is a conversion copy or one of its SQLite files.
+/// Whether `name` is a private work directory, or a conversion copy an earlier version left
+/// (or one of its SQLite files).
 #[must_use]
-pub fn is_copy_name(name: &[u8]) -> bool {
-    name.windows(COPY_TAG.len())
-        .any(|w| w == COPY_TAG.as_bytes())
+pub fn is_work_name(name: &[u8]) -> bool {
+    let has = |tag: &str| name.windows(tag.len()).any(|w| w == tag.as_bytes());
+    name.starts_with(WORK_TAG.as_bytes()) || has(COPY_TAG)
 }
 
-/// Removes every copy an interrupted conversion left in the store directory, and the SQLite
-/// files beside it, through a checked handle and without following anything (start-up).
+/// Removes every work directory (and old-style conversion copy) an interrupted build left in
+/// the store directory, through a checked handle and without following anything
+/// (start-up). An entry that can't be removed is logged and left: nothing ever opens a work
+/// directory admin did not just make, so a leftover is inert.
 ///
 /// # Errors
-/// When the directory is refused (see [`SharedDir::open`]) or an entry can't be removed.
+/// When the directory is refused (see [`SharedDir::open`]) or can't be listed.
 pub fn clear(paths: &Paths) -> Result<(), NbmError> {
     let dir = paths.stores_dir();
     let fail = |e: std::io::Error| io_fail("cannot clear", &dir, &e);
@@ -65,30 +69,67 @@ pub fn clear(paths: &Paths) -> Result<(), NbmError> {
         return Ok(());
     };
     let listing = d.list(CLEAR_SCAN_MAX).map_err(fail)?;
-    for name in listing.names.iter().filter(|n| is_copy_name(n.to_bytes())) {
-        d.remove(name).map_err(fail)?;
+    for name in listing.names.iter().filter(|n| is_work_name(n.to_bytes())) {
+        if let Err(e) = d.remove(name) {
+            eprintln!(
+                "admin: cannot remove {}/{}; it is left as it is: {e}",
+                dir.display(),
+                nbm_types::logtext::bytes_one_line(name.to_bytes(), 80)
+            );
+        }
     }
     if listing.more {
         eprintln!(
-            "admin: {} holds more than {CLEAR_SCAN_MAX} entries; a leftover conversion copy past them is removed at a later start",
+            "admin: {} holds more than {CLEAR_SCAN_MAX} entries; a leftover work directory past them is removed at a later start",
             dir.display()
         );
     }
     Ok(())
 }
 
-fn copy_name(id: &RealmId) -> Result<String, NbmError> {
-    let mut b = [0u8; 8];
-    getrandom::fill(&mut b).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
-            format!("no random bytes for a file name: {e}"),
-            "Run restore.finalise again; if it repeats, report it.",
-        )
-    })?;
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    Ok(format!("{id}{COPY_TAG}{hex}"))
+/// A private work directory in the store directory, removed with what it holds when
+/// dropped.
+pub(crate) struct WorkDir<'a> {
+    stores: &'a SharedDir,
+    name: CString,
+    pub(crate) dir: SharedDir,
+}
+
+impl<'a> WorkDir<'a> {
+    pub(crate) fn make(stores: &'a SharedDir) -> Result<Self, NbmError> {
+        let (name, dir) = stores
+            .private_dir(WORK_TAG)
+            .map_err(|e| io_fail("cannot make a work directory in", stores.path(), &e))?;
+        Ok(Self { stores, name, dir })
+    }
+}
+
+impl Drop for WorkDir<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = self.stores.remove(&self.name) {
+            eprintln!(
+                "admin: cannot remove {}; start-up removes it: {e}",
+                self.dir.path().display()
+            );
+        }
+    }
+}
+
+/// Opens the store directory through a checked handle; a missing one is reported through
+/// `store_err` as a missing store.
+pub(crate) fn stores_dir(
+    paths: &Paths,
+    store_err: &dyn Fn(StoreError) -> NbmError,
+) -> Result<SharedDir, NbmError> {
+    let stores_path = paths.stores_dir();
+    SharedDir::open(&stores_path)
+        .map_err(|e| io_fail("cannot open", &stores_path, &e))?
+        .ok_or_else(|| {
+            store_err(StoreError::Io {
+                path: stores_path.clone(),
+                source: std::io::ErrorKind::NotFound.into(),
+            })
+        })
 }
 
 /// Puts the store of `id` in WAL mode if it is not; `false` when it already was. The
@@ -96,76 +137,51 @@ fn copy_name(id: &RealmId) -> Result<String, NbmError> {
 ///
 /// # Errors
 /// The store fails a check (through `store_err`), changed while it was copied, has a stale
-/// `-wal` or `-shm` beside it, the copy was replaced before or during the rename, or the
-/// store directory can't be used.
+/// `-wal`, `-shm` or `-journal` beside it, the copy was replaced before or during the
+/// rename, or the store directory can't be used.
 pub fn ensure_wal(
     paths: &Paths,
     id: &RealmId,
     store_err: &dyn Fn(StoreError) -> NbmError,
 ) -> Result<bool, NbmError> {
-    let stores_path = paths.stores_dir();
-    let stores = SharedDir::open(&stores_path)
-        .map_err(|e| io_fail("cannot open", &stores_path, &e))?
+    let stores = stores_dir(paths, store_err)?;
+    let store_name = cstring(format!("{id}.sqlite"))?;
+    if header_says_wal(&stores, &store_name, &paths.store(id), store_err)? {
+        return Ok(false);
+    }
+    refuse_sidecars(&stores, paths, id)?;
+    let work = WorkDir::make(&stores)?;
+    convert(paths, id, &stores, &work, store_err)
+}
+
+/// Whether the store's header, read through admin's own descriptor, says WAL mode. A file
+/// too short to hold the header is not in WAL mode; a missing store is reported as missing.
+fn header_says_wal(
+    stores: &SharedDir,
+    name: &CStr,
+    store: &Path,
+    store_err: &dyn Fn(StoreError) -> NbmError,
+) -> Result<bool, NbmError> {
+    let f = stores
+        .open_entry(name)
+        .map_err(|e| io_fail("cannot read", store, &e))?
         .ok_or_else(|| {
             store_err(StoreError::Io {
-                path: stores_path.clone(),
+                path: store.to_path_buf(),
                 source: std::io::ErrorKind::NotFound.into(),
             })
         })?;
-    let copy_base = copy_name(id)?;
-    let copy = stores_path.join(&copy_base);
-    let name = cstring(copy_base.clone())?;
-    let converted = convert(paths, id, &stores, &name, &copy, store_err);
-    if !matches!(converted, Ok(true)) {
-        // The copy and whatever SQLite files it left; start-up removes them too, so the
-        // conversion's own outcome is what is reported.
-        for suffix in SIDECARS {
-            let removed = CString::new(format!("{copy_base}{suffix}"))
-                .map_err(std::io::Error::other)
-                .and_then(|n| stores.remove(&n));
-            if let Err(e) = removed {
-                eprintln!("admin: cannot remove {}{suffix}: {e}", copy.display());
-            }
-        }
+    let mut header = [0u8; 20];
+    match f.read_exact_at(&mut header, 0) {
+        Ok(()) => Ok(header.get(18..20) == Some(&[2u8, 2][..])),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(io_fail("cannot read", store, &e)),
     }
-    converted
 }
 
-fn convert(
-    paths: &Paths,
-    id: &RealmId,
-    stores: &SharedDir,
-    name: &CStr,
-    copy: &Path,
-    store_err: &dyn Fn(StoreError) -> NbmError,
-) -> Result<bool, NbmError> {
+/// A store not in WAL mode has no SQLite file beside it that was written for it.
+fn refuse_sidecars(stores: &SharedDir, paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     let store = paths.store(id);
-    let mut f = stores
-        .create_file(name, 0o600)
-        .map_err(|e| io_fail("cannot create", copy, &e))?;
-    let mine = check_fresh(&f, copy)?;
-    let Some(source) = copy_unless_wal(&store, id, &mut f).map_err(store_err)? else {
-        return Ok(false);
-    };
-    crate::fault_point!("to_wal.copied");
-    switch_copy(copy, id).map_err(store_err)?;
-    let gid = stores
-        .gid()
-        .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?;
-    prepare_copy(&f, copy, gid)?;
-    crate::fault_point!("to_wal.before_rename");
-    let store_name = cstring(format!("{id}.sqlite"))?;
-    if entry_meta(stores, &store_name, &store)?.map(|m| FileId::of(&m)) != Some(source) {
-        return Err(NbmError::new(
-            ErrorCode::Conflict,
-            None,
-            format!(
-                "The store {} changed while it was put in WAL mode; it was left as it is.",
-                store.display()
-            ),
-            "Run restore.finalise again.",
-        ));
-    }
     for suffix in ["-wal", "-shm", "-journal"] {
         let side = cstring(format!("{id}.sqlite{suffix}"))?;
         if stores
@@ -183,8 +199,48 @@ fn convert(
             ));
         }
     }
-    stores
-        .rename_to(name, stores, &store_name)
+    Ok(())
+}
+
+fn convert(
+    paths: &Paths,
+    id: &RealmId,
+    stores: &SharedDir,
+    work: &WorkDir<'_>,
+    store_err: &dyn Fn(StoreError) -> NbmError,
+) -> Result<bool, NbmError> {
+    let store = paths.store(id);
+    let store_name = cstring(format!("{id}.sqlite"))?;
+    let copy = work.dir.path().join(format!("{id}.sqlite"));
+    let mut f = work
+        .dir
+        .create_file(&store_name, 0o600)
+        .map_err(|e| io_fail("cannot create", &copy, &e))?;
+    let mine = check_fresh(&f, &copy)?;
+    let Some(source) = copy_unless_wal(&store, id, &mut f).map_err(store_err)? else {
+        return Ok(false);
+    };
+    crate::fault_point!("to_wal.copied");
+    switch_copy(&copy, id).map_err(store_err)?;
+    let gid = stores
+        .gid()
+        .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?;
+    prepare_copy(&f, &copy, gid)?;
+    crate::fault_point!("to_wal.before_rename");
+    if entry_meta(stores, &store_name, &store)?.map(|m| FileId::of(&m)) != Some(source) {
+        return Err(NbmError::new(
+            ErrorCode::Conflict,
+            None,
+            format!(
+                "The store {} changed while it was put in WAL mode; it was left as it is.",
+                store.display()
+            ),
+            "Run restore.finalise again.",
+        ));
+    }
+    refuse_sidecars(stores, paths, id)?;
+    work.dir
+        .rename_to(&store_name, stores, &store_name)
         .map_err(|e| io_fail("cannot move the converted copy over", &store, &e))?;
     let landed = entry_meta(stores, &store_name, &store)?.map(|m| (m.dev(), m.ino()));
     if landed != Some(mine) {
@@ -257,13 +313,15 @@ fn prepare_copy(f: &File, copy: &Path, gid: u32) -> Result<(), NbmError> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_copy_name;
+    use super::is_work_name;
 
     #[test]
-    fn copy_names_and_their_sqlite_files_match_and_stores_do_not() {
-        assert!(is_copy_name(b"r1.sqlite.to-wal.0011223344556677"));
-        assert!(is_copy_name(b"r1.sqlite.to-wal.0011223344556677-journal"));
-        assert!(!is_copy_name(b"r1.sqlite"));
-        assert!(!is_copy_name(b"r1.sqlite-wal"));
+    fn work_names_and_old_copies_match_and_stores_do_not() {
+        assert!(is_work_name(b".admin-work.0011223344556677"));
+        assert!(is_work_name(b"r1.sqlite.to-wal.0011223344556677"));
+        assert!(is_work_name(b"r1.sqlite.to-wal.0011223344556677-journal"));
+        assert!(!is_work_name(b"r1.sqlite"));
+        assert!(!is_work_name(b"r1.sqlite-wal"));
+        assert!(!is_work_name(b"x.admin-work.00"));
     }
 }

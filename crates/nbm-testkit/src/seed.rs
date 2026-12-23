@@ -248,6 +248,34 @@ pub fn to_delete_mode(path: &std::path::Path) {
     assert_eq!(mode, "delete");
 }
 
+/// Places beside `path` a rollback journal SQLite treats as hot, naming `super_journal` in
+/// its trailer, and makes `super_journal` a file SQLite accepts as that super-journal (the
+/// name must end in `-mj` and 8 hex digits). Playing the journal back would delete it.
+pub fn place_hot_journal(path: &std::path::Path, super_journal: &std::path::Path) {
+    const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    let mut listed = journal.clone().into_encoded_bytes();
+    listed.push(0);
+    std::fs::write(super_journal, listed).expect("write the super-journal");
+    let pages = std::fs::metadata(path).expect("the store").len() / 4096;
+    let mut j = vec![0u8; 512];
+    let mut put = |at: std::ops::Range<usize>, bytes: &[u8]| {
+        j.get_mut(at).expect("in the header").copy_from_slice(bytes);
+    };
+    put(0..8, &MAGIC);
+    put(16..20, &u32::try_from(pages).expect("pages").to_be_bytes());
+    put(20..24, &512u32.to_be_bytes());
+    put(24..28, &4096u32.to_be_bytes());
+    let name = super_journal.to_str().expect("utf-8 path").as_bytes();
+    j.extend_from_slice(name);
+    j.extend_from_slice(&u32::try_from(name.len()).expect("len").to_be_bytes());
+    let sum = name.iter().fold(0u32, |s, b| s.wrapping_add(u32::from(*b)));
+    j.extend_from_slice(&sum.to_be_bytes());
+    j.extend_from_slice(&MAGIC);
+    std::fs::write(journal, j).expect("write the journal");
+}
+
 /// Undoes migrations v4, v3 and v2 on a store file, leaving exactly the v1 schema.
 pub fn downgrade_to_v1(path: &std::path::Path) {
     downgrade_to_v2(path);

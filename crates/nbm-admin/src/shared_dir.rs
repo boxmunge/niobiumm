@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 
 /// The most entries one recursive removal visits, so a deep or wide tree can't hold admin.
 const REMOVE_BUDGET: usize = 1024;
+const STICKY: rfs::RawMode = 0o1000;
 
 /// A checked handle on a shared directory.
 pub struct SharedDir {
@@ -83,6 +84,45 @@ impl SharedDir {
             Err(e) => return Err(io::Error::from(e)),
         }
         Self::open(path)?.ok_or_else(|| problem(path, "was removed as it was created"))
+    }
+
+    /// Adds the sticky bit to the directory's mode, if it lacks it: then nobody else can
+    /// remove or rename a file of admin's in it.
+    ///
+    /// # Errors
+    /// When the mode can't be read or set.
+    pub fn ensure_sticky(&self) -> io::Result<()> {
+        let mode = rfs::fstat(&self.fd)?.st_mode & 0o7777;
+        if mode & STICKY == 0 {
+            rfs::fchmod(&self.fd, Mode::from_raw_mode(mode | STICKY))?;
+        }
+        Ok(())
+    }
+
+    /// Makes a new directory in this one that only admin can enter, under a name nobody can
+    /// know in advance (`tag` then 16 hex digits), and returns its name and a checked handle
+    /// on it.
+    ///
+    /// # Errors
+    /// When no random name can be drawn, or the directory can't be made or isn't admin's
+    /// private directory once made.
+    pub fn private_dir(&self, tag: &str) -> io::Result<(CString, SharedDir)> {
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let name = CString::new(format!("{tag}{hex}")).map_err(io::Error::other)?;
+        rfs::mkdirat(&self.fd, &name, Mode::from_raw_mode(0o700))?;
+        let path = self.path.join(name.to_string_lossy().as_ref());
+        let fd = rfs::openat(&self.fd, &name, flags(), Mode::empty())?;
+        let st = rfs::fstat(&fd)?;
+        let me = rustix::process::geteuid().as_raw();
+        if rfs::FileType::from_raw_mode(st.st_mode) != rfs::FileType::Directory
+            || st.st_uid != me
+            || st.st_mode & 0o077 != 0
+        {
+            return Err(problem(&path, "is not the private directory admin made"));
+        }
+        Ok((name, Self { fd, path }))
     }
 
     /// Sets the directory's group through the handle.
@@ -237,7 +277,8 @@ fn remove(dir: BorrowedFd<'_>, name: &CStr, budget: &mut usize) -> rustix::io::R
         Err(e @ (Errno::ISDIR | Errno::PERM)) => {
             let sub = match rfs::openat(dir, name, flags(), Mode::empty()) {
                 Ok(sub) => sub,
-                Err(_) => return Err(e),
+                // An empty directory is removed without being opened.
+                Err(_) => return rfs::unlinkat(dir, name, AtFlags::REMOVEDIR).map_err(|_| e),
             };
             remove_children(sub.as_fd(), budget)?;
             rfs::unlinkat(dir, name, AtFlags::REMOVEDIR)
@@ -333,6 +374,39 @@ mod tests {
         d.remove(c"absent").unwrap();
         assert!(!p.join("shared/sub").exists());
         assert!(p.join("elsewhere/kept").exists());
+    }
+
+    #[test]
+    fn an_empty_directory_admin_cannot_open_is_still_removed() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, p) = tmp();
+        std::fs::create_dir_all(p.join("shared/locked")).unwrap();
+        std::fs::set_permissions(
+            p.join("shared/locked"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let d = SharedDir::open(&p.join("shared")).unwrap().unwrap();
+        d.remove(c"locked").unwrap();
+        assert!(std::fs::symlink_metadata(p.join("shared/locked")).is_err());
+    }
+
+    #[test]
+    fn a_private_dir_is_admins_and_closed_to_others() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let (_d, p) = tmp();
+        std::fs::create_dir(p.join("shared")).unwrap();
+        std::fs::set_permissions(p.join("shared"), std::fs::Permissions::from_mode(0o2770))
+            .unwrap();
+        let d = SharedDir::open(&p.join("shared")).unwrap().unwrap();
+        d.ensure_sticky().unwrap();
+        let m = std::fs::metadata(p.join("shared")).unwrap();
+        assert_eq!(m.mode() & 0o7777, 0o3770);
+        let (name, w) = d.private_dir(".work.").unwrap();
+        let m = std::fs::metadata(w.path()).unwrap();
+        assert_eq!(m.mode() & 0o077, 0);
+        assert!(name.to_str().unwrap().starts_with(".work."));
+        assert_ne!(d.private_dir(".work.").unwrap().0, name);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::secret::{new_realm_id, random_bytes};
 use nbm_journal::{witness_gen_path, write_gen, Actor, Event, JournalFile, RealmEntry, ZERO_HASH};
 use nbm_jws::PublicJwk;
 use nbm_proto::SignerRequest;
-use nbm_store::{create_store, write_config, Head, KeyEntry, KeyState, RealmConfig};
+use nbm_store::{write_config, Head, KeyEntry, KeyState, RealmConfig};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -149,7 +149,7 @@ fn write_files(
         .map_err(|e| ("create.config", io(&paths.config(id), &e)))?;
     fault_point!("create.config");
     let gen: [u8; 32] = random_bytes().map_err(|e| ("create.store", e))?;
-    create_store(&paths.store(id), id, gen).map_err(|e| ("create.store", e.into()))?;
+    crate::new_store::create(paths, id, gen).map_err(|e| ("create.store", e))?;
     write_gen(&paths.witness_dir(), id, gen).map_err(|e| {
         (
             "create.store",

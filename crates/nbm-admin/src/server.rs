@@ -119,34 +119,43 @@ fn ensure_outbox_pending(paths: &Paths) -> Result<(), NbmError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_fail("cannot inspect", &dir, &e)),
     }
-    create_shared_dir(&dir)
+    create_shared_dir(&dir, 0o2770)
 }
 
-/// Makes sure `data/realms/` exists: a fresh mount root has only `data` (contract §2.3), and
-/// `realm.apply` creates each store there. A missing directory is created like the marker
-/// directory (2770, shared group: `front` adds `-wal` and `-shm` files beside each store); an
-/// existing one is left as it is, since a restore may have placed stores in it.
+/// Makes sure `data/realms/` exists, is admin's and has the sticky bit, and gives `data/` the
+/// sticky bit too. `front` can then add files in both, but can't remove, rename or replace
+/// one of admin's: not the store directory or the marker directory in `data/`, and not a
+/// store in `data/realms/`, which is what lets admin open a store by its path. A fresh mount
+/// root has only `data` (contract §2.3), and `realm.apply` creates each store in
+/// `data/realms/`, so a missing store directory is created at 3770 in the shared group;
+/// an existing one only gains the sticky bit, since a restore may have placed stores in it.
 ///
 /// # Errors
-/// `internal` when the path is something other than a directory or can't be created.
+/// `internal` when either path is something other than a directory of admin's, or can't
+/// be created or given its mode.
 fn ensure_stores_dir(paths: &Paths) -> Result<(), NbmError> {
-    let dir = paths.stores_dir();
-    match std::fs::symlink_metadata(&dir) {
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
-            format!("{} exists and is not a directory", dir.display()),
-            "Remove or move that file; admin creates the store directory there.",
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => create_shared_dir(&dir),
-        Err(e) => Err(io_fail("cannot inspect", &dir, &e)),
+    for dir in [paths.data_dir(), paths.stores_dir()] {
+        match SharedDir::open(&dir) {
+            Ok(Some(d)) => d
+                .ensure_sticky()
+                .map_err(|e| io_fail("cannot chmod", &dir, &e))?,
+            Ok(None) => create_shared_dir(&dir, 0o3770)?,
+            Err(e) => {
+                return Err(NbmError::new(
+                    ErrorCode::Internal,
+                    None,
+                    format!("{e}"),
+                    "Give that path back to admin as a directory (owner 64103, group 64100, mode 3770), then start admin again.",
+                ))
+            }
+        }
     }
+    Ok(())
 }
 
-/// Creates `dir` at mode 2770 in the shared group. The group and mode are set through a
+/// Creates `dir` at `mode` in the shared group. The group and mode are set through a
 /// handle opened without following a link (see [`SharedDir::create`]).
-fn create_shared_dir(dir: &std::path::Path) -> Result<(), NbmError> {
+fn create_shared_dir(dir: &std::path::Path, mode: rustix::fs::RawMode) -> Result<(), NbmError> {
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io_fail("cannot create", parent, &e))?;
     }
@@ -170,8 +179,60 @@ fn create_shared_dir(dir: &std::path::Path) -> Result<(), NbmError> {
         }
     }
     // Set explicitly: mkdir's mode is cut by the umask and may drop the setgid bit.
-    d.set_mode(0o2770)
+    d.set_mode(mode)
         .map_err(|e| io_fail("cannot chmod", dir, &e))
+}
+
+/// Notes, in admin's own run directory, that start-up has not finished its work on the
+/// stores. If the note is already there, the last start-up ended before admin was serving
+/// (a store open that ended the process, say), so this one binds the socket first and does
+/// that work afterwards: no store can keep admin from serving.
+struct StartUp {
+    note: std::path::PathBuf,
+    serve_first: bool,
+}
+
+impl StartUp {
+    fn begin(paths: &Paths) -> Result<Self, NbmError> {
+        let dir = paths.admin_dir();
+        std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
+        let note = dir.join("starting");
+        let serve_first = match std::fs::symlink_metadata(&note) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(io_fail("cannot inspect", &note, &e)),
+        };
+        if !serve_first {
+            std::fs::File::create(&note).map_err(|e| io_fail("cannot create", &note, &e))?;
+        }
+        Ok(Self { note, serve_first })
+    }
+
+    fn done(&self) {
+        if let Err(e) = std::fs::remove_file(&self.note) {
+            eprintln!("admin: cannot remove {}: {e}", self.note.display());
+        }
+    }
+}
+
+/// Migrates every store, finishes every interrupted operation, rebuilds the registry and
+/// flushes every realm.
+async fn start_up_work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
+    crate::migrate_stores::migrate_all(ctx).await;
+    let recovery = crate::recover::recover_all(ctx).await?;
+    // A crash after an op's last commit step but before its registry rebuild leaves no
+    // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
+    // instance with no registry file keeps none). A too-new instance journal leaves the
+    // registry as the only realm set admin has, so it is never rewritten then.
+    let (reg_paths, (reg_realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
+    let has_registry = reg_paths.config_dir().join("registry.json").exists();
+    if !too_new && (!reg_realms.is_empty() || has_registry) {
+        ctx.pool
+            .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
+            .await;
+    }
+    crate::flush::flush_all(ctx).await;
+    Ok(recovery)
 }
 
 impl Server {
@@ -227,20 +288,18 @@ impl Server {
         if swept > 0 {
             eprintln!("admin: removed {swept} partial export file(s)");
         }
-        crate::migrate_stores::migrate_all(&ctx).await;
-        let recovery = crate::recover::recover_all(&ctx).await?;
-        // A crash after an op's last commit step but before its registry rebuild leaves no
-        // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
-        // instance with no registry file keeps none). A too-new instance journal leaves the
-        // registry as the only realm set admin has, so it is never rewritten then.
-        let (reg_paths, (reg_realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
-        let has_registry = reg_paths.config_dir().join("registry.json").exists();
-        if !too_new && (!reg_realms.is_empty() || has_registry) {
-            ctx.pool
-                .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
-                .await;
-        }
-        crate::flush::flush_all(&ctx).await;
+        let starting = StartUp::begin(&ctx.paths)?;
+        let recovery = if starting.serve_first {
+            eprintln!(
+                "admin: the last start-up ended before admin was serving; this one serves first and finishes recovery and the flush afterwards"
+            );
+            RecoveryReport::default()
+        } else {
+            // A refusal is not an interrupted start-up: the next start refuses the same way.
+            let report = start_up_work(&ctx).await;
+            starting.done();
+            report?
+        };
         let sock = ctx.paths.admin_sock();
         if let Some(dir) = sock.parent() {
             std::fs::create_dir_all(dir).map_err(|e| io_fail("cannot create", dir, &e))?;
@@ -249,6 +308,15 @@ impl Server {
         let listener = UnixListener::bind(&sock).map_err(|e| io_fail("cannot bind", &sock, &e))?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| io_fail("cannot chmod", &sock, &e))?;
+        if starting.serve_first {
+            let ctx = Arc::clone(&ctx);
+            tokio::spawn(async move {
+                if let Err(e) = start_up_work(&ctx).await {
+                    eprintln!("admin: start-up recovery failed: {} ({})", e.message, e.fix);
+                }
+                starting.done();
+            });
+        }
         Ok(Some(Self {
             listener,
             ctx,
@@ -432,7 +500,7 @@ mod tests {
         std::fs::create_dir(&other).unwrap();
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::os::unix::fs::symlink(&other, p.join("shared")).unwrap();
-        assert!(create_shared_dir(&p.join("shared")).is_err());
+        assert!(create_shared_dir(&p.join("shared"), 0o2770).is_err());
         let mode = std::fs::metadata(&other).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o700);
     }
@@ -441,7 +509,7 @@ mod tests {
     fn a_shared_dir_is_created_at_2770() {
         let d = tempfile::tempdir().unwrap();
         let dir = std::fs::canonicalize(d.path()).unwrap().join("a/shared");
-        create_shared_dir(&dir).unwrap();
+        create_shared_dir(&dir, 0o2770).unwrap();
         let m = std::fs::symlink_metadata(&dir).unwrap();
         assert!(m.is_dir());
         assert_eq!(m.permissions().mode() & 0o7777, 0o2770);

@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.3. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.4. Additive schema changes and store schema 4 (see "Changes in 2.3"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -71,6 +71,14 @@ Contract 2.3 adds to 2.2 and removes no field or shape. It carries additive sche
 - §6.16: new instance warning `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues. §4.7: revoking an access token that is no longer live answers `200` and writes nothing. While the realm's journal is held (free space low, over quota, or a full outbox), revoking a live access token revokes its whole refresh family instead, which RFC 7009 allows. `front` also drops a request body that, after a 2-second grace, arrives slower than 1 KiB/s on average.
 - §4.7: `/revoke` requests count towards the client's `/token` request volume (one count of 300 a minute for both routes). Over it, `/revoke` answers `429` with `Retry-After`, as `/token` does.
 - §6.1: `restore.finalise` may take up to 30 seconds, as `export.snapshot` may, and the client timeout for it is 45 seconds. `restore.finalise` holds the instance configuration lock for its whole run, so `realm.apply`, `realm.tombstone`, realm creation and the finalise of other realms queue behind it; reads and other realms' member ops do not.
+
+## Changes in 2.4
+
+- §6.13, §6.14, §9.5: `member.disable` and `member.reinvite` journal one `user.disabled` or `user.reinvited` line that stands for every session, family and invite they end, with the counts in its `details` (`sessions_ended`, `families_revoked`, `invites_voided`, and `passkeys_removed` for a reinvite). They no longer write a `session.ended`, `family.revoked` or `invite.voided` line per holding. Results are unchanged. Event kinds and line shapes are unchanged.
+- §9.5: while a realm's journal is over its quota, or the journal filesystem is under its free-space floor, the detection-only events `front` stages (`session.ended`, `signout.everywhere`, `family.revoked`, `jti.denied`, `invite.voided`) are counted in one `journal.refused` line per commit, with reasons `held_<event>`, instead of journaled one by one. The store changes they record still happen. Events with a replay effect are journaled as before. The health warning `journal_refused` is not raised for these counts.
+- §6.16: the journal space reserve is released only for an admin op's journal commit, never for a plain flush of staged rows.
+- §6.16 (`intent_open`): while a realm has an unfinished admin operation (health `intent_open`) other than a plain flush, `front` refuses changes that grant access in that realm with `realm_not_ready`; changes that remove access still go through. A rolled-forward `member.disable` or `member.reinvite` ends what the member gained during the interruption without further journal lines (audit `user.holdings_ended`). A rolled-forward `client.rotate` with `revoke_previous`, or a configuration write that leaves a client without `enrolment`, voids that client's outstanding enrolments, as the uninterrupted op does.
+- A member holds at most 64 live realm sessions. A sign-in past that ends the member's oldest live sessions (reason `superseded`).
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
 

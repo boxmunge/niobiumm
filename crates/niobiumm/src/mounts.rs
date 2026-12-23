@@ -168,10 +168,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_planted_file_does_not_block_the_writability_check() {
+    fn a_leftover_file_does_not_block_the_writability_check() {
         let dir = std::env::temp_dir().join(probe_name(Role::Admin).unwrap());
         std::fs::create_dir(&dir).unwrap();
-        // The name the probe used to have, which another writer of the mount could guess.
+        // A leftover file with the name the probe used to have (derived from the pid).
         let pid = std::process::id();
         std::fs::write(dir.join(format!(".mount-probe-admin-{pid}")), b"").unwrap();
         let m = Mount {
@@ -185,7 +185,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_names_are_unpredictable() {
+    fn probe_names_are_random() {
         let (a, b) = (
             probe_name(Role::Admin).unwrap(),
             probe_name(Role::Admin).unwrap(),

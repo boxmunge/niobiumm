@@ -110,7 +110,7 @@ mod tests {
     const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
     /// A journal SQLite treats as hot, naming `super_journal` in its trailer.
-    fn plant(path: &Path, super_journal: &Path) {
+    fn place_journal(path: &Path, super_journal: &Path) {
         let mut j = vec![0u8; 512];
         j[..8].copy_from_slice(&MAGIC);
         j[20..24].copy_from_slice(&512u32.to_be_bytes());
@@ -134,13 +134,13 @@ mod tests {
         create_store(&path, &id, [7; 32]).unwrap();
         // A file SQLite accepts as this store's super-journal: the name pattern, and the
         // store's journal listed inside.
-        let victim = dir.join("victim-mj0123459ab");
+        let target = dir.join("other-mj0123459ab");
         let mut listed = sidecar(&path, "-journal")
             .into_os_string()
             .into_encoded_bytes();
         listed.push(0);
-        std::fs::write(&victim, listed).unwrap();
-        (d, path, victim)
+        std::fs::write(&target, listed).unwrap();
+        (d, path, target)
     }
 
     fn rw(path: &Path) -> Connection {
@@ -152,29 +152,29 @@ mod tests {
     fn without_a_guard_sqlite_plays_a_journal_back() {
         // The hazard the guard exists for: an ordinary first read consumes the journal and
         // deletes the super-journal it names.
-        let (_d, path, victim) = setup();
-        plant(&path, &victim);
+        let (_d, path, target) = setup();
+        place_journal(&path, &target);
         first_byte_read(&rw(&path)).unwrap();
-        assert!(!victim.exists() && !sidecar(&path, "-journal").exists());
+        assert!(!target.exists() && !sidecar(&path, "-journal").exists());
     }
 
     #[test]
     fn a_journal_that_appears_under_the_guard_is_refused_not_played_back() {
-        let (_d, path, victim) = setup();
+        let (_d, path, target) = setup();
         let guard = ReadGuard::take(&path).unwrap();
-        plant(&path, &victim);
+        place_journal(&path, &target);
         let r = first_read(&rw(&path), &path, guard);
         assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
-        assert!(victim.exists() && sidecar(&path, "-journal").exists());
+        assert!(target.exists() && sidecar(&path, "-journal").exists());
     }
 
     #[test]
     fn the_guard_refuses_a_journal_already_there() {
-        let (_d, path, victim) = setup();
-        plant(&path, &victim);
+        let (_d, path, target) = setup();
+        place_journal(&path, &target);
         let r = ReadGuard::take(&path);
         assert!(matches!(r, Err(StoreError::Tampered(_))));
-        assert!(victim.exists() && sidecar(&path, "-journal").exists());
+        assert!(target.exists() && sidecar(&path, "-journal").exists());
     }
 
     #[test]

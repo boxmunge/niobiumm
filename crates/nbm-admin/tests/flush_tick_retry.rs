@@ -46,3 +46,49 @@ async fn tick_finishes_an_unresolved_intent_and_lifts_the_conflict() {
         &call(&ctx, "keys.rotate", json!({"realm": "shop"})).await,
     );
 }
+
+/// Sets the intent record's modification time `secs` into the past.
+fn age_intent(env: &Env, id: &str, secs: u64) {
+    let f = std::fs::File::options()
+        .write(true)
+        .open(env.lib(&format!("witness/{id}.intent")))
+        .unwrap();
+    let then = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(secs))
+        .unwrap();
+    f.set_modified(then).unwrap();
+}
+
+#[tokio::test]
+async fn the_recovery_retry_finishes_an_interrupted_intent_between_ticks() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let copy = Env::new();
+    let fired = arm("keys_rotate.config", &l.env, &copy);
+    ok(
+        "keys.rotate",
+        &l.admin.call("keys.rotate", json!({"realm": "shop"})).await,
+    );
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    let (_signer, rt) = copy.start_killable_signer().await;
+    let ctx = ctx_for(&copy, Moving::at(common::NOW)).await;
+    rt.shutdown_background();
+    nbm_admin::recover_all(&ctx).await.unwrap();
+    let intent = copy.lib(&format!("witness/{id}.intent"));
+    assert!(intent.exists());
+    let _signer = copy.start_signer().await;
+    // A record a running op could still own is left alone.
+    age_intent(&copy, &id, 1);
+    nbm_admin::tick::retry_stale_intents(&ctx).await;
+    assert!(intent.exists(), "a fresh record waits");
+    // Once it has stood for longer, the retry finishes it without a tick.
+    age_intent(&copy, &id, 120);
+    nbm_admin::tick::retry_stale_intents(&ctx).await;
+    assert!(!intent.exists());
+    assert_consistent(&copy, &id);
+}

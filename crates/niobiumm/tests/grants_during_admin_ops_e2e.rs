@@ -18,12 +18,16 @@ use support::oidc::realm;
 use support::*;
 
 const SLUG: &str = "shop";
-const REDEEMS: usize = 24;
+const REDEEMS: usize = 80;
+/// Rounds of four ordinary admin ops run while grants and sign-ins go on.
+const ROUNDS: u64 = 8;
 
-fn display_spec(n: u64) -> Value {
+/// The realm's spec. Every round re-applies it unchanged, as a deploy does: the apply runs
+/// and commits, but the revision stays, so a grant decided from it stays valid.
+fn display_spec(_round: u64) -> Value {
     let mut shop = client("shop", "shop.example.com", &["member"], json!([]));
     shop["post_logout_redirect_uris"] = json!([support::oidc::SIGNED_OUT]);
-    json!({"auth_host": "auth.example.com", "display_name": format!("shop {n}"),
+    json!({"auth_host": "auth.example.com", "display_name": SLUG,
            "roles": ["member"], "clients": [shop]})
 }
 
@@ -45,16 +49,20 @@ fn grants_and_sign_ins_are_never_refused_during_ordinary_admin_ops() {
 
     let (redeems, sign_ins, ops) = std::thread::scope(|s| {
         let redeemer = s.spawn(|| {
-            let mut failures = Vec::new();
+            let (mut failures, mut redeemed) = (Vec::new(), 0_usize);
             for (i, url) in invites.iter().enumerate() {
-                let mut b = Browser::new(&h, &format!("192.0.2.{}", 70 + i));
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                let mut b = Browser::new(&h, &format!("192.0.2.{}", 100 + i));
                 let (status, v) = b.enrol(url, &mut TestAuthenticator::new(), "Cy");
-                if status != 200 {
+                if status == 200 {
+                    redeemed += 1;
+                } else {
                     failures.push(v);
                 }
             }
-            done.store(true, Ordering::SeqCst);
-            failures
+            (failures, redeemed)
         });
         let signer_in = s.spawn(|| {
             let mut failures = Vec::new();
@@ -68,7 +76,7 @@ fn grants_and_sign_ins_are_never_refused_during_ordinary_admin_ops() {
         });
         let who = json!({"realm": SLUG, "user_id": USER});
         let mut ops = 0_u64;
-        while !done.load(Ordering::SeqCst) {
+        for _ in 0..ROUNDS {
             h.admin("member.disable", who.clone());
             h.admin("member.enable", who.clone());
             let rev = h.admin("realm.status", json!({"realm": SLUG}))["revision"]
@@ -81,9 +89,12 @@ fn grants_and_sign_ins_are_never_refused_during_ordinary_admin_ops() {
             h.admin("invite.create", json!({"realm": SLUG, "roles": ["member"]}));
             ops += 4;
         }
+        done.store(true, Ordering::SeqCst);
         (redeemer.join().unwrap(), signer_in.join().unwrap(), ops)
     });
-    assert!(ops >= 8, "admin ops ran alongside: {ops}");
+    let (redeems, redeemed) = redeems;
+    assert_eq!(ops, ROUNDS * 4);
+    assert!(redeemed >= 4, "grants ran alongside: {redeemed}");
     assert!(redeems.is_empty(), "refused redeems: {redeems:?}");
     assert!(sign_ins.is_empty(), "refused sign-ins: {sign_ins:?}");
 }

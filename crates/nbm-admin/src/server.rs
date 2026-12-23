@@ -309,6 +309,10 @@ impl Server {
         let background = [
             crate::flusher::spawn_flusher(Arc::clone(&self.ctx), self.flush_poll),
             crate::tick::spawn_tick(Arc::clone(&self.ctx), self.tick),
+            crate::tick::spawn_recovery_retry(
+                Arc::clone(&self.ctx),
+                crate::tick::RECOVERY_RETRY_EVERY,
+            ),
         ];
         tokio::select! {
             r = self.accept_loop() => return r,

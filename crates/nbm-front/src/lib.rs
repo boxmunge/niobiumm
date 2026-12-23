@@ -11,6 +11,7 @@ mod health;
 
 pub mod account;
 pub mod admin;
+pub mod admin_busy;
 mod audit_origin;
 pub mod cache;
 pub mod ceremony;

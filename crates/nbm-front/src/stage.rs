@@ -312,38 +312,29 @@ fn refuse_grant_while_held(
     )))
 }
 
-/// How long a grant waits, inside its transaction, for an admin operation's record to clear
-/// before it is refused. An uninterrupted op removes its record within milliseconds of its
-/// store commit (or, for a key change, of making its keys), so only an op that was really
-/// interrupted outlasts this.
-const ADMIN_BUSY_WAIT: std::time::Duration = std::time::Duration::from_millis(1000);
-const ADMIN_BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(20);
-
 /// Refuses, inside the transaction, a change that grants access while an admin operation on
-/// the realm is unfinished (its intent record names anything but a plain flush) and stays so
-/// for [`ADMIN_BUSY_WAIT`]: until it is finished, the store may not yet show what it removes,
-/// such as an invite it voids. `admin` writes an intent while holding the store's write lock
-/// and needs no store lock to remove it after its commit, so waiting here can't race or
-/// block it. A record that can't be read refuses too. The whole change rolls back.
+/// the realm is unfinished (its intent record names anything but a plain flush): until it
+/// is finished, the store may not yet show what it removes, such as an invite it voids.
+/// `admin` writes an intent while holding the store's write lock, so this check can't race
+/// one. A moment-long record gets time to clear, before the lock and here, but only once per
+/// record ([`crate::admin_busy`]), so an interrupted op's record is refused at once. A
+/// record that can't be read refuses too. The whole change rolls back.
 fn refuse_grant_while_admin_busy(witness_dir: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
-    let deadline = std::time::Instant::now().checked_add(ADMIN_BUSY_WAIT);
-    loop {
-        let why = match intent_op(witness_dir, realm_id) {
-            Ok(None) => return Ok(()),
-            Ok(Some(op)) if op == FLUSH_INTENT_OP => return Ok(()),
-            Ok(Some(op)) => format!("an admin operation ({op}) is unfinished"),
-            Err(e) => format!("an admin operation record can't be read ({e})"),
-        };
-        if deadline.is_none_or(|d| std::time::Instant::now() >= d) {
-            return Err(StoreError::Refused(NbmError::new(
-                ErrorCode::RealmNotReady,
-                None,
-                format!("realm {realm_id}: changes that grant access are paused: {why}"),
-                "Retry shortly. Admin finishes the operation on its next start or its next tick (within 10 minutes); health shows intent_open.",
-            )));
-        }
-        std::thread::sleep(ADMIN_BUSY_POLL);
+    if crate::admin_busy::clears_in_txn(witness_dir, realm_id) {
+        return Ok(());
     }
+    let why = match intent_op(witness_dir, realm_id) {
+        Ok(None) => return Ok(()),
+        Ok(Some(op)) if op == FLUSH_INTENT_OP => return Ok(()),
+        Ok(Some(op)) => format!("an admin operation ({op}) is unfinished"),
+        Err(e) => format!("an admin operation record can't be read ({e})"),
+    };
+    Err(StoreError::Refused(NbmError::new(
+        ErrorCode::RealmNotReady,
+        None,
+        format!("realm {realm_id}: changes that grant access are paused: {why}"),
+        "Retry shortly. Admin finishes the operation within a minute; health shows intent_open.",
+    )))
 }
 
 /// Runs `f` and stages `events` in one `BEGIN IMMEDIATE` transaction on the realm's store,
@@ -387,6 +378,7 @@ pub async fn staged_write_with<T: Send + 'static>(
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
     let (logger, slug) = (realm.logger.clone(), realm.slug.clone());
     let revision = realm.config.realm.revision;
+    crate::admin_busy::settle(&witness_dir, &realm_id).await;
     realm
         .store
         .write_staged(

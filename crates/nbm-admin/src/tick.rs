@@ -24,6 +24,13 @@ use tokio::task::JoinHandle;
 /// How often the tick runs.
 pub const TICK_EVERY: Duration = Duration::from_secs(600);
 
+/// How often admin retries an unfinished intent between ticks.
+pub const RECOVERY_RETRY_EVERY: Duration = Duration::from_secs(60);
+
+/// An intent record younger than this may belong to an op still running (its own lock
+/// holds it); the retry leaves it to that op.
+const RECOVERY_RETRY_MIN_AGE: Duration = Duration::from_secs(30);
+
 /// What one run found and did.
 #[derive(Debug, Default)]
 pub struct TickReport {
@@ -245,4 +252,53 @@ pub fn spawn_tick(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
             run_tick(&ctx, &mut memory).await;
         }
     })
+}
+
+/// Retries, every `every`, each realm's intent record older than a running op could leave,
+/// so an interrupted op is finished within about a minute rather than at the next tick.
+/// [`recover_realm`] takes the realm's lock, so it never races an op that is running.
+pub fn spawn_recovery_retry(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(
+            tokio::time::Instant::now()
+                .checked_add(every)
+                .unwrap_or_else(tokio::time::Instant::now),
+            every,
+        );
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            retry_stale_intents(&ctx).await;
+        }
+    })
+}
+
+/// One retry pass: realms whose record has stood for [`RECOVERY_RETRY_MIN_AGE`] or more.
+pub async fn retry_stale_intents(ctx: &Ctx) {
+    let dir = ctx.paths.witness_dir();
+    let stale = ctx
+        .pool
+        .run(move || -> Result<Vec<RealmId>, NbmError> {
+            let ids = crate::recover::open_intents(&dir)?;
+            Ok(ids
+                .into_iter()
+                .filter(|id| {
+                    std::fs::symlink_metadata(nbm_journal::witness_intent_path(&dir, id))
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age >= RECOVERY_RETRY_MIN_AGE)
+                })
+                .collect())
+        })
+        .await;
+    match stale {
+        Ok(ids) => {
+            for id in ids {
+                // Its own log says what happened; the tick reports it as well.
+                let _ = recover_realm(ctx, id).await;
+            }
+        }
+        Err(e) => eprintln!("admin: the open intents could not be listed: {}", e.message),
+    }
 }

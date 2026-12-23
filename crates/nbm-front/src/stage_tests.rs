@@ -571,3 +571,45 @@ fn a_grant_waits_for_an_admin_record_that_clears_within_the_wait() {
     clear.join().unwrap();
     assert_eq!(e.users(&rt), 1);
 }
+
+#[test]
+fn after_one_full_wait_grants_refuse_at_once_and_revocations_never_wait_behind_them() {
+    let rt = rt();
+    let e = env(&rt);
+    write_intent_op(&e, "member.reinvite");
+    let start = std::time::Instant::now();
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, two_events()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RealmNotReady);
+    assert!(
+        start.elapsed() >= crate::admin_busy::WAIT,
+        "the first grant waited"
+    );
+    let grants = async {
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            let r = staged_write(&e.ctx, insert_user, two_events()).await;
+            assert_eq!(r.unwrap_err().code, ErrorCode::RealmNotReady);
+        }
+        start.elapsed()
+    };
+    let revoke = async {
+        let start = std::time::Instant::now();
+        staged_write(&e.ctx, |_| Ok(()), revocation())
+            .await
+            .unwrap();
+        start.elapsed()
+    };
+    let (grants, revoked) = rt.block_on(async { tokio::join!(grants, revoke) });
+    assert!(
+        grants < crate::admin_busy::WAIT,
+        "20 later grants took {grants:?}"
+    );
+    assert!(
+        revoked < crate::admin_busy::WAIT,
+        "the revocation took {revoked:?}"
+    );
+    assert_eq!(e.users(&rt), 0);
+    assert_eq!(e.rows(&rt).len(), 1);
+}

@@ -19,11 +19,8 @@ use nbm_store::witness::{read_gen, read_head, witness_gen_path, witness_head_pat
 use nbm_store::{meta, open_store, Meta, OpenMode, Pool, Store, StoreError, STORE_SCHEMA};
 use nbm_types::paths::Paths;
 use nbm_types::{ErrorCode, NbmError, RealmId};
-use rusqlite::Transaction;
 use std::collections::HashMap;
-use std::fs::{OpenOptions, Permissions};
 use std::io;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -521,144 +518,8 @@ impl RealmStores {
     }
 }
 
-impl RealmStore {
-    #[must_use]
-    pub fn realm_id(&self) -> &RealmId {
-        &self.id
-    }
-
-    /// The marker `front` touches after staging events: `data/outbox-pending/<realm_id>`.
-    pub(crate) fn outbox_marker(&self) -> std::path::PathBuf {
-        self.inner
-            .paths
-            .outbox_pending_dir()
-            .join(self.id.to_string())
-    }
-
-    /// The witness directory `admin` writes and `front` reads.
-    pub(crate) fn witness_dir(&self) -> std::path::PathBuf {
-        self.inner.paths.witness_dir()
-    }
-
-    /// Creates the empty marker if it is absent (mode 0660), on the store pool. An existing
-    /// marker is left as it is: `admin` deletes it before flushing, so one that exists still
-    /// announces the rows staged since.
-    pub(crate) async fn touch_outbox_marker(&self) -> io::Result<()> {
-        let path = self.outbox_marker();
-        self.inner
-            .pool
-            .run(move || {
-                match OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o660)
-                    .open(&path)
-                {
-                    // The umask may have narrowed the mode.
-                    Ok(f) => f.set_permissions(Permissions::from_mode(0o660)),
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-                    Err(e) => Err(e),
-                }
-            })
-            .await
-    }
-
-    /// Runs `op` on the open connection after the restore checks pass. The outer error is a
-    /// realm that is not ready; the inner one is the store's own.
-    async fn with_store<T: Send + 'static>(
-        &self,
-        op: impl FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
-    ) -> Result<Result<T, StoreError>, NbmError> {
-        let Some(slot) = self.slot.clone() else {
-            return Err(not_ready(&self.id, NotReadyState::AwaitingFinalise));
-        };
-        slot.touch();
-        let mut conn = slot.conn(&self.id).await?;
-        let (inner, id) = (Arc::clone(&self.inner), self.id);
-        self.inner
-            .pool
-            .run(move || {
-                let opened = inner.refresh(&id, &slot, &mut conn)?;
-                match (opened, conn.as_mut()) {
-                    (Opened::Ready { .. }, Some(s)) => Ok(op(s)),
-                    (Opened::Ready { .. }, None) => Err(NbmError::new(
-                        ErrorCode::Internal,
-                        None,
-                        format!("realm {id} is ready but its store connection is missing"),
-                        "Report this as a bug.",
-                    )),
-                    (Opened::NotReady(state), _) => Err(not_ready(&id, state)),
-                }
-            })
-            .await
-    }
-
-    fn finish<T>(&self, r: Result<Result<T, StoreError>, NbmError>) -> Result<T, NbmError> {
-        r?.map_err(|e| {
-            self.inner.logger.emit_coalesced(
-                &format!("store_error {}", self.id),
-                Line::new(
-                    Level::Error,
-                    "store_error",
-                    format!("realm {}: {e}", self.id),
-                ),
-            );
-            NbmError::from(e)
-        })
-    }
-
-    /// Runs `f` in a read transaction on the pool.
-    ///
-    /// # Errors
-    /// `realm_not_ready` when the restore checks fail; a store error, logged.
-    pub async fn read<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
-    ) -> Result<T, NbmError> {
-        let r = self.with_store(move |s| s.read_tx(f)).await;
-        self.finish(r)
-    }
-
-    /// Runs `f` in a `BEGIN IMMEDIATE` transaction on the pool and commits if it returns `Ok`.
-    ///
-    /// # Errors
-    /// `realm_not_ready` when the restore checks fail; a store error, logged.
-    pub async fn write<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
-    ) -> Result<T, NbmError> {
-        let r = self.write_raw(f).await;
-        self.finish(r)
-    }
-
-    /// Runs `check` in a read transaction and, only when it answers `None`, `f` in a
-    /// `BEGIN IMMEDIATE` one, in one turn of the realm's queue: a request `check` answers
-    /// never takes the write lock. `Err` carries `check`'s answer.
-    ///
-    /// # Errors
-    /// As `write`.
-    pub async fn write_unless<C: Send + 'static, T: Send + 'static>(
-        &self,
-        check: impl FnOnce(&Transaction) -> Result<Option<C>, StoreError> + Send + 'static,
-        f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
-    ) -> Result<Result<T, C>, NbmError> {
-        let r = self
-            .with_store(move |s| match s.read_tx(check)? {
-                Some(c) => Ok(Err(c)),
-                None => s.write_tx(f).map(Ok),
-            })
-            .await;
-        self.finish(r)
-    }
-
-    /// As `write`, but hands the store's own error back unlogged.
-    pub(crate) async fn write_raw<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&Transaction) -> Result<T, StoreError> + Send + 'static,
-    ) -> Result<Result<T, StoreError>, NbmError> {
-        self.with_store(move |s| s.write_tx(f)).await
-    }
-}
+#[path = "store_access.rs"]
+mod access;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

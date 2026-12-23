@@ -35,7 +35,9 @@ impl Policy {
 pub enum AuditError {
     Io(io::Error),
     /// The budget is used up by records inside the retention window; writes resume at `until`.
-    Full { until: i64 },
+    Full {
+        until: i64,
+    },
 }
 
 impl From<io::Error> for AuditError {
@@ -179,7 +181,10 @@ impl Files {
         }
         if k >= self.policy.max_generations {
             let s = span(&self.generation(k))?;
-            let until = s.last.saturating_add(self.policy.retain_secs).saturating_add(1);
+            let until = s
+                .last
+                .saturating_add(self.policy.retain_secs)
+                .saturating_add(1);
             self.full_until = Some(until);
             eprintln!(
                 "signer: audit: refusing to sign: {} files are full and the oldest has records \
@@ -230,14 +235,23 @@ mod tests {
         for at in 0..8 {
             f.append(at, &line(at)).unwrap();
         }
-        assert_eq!(names(d.path()), ["a.jsonl", "a.jsonl.1", "a.jsonl.2", "a.jsonl.3"]);
+        assert_eq!(
+            names(d.path()),
+            ["a.jsonl", "a.jsonl.1", "a.jsonl.2", "a.jsonl.3"]
+        );
         let refused = f.append(8, &line(8));
-        assert!(matches!(refused, Err(AuditError::Full { until: 1_002 })), "{refused:?}");
+        assert!(
+            matches!(refused, Err(AuditError::Full { until: 1_002 })),
+            "{refused:?}"
+        );
         assert!(f.refusing(1_001));
         assert_eq!(span(&f.generation(3)).unwrap().first, 0);
         // Nothing on disk changed, and the refusal holds without reading the files again.
         fs::write(f.generation(3), "not json\n").unwrap();
-        assert!(matches!(f.append(1_001, &line(1_001)), Err(AuditError::Full { .. })));
+        assert!(matches!(
+            f.append(1_001, &line(1_001)),
+            Err(AuditError::Full { .. })
+        ));
     }
 
     #[test]
@@ -264,6 +278,9 @@ mod tests {
             f.append(at, &line(at)).unwrap();
         }
         fs::write(f.generation(3), "not json\n").unwrap();
-        assert!(matches!(f.append(5_000, &line(5_000)), Err(AuditError::Io(_))));
+        assert!(matches!(
+            f.append(5_000, &line(5_000)),
+            Err(AuditError::Io(_))
+        ));
     }
 }

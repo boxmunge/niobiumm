@@ -40,7 +40,12 @@ async fn sign_in_failure_naming_no_member_is_logged_not_recorded() {
     let logged = lines
         .iter()
         .filter(|l| l["event"] == "ceremony_failed")
-        .filter(|l| l["msg"].as_str().unwrap().ends_with("(no audit record: no_member)"))
+        .filter(|l| {
+            l["msg"]
+                .as_str()
+                .unwrap()
+                .ends_with("(no audit record: no_member)")
+        })
         .count();
     assert_eq!(logged, 8);
     // Only the address's failure counter was written.
@@ -73,7 +78,9 @@ async fn sign_in_failures_are_recorded_at_most_five_per_member_per_window() {
     assert_eq!(recorded(&front), 6);
     // The next window starts a fresh budget.
     let now = front.clock.now();
-    front.clock.advance(WINDOW_SECS - now.rem_euclid(WINDOW_SECS));
+    front
+        .clock
+        .advance(WINDOW_SECS - now.rem_euclid(WINDOW_SECS));
     fail(&front, Some(una), 10).await;
     assert_eq!(recorded(&front), 7);
 }

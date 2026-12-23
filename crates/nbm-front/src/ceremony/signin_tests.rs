@@ -369,8 +369,15 @@ async fn r13_handle_from_other_realm_not_found() {
         front.query_i64("SELECT COUNT(*) FROM audit WHERE event = 'signin.failed'"),
         0
     );
-    assert!(front.cap.lines().iter().any(|l| l["event"] == "ceremony_failed"
-        && l["msg"].as_str().unwrap().ends_with("unknown_credential (no audit record: no_member)")));
+    assert!(front
+        .cap
+        .lines()
+        .iter()
+        .any(|l| l["event"] == "ceremony_failed"
+            && l["msg"]
+                .as_str()
+                .unwrap()
+                .ends_with("unknown_credential (no audit record: no_member)")));
 }
 
 /// The raw answer to a finish: status, body text, content type and length.

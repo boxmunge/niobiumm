@@ -196,7 +196,11 @@ mod tests {
             log.record(100 + i / 10, &sig("u1", Some("j"))).unwrap();
         }
         log.record(150, &sig("u2", None)).unwrap();
-        assert_eq!(lines(&path).len(), 2, "only the first line of each key so far");
+        assert_eq!(
+            lines(&path).len(),
+            2,
+            "only the first line of each key so far"
+        );
         // The next signature after the window closes writes the summary, then a new full line.
         log.record(700, &sig("u1", Some("j2"))).unwrap();
         let got = lines(&path);

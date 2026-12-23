@@ -383,10 +383,9 @@ fn dispatch(s: &mut State, caller: Caller, req: SignerRequest) -> Result<Value, 
                 jti: checked.jti,
             };
             s.audit.record(now, &sig).map_err(|e| match e {
-                AuditError::Full { .. } => SignerError::new(
-                    SignerCode::Throttled,
-                    format!("signing is paused: {e}"),
-                ),
+                AuditError::Full { .. } => {
+                    SignerError::new(SignerCode::Throttled, format!("signing is paused: {e}"))
+                }
                 AuditError::Io(e) => {
                     SignerError::internal(format!("cannot write the audit log: {e}"))
                 }

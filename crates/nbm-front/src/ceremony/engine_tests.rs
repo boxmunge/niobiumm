@@ -194,7 +194,11 @@ async fn finish_consumes_row_even_on_failure() {
         0
     );
     assert_eq!(audit_events(&front), ["signin.failed"]);
-    assert_eq!(count(&front, "rate_buckets"), 2, "the address's and the member's");
+    assert_eq!(
+        count(&front, "rate_buckets"),
+        2,
+        "the address's and the member's"
+    );
     let failed: Vec<_> = front
         .cap
         .lines()

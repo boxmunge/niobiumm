@@ -154,9 +154,9 @@ Before any step, `front` bounds its connections itself: at most 256 open connect
 
 Each request goes through these steps in order:
 1. Request-id assignment (a ULID, also echoed as `X-Request-Id`).
-2. At most 128 requests are served at once (except `/healthz`). A request waits up to 5 seconds for a place, then gets `503` with `Retry-After: 1`.
-3. The proxy-token check (except `/healthz`).
-4. A body size limit: 64 KiB on every POST. The body is read whole before the request goes on, and must arrive within 10 seconds (`408` otherwise).
+2. The proxy-token check (except `/healthz`).
+3. A body size limit: 64 KiB on every POST. The body is read whole before the request goes on, and must arrive within 10 seconds (`408` otherwise). At most 128 requests with a body are read or held at once; a request waits up to 5 seconds for a place, then gets `503` with `Retry-After: 1`.
+4. At most 128 requests are served at once (except `/healthz`). A request waits up to 5 seconds for a place, then gets `503` with `Retry-After: 1`. A request not answered within 15 seconds of getting its place is answered `503` with `Retry-After: 1`.
 5. Resolving the client IP: `X-Forwarded-For` must hold exactly one address, which the proxy overwrites (contract §3.3). A missing value, or one with more than one entry, is refused as a proxy misconfiguration (`400` elsewhere, and on the gate the `503` page "This page's sign-in check is misconfigured.", the same page the check gives for a missing or repeated `X-Forwarded-Host`, `X-Forwarded-Method`, `X-Forwarded-Uri` or `route`; contract §5.1 row 2) and logged. The rate-limit **IP key** is the address for IPv4 and the `/64` prefix for IPv6.
 6. Routing by path and `Host`, per contract §3.2.
 7. The realm state check: a realm that isn't `ready` answers every `/r/<realm>/*` path with the `503` maintenance page (contract §4.3, §9.1).

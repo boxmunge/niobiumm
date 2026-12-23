@@ -1,20 +1,25 @@
 //! Fourth layer: request bodies are capped at 64 KiB and must arrive within
-//! [`BODY_TIMEOUT`]; the body is read whole here, before any handler runs.
+//! [`BODY_TIMEOUT`]; the body is read whole here, before admission and any handler. At most
+//! [`BODY_PLACES`] requests with a body are read or held at once: a request waits up to
+//! [`IN_FLIGHT_WAIT`] for a place, then gets `503`. A request without a body takes no place.
 use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
-use crate::http::serve::BODY_TIMEOUT;
+use crate::http::serve::{BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
 use crate::mw::headers::{self, CspNonce};
 use axum::body::Body;
 use axum::body::HttpBody as _;
-use axum::extract::Request;
-use axum::http::header::CONTENT_LENGTH;
+use axum::extract::{Request, State};
+use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use axum::http::request::Parts;
-use axum::http::StatusCode;
-use axum::middleware::{from_fn, Next};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::{from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::Route;
 use http_body_util::{BodyExt as _, LengthLimitError, Limited};
 use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use tower_layer::Layer;
 use tower_service::Service;
 
@@ -35,7 +40,35 @@ pub fn layer() -> impl Layer<
        + Send
        + Sync
        + 'static {
-    from_fn(middleware)
+    layer_with(BODY_PLACES, IN_FLIGHT_WAIT)
+}
+
+/// The places for bodies and how long to wait for one.
+#[derive(Clone)]
+struct Places {
+    free: Arc<Semaphore>,
+    wait: Duration,
+}
+
+pub(crate) fn layer_with(
+    places: usize,
+    wait: Duration,
+) -> impl Layer<
+    Route,
+    Service: Service<Request, Response = Response, Error = Infallible, Future: Send>
+                 + Clone
+                 + Send
+                 + Sync
+                 + 'static,
+> + Clone
+       + Send
+       + Sync
+       + 'static {
+    let places = Places {
+        free: Arc::new(Semaphore::new(places)),
+        wait,
+    };
+    from_fn_with_state(places, middleware)
 }
 
 /// A refusal in the caller's terms: the JSON error (`code`) for a JSON caller, otherwise the
@@ -53,7 +86,19 @@ pub(crate) fn refusal(parts: &Parts, status: StatusCode, code: PageCode) -> Resp
     resp
 }
 
-async fn middleware(req: Request, next: Next) -> Response {
+/// `503` with `Retry-After: 1`: no place came free in time.
+pub(crate) fn busy(parts: &Parts) -> Response {
+    let mut resp = refusal(
+        parts,
+        StatusCode::SERVICE_UNAVAILABLE,
+        PageCode::Unavailable,
+    );
+    resp.headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
+async fn middleware(State(places): State<Places>, req: Request, next: Next) -> Response {
     let (parts, body) = req.into_parts();
     let refuse = |status: StatusCode| refusal(&parts, status, PageCode::BadRequest);
     if let Some(v) = parts.headers.get(CONTENT_LENGTH) {
@@ -66,6 +111,11 @@ async fn middleware(req: Request, next: Next) -> Response {
     if body.is_end_stream() {
         return next.run(Request::from_parts(parts, body)).await;
     }
+    // Held until the response, so the bodies in memory never outnumber the places.
+    let place = tokio::time::timeout(places.wait, Arc::clone(&places.free).acquire_owned()).await;
+    let Ok(Ok(_place)) = place else {
+        return busy(&parts);
+    };
     // Read whole here, against the clock: a body sent slowly, or never finished, is dropped
     // with its connection's place rather than held for as long as the sender likes.
     let read = tokio::time::timeout(BODY_TIMEOUT, Limited::new(body, MAX_BODY).collect()).await;
@@ -99,6 +149,39 @@ mod tests {
 
     fn app() -> Router {
         Router::new().route("/p", post(echo_len)).layer(layer())
+    }
+
+    fn stalled() -> HttpRequest<Body> {
+        HttpRequest::post("/p")
+            .header("content-length", "10")
+            .body(Body::new(Stalled))
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_bodies_wait_for_body_places_only() {
+        let app = Router::new()
+            .route("/p", post(echo_len))
+            .route("/g", axum::routing::get(|| async { "ok" }))
+            .layer(layer_with(1, Duration::from_secs(5)));
+        let held = tokio::spawn(app.clone().oneshot(stalled()));
+        tokio::task::yield_now().await;
+        let started = tokio::time::Instant::now();
+        let over = app.clone().oneshot(stalled()).await.unwrap();
+        assert_eq!(over.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(over.headers()["retry-after"], "1");
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        let get = HttpRequest::get("/g").body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(get).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            held.await.unwrap().unwrap().status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        let ok = HttpRequest::post("/p").body(Body::from("abc")).unwrap();
+        assert_eq!(app.oneshot(ok).await.unwrap().status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -216,12 +299,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stalled_body_is_dropped_with_408() {
-        let req = HttpRequest::post("/p")
-            .header("content-length", "10")
-            .body(Body::new(Stalled))
-            .unwrap();
         let started = tokio::time::Instant::now();
-        let r = app().oneshot(req).await.unwrap();
+        let r = app().oneshot(stalled()).await.unwrap();
         assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
         assert_eq!(started.elapsed(), BODY_TIMEOUT);
         assert_eq!(r.headers()["x-frame-options"], "DENY");

@@ -8,12 +8,12 @@ use crate::fault_point;
 use crate::file::{JournalFile, MAX_LINE_BYTES};
 use crate::intent::{read_intent, remove_intent, write_intent, IntentRecord};
 use crate::line::{Actor, Event, JournalLine, Origin};
-use crate::staged::{journal_held, Refusal, StagedEvent, MAX_STAGED_BYTES};
+use crate::outbox_batch::{read_staged, Batch};
+use crate::staged::journal_held;
 use crate::subject::{check, Scope};
 use crate::witness::{read_head, witness_intent_path, write_head};
 use nbm_store::{meta, outbox, Head, Store, StoreError};
 use nbm_types::{Clock, ErrorCode, NbmError, RealmId};
-use rusqlite::types::ValueRef;
 use rusqlite::Transaction;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -229,66 +229,6 @@ fn check_journal_extends_witness(ctx: &CommitCtx<'_>) -> Result<(), NbmError> {
             "Put back the newest off-box journal copy, then run restore.finalise.",
         )),
     }
-}
-
-/// One outbox row: its `staging_id` and the parsed event or the refusal.
-type StagedRow = (i64, Result<StagedEvent, Refusal>);
-
-/// One commit's share of the outbox, and whether rows remain after it.
-struct Batch {
-    rows: Vec<StagedRow>,
-    more: bool,
-}
-
-/// Spec §4.3 step 2: rows in staging order, at most `OUTBOX_BATCH` of them and at most
-/// `OUTBOX_BATCH_BYTES` (always at least one). A row over `MAX_STAGED_BYTES`, or not text
-/// or blob, is refused without loading its bytes.
-fn read_staged(tx: &Transaction) -> Result<Batch, StoreError> {
-    let sq = |e| StoreError::Sqlite {
-        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-        source: e,
-    };
-    let limit = i64::try_from(OUTBOX_BATCH.saturating_add(1))
-        .map_err(|_| StoreError::Tampered("batch size".into()))?;
-    let max =
-        i64::try_from(MAX_STAGED_BYTES).map_err(|_| StoreError::Tampered("row limit".into()))?;
-    let mut stmt = tx
-        .prepare(
-            "SELECT staging_id, CASE WHEN typeof(event_json) IN ('text', 'blob') \
-             AND octet_length(event_json) <= ?2 THEN event_json END, \
-             typeof(event_json) IN ('text', 'blob') \
-             FROM journal_outbox ORDER BY staging_id LIMIT ?1",
-        )
-        .map_err(sq)?;
-    let mut query = stmt.query(rusqlite::params![limit, max]).map_err(sq)?;
-    let mut batch = Batch {
-        rows: Vec::new(),
-        more: false,
-    };
-    let mut bytes = 0_usize;
-    while let Some(r) = query.next().map_err(sq)? {
-        let id: i64 = r.get(0).map_err(sq)?;
-        let typed: bool = r.get(2).map_err(sq)?;
-        let value = r.get_ref(1).map_err(sq)?;
-        let size = match value {
-            ValueRef::Text(b) | ValueRef::Blob(b) => b.len(),
-            _ => 0,
-        };
-        let full = batch.rows.len() >= OUTBOX_BATCH
-            || (!batch.rows.is_empty() && bytes.saturating_add(size) > OUTBOX_BATCH_BYTES);
-        if full {
-            batch.more = true;
-            break;
-        }
-        bytes = bytes.saturating_add(size);
-        let parsed = match value {
-            ValueRef::Text(b) | ValueRef::Blob(b) => StagedEvent::parse(b),
-            _ if typed => Err(Refusal::TooLarge),
-            _ => Err(Refusal::BadJson),
-        };
-        batch.rows.push((id, parsed));
-    }
-    Ok(batch)
 }
 
 /// What one commit journals: its lines, the outbox rows it consumes, and whether more

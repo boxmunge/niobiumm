@@ -17,33 +17,55 @@ fn warning(code: &str, message: impl Into<String>) -> Value {
     json!({"code": code, "message": message.into()})
 }
 
-/// The signer's ping answer: whether it throttles, and which realms.
-fn parse_ping(v: &Value) -> Option<(bool, BTreeSet<String>)> {
+/// The signer's ping answer.
+struct Ping {
+    throttled: bool,
+    realms: BTreeSet<String>,
+    audit_counts_only: bool,
+}
+
+fn parse_ping(v: &Value) -> Option<Ping> {
     let realms = v
         .get("throttled_realms")?
         .as_array()?
         .iter()
         .map(|r| r.as_str().map(str::to_owned))
         .collect::<Option<_>>()?;
-    Some((v.get("throttled")?.as_bool()?, realms))
+    Some(Ping {
+        throttled: v.get("throttled")?.as_bool()?,
+        realms,
+        audit_counts_only: v.get("audit_counts_only")?.as_bool()?,
+    })
 }
 
-/// `ok` / `throttled` / `unreachable`, plus the realms the signer is throttling.
-async fn signer_status(ctx: &Ctx) -> (&'static str, BTreeSet<String>) {
+/// `ok` / `throttled` / `unreachable`, the realms the signer is throttling, and the
+/// instance warning for a signer audit that counts rather than records each signature.
+async fn signer_status(ctx: &Ctx) -> (&'static str, BTreeSet<String>, Option<Value>) {
     let reply = match ctx.signer.call(SignerRequest::Ping {}).await {
         Ok(v) => v,
         Err(e) => {
             eprintln!("admin: health: the signer is unreachable: {e}");
-            return ("unreachable", BTreeSet::new());
+            return ("unreachable", BTreeSet::new(), None);
         }
     };
     match parse_ping(&reply) {
-        Some((throttled, realms)) => (if throttled { "throttled" } else { "ok" }, realms),
+        Some(p) => (
+            if p.throttled { "throttled" } else { "ok" },
+            p.realms,
+            p.audit_counts_only.then(audit_warning),
+        ),
         None => {
             eprintln!("admin: health: the signer's ping answer is malformed: {reply}");
-            ("unreachable", BTreeSet::new())
+            ("unreachable", BTreeSet::new(), None)
         }
     }
+}
+
+fn audit_warning() -> Value {
+    warning(
+        "signer_audit_counts_only",
+        "The signer audit holds its full 7 days of records, so it now counts signatures per realm, key and kind instead of recording each one. Signing continues. Per-signature records resume as the oldest records pass 7 days; check which realm signs so much.",
+    )
 }
 
 /// Whether the non-retired public keys in the configuration are the signer's keys.
@@ -211,7 +233,7 @@ fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> 
 }
 
 pub async fn health(ctx: &Ctx) -> Value {
-    let (signer, throttled) = signer_status(ctx).await;
+    let (signer, throttled, audit) = signer_status(ctx).await;
     let found = inspect_all(ctx).await;
     let now = ctx.clock.now();
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
@@ -241,7 +263,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         }));
     }
     let paths = ctx.paths.clone();
-    let (journal_writable, unknown) = ctx
+    let (journal_writable, mut unknown) = ctx
         .pool
         .run(move || {
             let writable = std::fs::OpenOptions::new()
@@ -257,6 +279,7 @@ pub async fn health(ctx: &Ctx) -> Value {
             (writable, warnings)
         })
         .await;
+    unknown.extend(audit);
     json!({
         "version": env!("CARGO_PKG_VERSION"), "contract": 2, "store_schema": STORE_SCHEMA,
         "signer": signer, "journal_writable": journal_writable,
@@ -279,6 +302,16 @@ mod tests {
             .contains("reserve has been released"));
         let unknown = space_warning(Err(std::io::Error::other("x")), true, 100).unwrap();
         assert_eq!(unknown["code"], "journal_space_low");
+    }
+
+    #[test]
+    fn ping_with_a_counting_audit_raises_the_instance_warning() {
+        let p = json!({"throttled": false, "throttled_realms": [], "audit_counts_only": true});
+        let parsed = parse_ping(&p).unwrap();
+        assert!(!parsed.throttled && parsed.audit_counts_only);
+        assert_eq!(audit_warning()["code"], "signer_audit_counts_only");
+        // An answer without the field is malformed: signer and admin ship together.
+        assert!(parse_ping(&json!({"throttled": false, "throttled_realms": []})).is_none());
     }
 
     #[test]

@@ -383,7 +383,9 @@ async fn sign_rate_limit_per_aud() {
     let h = start().await;
     let mut c = h.conn().await;
     ready_realm(&mut c).await;
-    assert_eq!(c.ok(json!({"op":"ping"})).await["throttled"], false);
+    let ping = c.ok(json!({"op":"ping"})).await;
+    assert_eq!(ping["throttled"], false);
+    assert_eq!(ping["audit_counts_only"], false);
     for _ in 0..100 {
         c.ok(sign_req("id_token", id_claims(T0))).await;
     }

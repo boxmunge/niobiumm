@@ -8,6 +8,7 @@
 compile_error!("test-hooks is for debug builds only");
 
 mod audit;
+mod audit_counts;
 mod audit_files;
 mod claims;
 mod keys;

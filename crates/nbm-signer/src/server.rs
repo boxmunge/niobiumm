@@ -15,7 +15,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
 
-use crate::audit::{AuditError, AuditLog, Signature};
+use crate::audit::{AuditLog, Signature};
 use crate::audit_files::Policy;
 use crate::claims::{self, wire};
 use crate::keys::KeyStore;
@@ -195,6 +195,10 @@ impl Server {
                 STOP_GRACE.as_secs()
             );
         }
+        // Counts still open would otherwise be lost with the process.
+        let mut s = lock(&state);
+        let now = s.clock.now();
+        s.audit.flush(now);
     }
 }
 
@@ -352,7 +356,8 @@ fn dispatch(s: &mut State, caller: Caller, req: SignerRequest) -> Result<Value, 
     let now = s.clock.now();
     match req {
         SignerRequest::Ping {} => Ok(json!({
-            "throttled": s.limits.throttled(now) || s.audit.refusing(now),
+            "throttled": s.limits.throttled(now),
+            "audit_counts_only": s.audit.counts_only(now),
             "throttled_realms": s.limits.throttled_realms(now).iter().map(ToString::to_string).collect::<Vec<_>>(),
         })),
         SignerRequest::Sign {
@@ -382,14 +387,9 @@ fn dispatch(s: &mut State, caller: Caller, req: SignerRequest) -> Result<Value, 
                 caller_uid: caller.uid,
                 jti: checked.jti,
             };
-            s.audit.record(now, &sig).map_err(|e| match e {
-                AuditError::Full { .. } => {
-                    SignerError::new(SignerCode::Throttled, format!("signing is paused: {e}"))
-                }
-                AuditError::Io(e) => {
-                    SignerError::internal(format!("cannot write the audit log: {e}"))
-                }
-            })?;
+            s.audit
+                .record(now, &sig)
+                .map_err(|e| SignerError::internal(format!("cannot write the audit log: {e}")))?;
             Ok(json!({"token": token}))
         }
         SignerRequest::KeyGenerate { realm_id } => {

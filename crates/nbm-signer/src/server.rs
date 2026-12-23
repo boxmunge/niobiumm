@@ -145,11 +145,11 @@ impl Server {
                 clock.now(),
             )
             .map_err(|e| {
-                NbmError::io(
-                    "cannot open the signer audit in",
-                    &keys_dir,
-                    &e,
-                    "check the keys volume",
+                NbmError::new(
+                    ErrorCode::Internal,
+                    None,
+                    format!("cannot open the signer audit: {e}"),
+                    "Check that this path is a regular file the signer can read and write, on the keys volume, then start the signer again.",
                 )
             })?,
             clock,

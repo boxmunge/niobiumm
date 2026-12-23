@@ -118,6 +118,11 @@ pub struct AuditLog {
     last_sweep: i64,
 }
 
+/// `e` with the file it concerns in its message, so a start-up failure names it.
+fn naming(path: &Path, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+}
+
 /// Where the signatures not yet in a line are kept, beside the audit at `path`.
 fn held_path(path: &Path) -> PathBuf {
     path.with_extension("held.json")
@@ -131,7 +136,9 @@ impl AuditLog {
     /// # Errors
     /// The held file can't be read, or the note can't be written.
     pub fn open(path: PathBuf, policy: Policy, now: i64) -> io::Result<Self> {
-        let (held, found) = HeldFile::open(held_path(&path))?;
+        let held_at = held_path(&path);
+        let (held, found) = HeldFile::open(held_at.clone()).map_err(|e| naming(&held_at, &e))?;
+        let audit_at = path.clone();
         let mut log = Self {
             files: Files::new(path, policy),
             windows: HashMap::with_capacity(MAX_WINDOWS),
@@ -154,7 +161,7 @@ impl AuditLog {
                 );
                 let note =
                     json!({"at": now, "event": "audit.counts_restored", "signatures": total});
-                log.note(now, &note)?;
+                log.note(now, &note).map_err(|e| naming(&audit_at, &e))?;
             }
             Found::Unreadable { moved_to, reason } => {
                 eprintln!(
@@ -163,10 +170,10 @@ impl AuditLog {
                 );
                 let note = json!({"at": now, "event": "audit.held_unreadable",
                                   "moved_to": moved_to.display().to_string()});
-                log.note(now, &note)?;
+                log.note(now, &note).map_err(|e| naming(&audit_at, &e))?;
             }
         }
-        log.held.save(true)?;
+        log.held.save(true).map_err(|e| naming(&held_at, &e))?;
         Ok(log)
     }
 

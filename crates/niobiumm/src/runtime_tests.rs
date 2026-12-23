@@ -81,6 +81,24 @@ fn compose_limits_match_the_budget() {
     }
 }
 
+/// Front's descriptor limit covers its connection cap with room for its stores, and no role is
+/// left down by Docker after a crash or a reboot.
+#[test]
+fn compose_front_nofile_covers_its_connections() {
+    let v = compose_value("front", "nofile");
+    assert_eq!(v, "{ soft: 1024, hard: 1024 }", "front: compose nofile");
+    // Three descriptors (store, -wal, -shm) for each open store, for at least 200 realms.
+    let cap = nbm_front::http::serve::MAX_CONNECTIONS;
+    assert!(
+        cap + 3 * 200 + 32 <= 1024,
+        "MAX_CONNECTIONS {cap} outgrew nofile 1024"
+    );
+    assert!(
+        COMPOSE.contains("\n  restart: unless-stopped\n"),
+        "restart policy"
+    );
+}
+
 #[test]
 fn contract_budget_matches_the_code() {
     let doc: Value = serde_json::from_str(CONTRACT).expect("resource-budget.json parses");

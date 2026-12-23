@@ -7,12 +7,15 @@
 # mem_limit and pids_limit are the recommended values of contract §2.5
 # (contract/v2/resource-budget.json): each role's thread count is fixed in the binary,
 # not taken from the host's CPU count. Unit tests hold the three in step.
+# restart: unless-stopped brings a role back after a crash, a daemon restart or a host reboot
+# (each role exits 0 on the SIGTERM a shutdown sends, so on-failure would leave it down after
+# a reboot). A role the control plane stops, as for a restore, stays stopped.
 
 x-hardening: &hardening
   image: ${NBM_IMAGE:?set NBM_IMAGE to the image reference}
   read_only: true
   cap_drop: [ALL]
-  restart: "no"
+  restart: unless-stopped
 
 services:
   signer:
@@ -107,6 +110,11 @@ services:
     # SQLite's heap is capped at 64 MiB inside this (crates/niobiumm/src/heap.rs).
     mem_limit: 96m
     pids_limit: 64
+    # 256 connections (MAX_CONNECTIONS in crates/nbm-front/src/http/serve.rs), plus three
+    # descriptors (store, -wal, -shm) per open realm store and a few for the listener, the
+    # signer socket and brand image reads.
+    ulimits:
+      nofile: { soft: 1024, hard: 1024 }
     depends_on:
       signer: { condition: service_healthy }
       admin: { condition: service_healthy }

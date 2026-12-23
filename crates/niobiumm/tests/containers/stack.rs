@@ -317,12 +317,13 @@ impl Stack {
         )
     }
 
-    /// Waits until the service's container has exited and returns its exit code.
+    /// Waits until the service's container has exited and returns its exit code. Under the
+    /// reference restart policy a container that exited non-zero shows as `restarting`.
     pub fn wait_exited(&self, service: &str, within: Duration) -> i64 {
         let start = Instant::now();
         loop {
             let state = self.inspect(service)["State"].clone();
-            if state["Status"] == "exited" {
+            if state["Status"] == "exited" || state["Status"] == "restarting" {
                 return state["ExitCode"].as_i64().expect("ExitCode is an integer");
             }
             assert!(

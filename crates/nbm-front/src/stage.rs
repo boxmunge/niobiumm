@@ -5,7 +5,7 @@ use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use nbm_store::witness::{journal_full, space_low};
+use nbm_store::witness::{intent_op, journal_full, space_low, FLUSH_INTENT_OP};
 use nbm_store::{outbox, StoreError};
 use nbm_types::{
     canonical_json, ClientId, ErrorCode, InviteId, NbmError, RealmId, RoleName, Ulid, UserId,
@@ -312,6 +312,26 @@ fn refuse_grant_while_held(
     )))
 }
 
+/// Refuses, inside the transaction, a change that grants access while an admin operation on
+/// the realm is unfinished (its intent record names anything but a plain flush): until it
+/// is finished, the store may not yet show what it removes, such as an invite it voids.
+/// `admin` writes an intent while holding the store's write lock, so this check can't race
+/// one. A record that can't be read refuses too. The whole change rolls back.
+fn refuse_grant_while_admin_busy(witness_dir: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
+    let why = match intent_op(witness_dir, realm_id) {
+        Ok(None) => return Ok(()),
+        Ok(Some(op)) if op == FLUSH_INTENT_OP => return Ok(()),
+        Ok(Some(op)) => format!("an admin operation ({op}) is unfinished"),
+        Err(e) => format!("an admin operation record can't be read ({e})"),
+    };
+    Err(StoreError::Refused(NbmError::new(
+        ErrorCode::RealmNotReady,
+        None,
+        format!("realm {realm_id}: changes that grant access are paused: {why}"),
+        "Retry shortly. Admin finishes the operation on its next start or retry; health shows intent_open.",
+    )))
+}
+
 /// Runs `f` and stages `events` in one `BEGIN IMMEDIATE` transaction on the realm's store,
 /// then touches `data/outbox-pending/<realm_id>` so `admin` flushes soon. The touch runs on the
 /// store's pool thread right after the commit, so it happens even if the caller stops waiting.
@@ -358,6 +378,7 @@ pub async fn staged_write_with<T: Send + 'static>(
             move |tx| {
                 let (out, events) = f(tx)?;
                 if events.iter().any(|e| e.event.grants_access()) {
+                    refuse_grant_while_admin_busy(&witness_dir, &realm_id)?;
                     refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
                 }
                 for event in &events {

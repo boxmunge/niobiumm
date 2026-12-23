@@ -149,11 +149,20 @@ mod tests {
     fn running_size_matches_the_encoded_result() {
         let mut size = Budget::new();
         let (mut m, mut i) = (Vec::new(), Vec::new());
-        assert_eq!(size.bytes, json!({"members": [], "pending_invites": []}).to_string().len());
+        assert_eq!(
+            size.bytes,
+            json!({"members": [], "pending_invites": []})
+                .to_string()
+                .len()
+        );
         for n in 0..3 {
-            assert!(size.push(&mut m, json!({"user_id": n, "display_name": "Zoë \"Z\"\n"})).unwrap());
+            assert!(size
+                .push(&mut m, json!({"user_id": n, "display_name": "Zoë \"Z\"\n"}))
+                .unwrap());
         }
-        assert!(size.push(&mut i, json!({"invite_id": "inv", "roles": ["a", "b"]})).unwrap());
+        assert!(size
+            .push(&mut i, json!({"invite_id": "inv", "roles": ["a", "b"]}))
+            .unwrap());
         let whole = json!({"members": m, "pending_invites": i}).to_string();
         assert_eq!(size.bytes, whole.len());
     }

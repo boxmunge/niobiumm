@@ -264,7 +264,9 @@ impl Req<'_> {
         headers: &HeaderMap,
     ) -> Result<Response, NbmError> {
         if let Some(hider) = cookies::gate_hider(headers) {
-            return Ok(gate::cookie_unreadable(self.state, realm, self.nonce, &hider));
+            return Ok(gate::cookie_unreadable(
+                self.state, realm, self.nonce, &hider,
+            ));
         }
         let Some(value) = cookie::read(headers) else {
             return self.sign_in(realm, plan, false);

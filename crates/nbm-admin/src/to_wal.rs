@@ -27,7 +27,7 @@ const COPY_TAG: &str = ".sqlite.to-wal.";
 /// The most store-directory entries the start-up clean-up looks at.
 const CLEAR_SCAN_MAX: usize = 4096;
 
-fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
+pub(crate) fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
     NbmError::io(
         what,
         path,
@@ -36,7 +36,7 @@ fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
     )
 }
 
-fn cstring(s: String) -> Result<CString, NbmError> {
+pub(crate) fn cstring(s: String) -> Result<CString, NbmError> {
     CString::new(s).map_err(|e| {
         NbmError::new(
             ErrorCode::Internal,
@@ -259,7 +259,7 @@ fn convert(
 }
 
 /// The metadata of the entry `name`, opened without following it; `None` when absent.
-fn entry_meta(
+pub(crate) fn entry_meta(
     dir: &SharedDir,
     name: &CStr,
     path: &Path,
@@ -271,7 +271,7 @@ fn entry_meta(
 
 /// Checks that the new copy is a regular file of admin's, mode 0600, with one name, and
 /// returns its device and inode.
-fn check_fresh(f: &File, copy: &Path) -> Result<(u64, u64), NbmError> {
+pub(crate) fn check_fresh(f: &File, copy: &Path) -> Result<(u64, u64), NbmError> {
     let m = f.metadata().map_err(|e| io_fail("cannot read", copy, &e))?;
     let me = rustix::process::geteuid().as_raw();
     let mode = m.mode() & 0o7777;
@@ -293,7 +293,7 @@ fn check_fresh(f: &File, copy: &Path) -> Result<(u64, u64), NbmError> {
 
 /// Checks, through admin's own descriptor, that the copy is the switched one (WAL header
 /// bytes), then gives it the store's group and mode and fsyncs it.
-fn prepare_copy(f: &File, copy: &Path, gid: u32) -> Result<(), NbmError> {
+pub(crate) fn prepare_copy(f: &File, copy: &Path, gid: u32) -> Result<(), NbmError> {
     let fail = |e: std::io::Error| io_fail("cannot prepare", copy, &e);
     let mut header = [0u8; 20];
     f.read_exact_at(&mut header, 0).map_err(fail)?;

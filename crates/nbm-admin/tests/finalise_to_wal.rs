@@ -287,6 +287,7 @@ async fn a_wal_with_frames_beside_a_put_back_wal_snapshot_is_refused_untouched()
     let v = finalise(&r.admin, json!({"realm": "shop"})).await;
     assert_eq!(refused(&v), ("conflict".into(), Some("/args/realm".into())), "{v}");
     assert!(v["error"]["message"].as_str().unwrap().contains("-wal"), "{v}");
+    assert!(!v["error"]["fix"].as_str().unwrap().contains("emove"), "{v}");
     assert_eq!(std::fs::read(r.env.store_path(&id)).unwrap(), std::fs::read(&snap).unwrap());
     let side = r.env.lib(&format!("data/realms/{id}.sqlite-wal"));
     assert_eq!(std::fs::read(side).unwrap(), wal);
@@ -316,6 +317,49 @@ async fn a_crash_after_finalise_with_frames_in_the_wal_comes_back_ready() {
         &back.admin.call("realm.status", json!({"realm": "shop"})).await,
     );
     assert_eq!(s["state"], "ready", "{s}");
+}
+
+/// A store whose main file lags behind its own `-wal` (an earlier release sealed a finalise
+/// without a checkpoint, then stopped uncleanly) comes back ready at start, with what the
+/// `-wal` held: admin folds a private copy in.
+#[tokio::test]
+async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"].as_str().unwrap().to_owned();
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    ok("restore.finalise", &finalise(&r.admin, json!({"realm": "shop"})).await);
+    let stopped = Env::new();
+    copy_root(&r.env, &stopped);
+    let path = stopped.store_path(&id);
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let gen: Vec<u8> = c
+        .query_row("SELECT data_generation FROM meta", [], |r| r.get(0))
+        .unwrap();
+    // The main file gets another generation; the witnessed one, and a member added after
+    // the finalise, stay only in the -wal.
+    c.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET data_generation = zeroblob(32); \
+         PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+    .unwrap();
+    c.execute("UPDATE meta SET data_generation = ?1", [&gen]).unwrap();
+    c.execute_batch(&member_sql("01jf4000000000000000000001", "Wal", false, 0, 5))
+        .unwrap();
+    std::mem::forget(c);
+    let wal = path.with_extension("sqlite-wal");
+    assert!(std::fs::metadata(&wal).unwrap().len() > 0);
+    let back = restart(stopped).await;
+    let s = ok(
+        "realm.status",
+        &back.admin.call("realm.status", json!({"realm": "shop"})).await,
+    );
+    assert_eq!(s["state"], "ready", "{s}");
+    let m = ok(
+        "member.list",
+        &back.admin.call("member.list", json!({"realm": "shop"})).await,
+    );
+    assert!(m.to_string().contains("\"Wal\""), "{m}");
 }
 
 /// A journal placed beside the copy while it is being made is refused, never played back,

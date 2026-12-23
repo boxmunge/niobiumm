@@ -161,7 +161,7 @@ pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta
             ErrorCode::Conflict,
             "/args/realm",
             format!("The restored store of {slug} can't be used: {m}."),
-            "Remove that -wal and the -shm beside it, restart the identity service, then run restore.finalise again.",
+            "Put the snapshot back as contract §9.2 step 3 describes, then run restore.finalise again.",
         ),
         other => to_nbm(other),
     })?;

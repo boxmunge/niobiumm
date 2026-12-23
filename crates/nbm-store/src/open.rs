@@ -1,5 +1,5 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
-use crate::admin_conn::{explain_interrupt, configure_admin_conn};
+use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
 use crate::hot_journal::{first_read, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::migrate::compiled_migrations;

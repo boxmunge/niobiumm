@@ -119,7 +119,10 @@ pub fn gate_hider(headers: &HeaderMap) -> Option<String> {
     })?;
     let pair = line.get(at..).unwrap_or_default();
     let pair = pair.get(pair.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
-    let name = pair.split(|b| matches!(b, b'=' | b';')).next().unwrap_or_default();
+    let name = pair
+        .split(|b| matches!(b, b'=' | b';'))
+        .next()
+        .unwrap_or_default();
     let name = name.get(..HIDER_NAME_MAX).unwrap_or(name);
     Some(nbm_types::logtext::one_line(
         &String::from_utf8_lossy(name),
@@ -277,7 +280,11 @@ mod tests {
 
     #[test]
     fn app_cookies_with_balanced_quotes_never_hide_the_gate_cookie() {
-        for app in [&br#"prefs="{\"a\": 1}""#[..], br#"prefs={"a":"b"}"#, br#"x="a b""#] {
+        for app in [
+            &br#"prefs="{\"a\": 1}""#[..],
+            br#"prefs={"a":"b"}"#,
+            br#"x="a b""#,
+        ] {
             let joined = [app, b"; __Host-bm-gate=S"].concat();
             for h in [cookies(&[&joined]), cookies(&[app, b"__Host-bm-gate=S"])] {
                 assert!(!gate_hidden(&h), "{}", String::from_utf8_lossy(app));

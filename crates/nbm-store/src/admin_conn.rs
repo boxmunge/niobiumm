@@ -48,7 +48,10 @@ pub(crate) fn configure_admin_conn(conn: &mut Connection) -> Result<(), StoreErr
     configure_admin_conn_with(conn, ADMIN_STATEMENT_LIMIT)
 }
 
-pub(crate) fn configure_admin_conn_with(conn: &mut Connection, limit: Duration) -> Result<(), StoreError> {
+pub(crate) fn configure_admin_conn_with(
+    conn: &mut Connection,
+    limit: Duration,
+) -> Result<(), StoreError> {
     settings(conn).map_err(|e| StoreError::sqlite(conn, e))?;
     bound_statements(conn, limit).map_err(|e| StoreError::sqlite(conn, e))
 }

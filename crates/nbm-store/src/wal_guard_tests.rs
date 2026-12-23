@@ -42,7 +42,10 @@ fn a_wal_with_frames_beside_a_put_back_store_is_refused() {
     let snap_path = new_store(snap.path(), [2; 32]);
     fs::copy(&snap_path, &old_path).unwrap();
     let e = refuse_foreign_wal(&old_path, Some([1; 32])).unwrap_err();
-    assert!(matches!(&e, StoreError::Tampered(m) if m.contains("-wal")), "{e}");
+    assert!(
+        matches!(&e, StoreError::Tampered(m) if m.contains("-wal")),
+        "{e}"
+    );
     // Without the -wal the put-back is an ordinary restore.
     fs::remove_file(sidecar(&old_path, "-wal")).unwrap();
     let _ = fs::remove_file(sidecar(&old_path, "-shm"));

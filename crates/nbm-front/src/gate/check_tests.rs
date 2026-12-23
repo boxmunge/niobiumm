@@ -641,3 +641,29 @@ async fn check_sets_log_realm() {
         .unwrap();
     assert_eq!(access["realm"], "shop", "{access}");
 }
+
+/// A cookie whose quoting could hide the gate cookie inside its value is answered with a page
+/// asking for the site's cookies to be cleared: never a sign-in loop, and nothing is written.
+/// Quoting after the gate cookie never hides it.
+#[tokio::test]
+async fn quoting_that_could_hide_the_gate_cookie_asks_to_clear_cookies() {
+    let g = Gated::new().await;
+    let c = g.seed_gate(SITE).await;
+    let before = g.snapshot();
+    for line in [
+        format!("x=\"a; __Host-bm-gate={c}"),
+        format!("x=\"\\\"a; __Host-bm-gate={c}; z=\"y\""),
+    ] {
+        let mut h = forwarded(SITE, "GET", URI);
+        h.push(("sec-fetch-mode".into(), "navigate".into()));
+        h.push(("cookie".into(), line.clone()));
+        let got = g.raw("GET", "/gate/check?route=web", &h).await;
+        assert_page(&got, StatusCode::BAD_REQUEST, "gate-cookie-unreadable");
+        assert!(got.1.get("location").is_none(), "{line}");
+    }
+    assert_eq!(before, g.snapshot());
+    assert!(g.log_text().contains("gate_cookie_unreadable"));
+    let mut h = forwarded(SITE, "GET", URI);
+    h.push(("cookie".into(), format!("__Host-bm-gate={c}; x=\"a")));
+    ok(&g.raw("GET", "/gate/check?route=web", &h).await);
+}

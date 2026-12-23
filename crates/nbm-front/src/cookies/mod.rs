@@ -29,25 +29,77 @@ pub fn origin_matches(headers: &HeaderMap, host: &Host) -> bool {
 /// Every gate cookie name starts with this (contract §7).
 const GATE_PREFIX: &[u8] = b"__Host-bm-gate";
 
-/// True when a double-quoted region of the request's `Cookie` headers, read as one line joined
-/// with `; ` the way a proxy may join them, contains a `;`. A proxy that strips gate cookies
-/// splits on every `;` and one that honours quotes does not, so no gate cookie is read from
-/// such a request.
-fn quote_spans_separator(headers: &HeaderMap) -> bool {
-    let mut open = false;
-    for h in headers.get_all(COOKIE) {
-        if open {
+/// The ways a cookie parser may read double quotes: a quote may open a quoted region
+/// anywhere, or only as the first byte of a value; and a backslash inside one may escape the
+/// next byte, or not.
+const GRAMMARS: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+/// The request's `Cookie` headers as one line, joined with `; ` the way a proxy may join them.
+fn joined(headers: &HeaderMap) -> Vec<u8> {
+    let mut line = Vec::new();
+    for (i, h) in headers.get_all(COOKIE).iter().enumerate() {
+        if i > 0 {
+            line.extend_from_slice(b"; ");
+        }
+        line.extend_from_slice(h.as_bytes());
+    }
+    line
+}
+
+/// Where each gate cookie's pair begins in `line`, splitting on every `;` as front does.
+fn gate_pairs(line: &[u8]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut at: usize = 0;
+    for pair in line.split(|b| *b == b';') {
+        let lead = pair.iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if pair.get(lead..).is_some_and(|p| p.starts_with(GATE_PREFIX)) {
+            starts.push(at.saturating_add(lead));
+        }
+        at = at.saturating_add(pair.len()).saturating_add(1);
+    }
+    starts
+}
+
+/// Whether, under one quote grammar, a quoted region is open at any of `starts`.
+fn open_at(line: &[u8], starts: &[usize], value_start_only: bool, escapes: bool) -> bool {
+    let (mut open, mut escaped, mut in_name, mut value_start) = (false, false, true, false);
+    for (i, &b) in line.iter().enumerate() {
+        if open && starts.contains(&i) {
             return true;
         }
-        for &b in h.as_bytes() {
+        if open {
             match b {
-                b'"' => open = !open,
-                b';' if open => return true,
+                _ if escaped => escaped = false,
+                b'\\' if escapes => escaped = true,
+                b'"' => open = false,
                 _ => {}
             }
+            continue;
+        }
+        match b {
+            b';' => (in_name, value_start) = (true, false),
+            b'=' if in_name => (in_name, value_start) = (false, true),
+            b'"' if !value_start_only || value_start => (open, value_start) = (true, false),
+            b' ' | b'\t' => {}
+            _ => value_start = false,
         }
     }
     false
+}
+
+/// True when a parser that honours double quotes, in any of [`GRAMMARS`], would read a gate
+/// cookie's pair as part of an earlier cookie's value: a quoted region opened before it is
+/// still open where it begins. A proxy that strips gate cookies splits on every `;`, so such a
+/// pair would be stripped there yet could reach the app inside the earlier value through one
+/// that does not. Quoting that opens only after every gate pair never hides one.
+#[must_use]
+pub fn gate_hidden(headers: &HeaderMap) -> bool {
+    let line = joined(headers);
+    let starts = gate_pairs(&line);
+    !starts.is_empty()
+        && GRAMMARS
+            .iter()
+            .any(|&(value_start_only, escapes)| open_at(&line, &starts, value_start_only, escapes))
 }
 
 /// The value of cookie `name` when the request carries it exactly once across all its
@@ -55,10 +107,11 @@ fn quote_spans_separator(headers: &HeaderMap) -> bool {
 /// of a non-`__Host-` cookie) and reads as absent; so does a value holding a byte outside
 /// visible ASCII, space and tab. Headers are read as bytes, pair by pair: such a byte in
 /// another cookie's pair is skipped with it, so it never hides the one asked for. A gate cookie
-/// reads as absent when quoting in the `Cookie` headers hides a `;`; other cookies ignore quotes.
+/// reads as absent when quoting in the `Cookie` headers hides a gate pair ([`gate_hidden`]);
+/// other cookies ignore quotes.
 #[must_use]
 pub fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
-    if name.as_bytes().starts_with(GATE_PREFIX) && quote_spans_separator(headers) {
+    if name.as_bytes().starts_with(GATE_PREFIX) && gate_hidden(headers) {
         return None;
     }
     let mut found: Option<&'a [u8]> = None;
@@ -156,9 +209,23 @@ mod tests {
         for line in [
             &b"a=\"x; __Host-bm-gate=S; z=y\""[..],
             b"a=\"x;__Host-bm-gate=S",
-            b"__Host-bm-gate=S; a=\"x;b=1\"",
+            // A backslash-escaped quote keeps the region open for a parser honouring escapes.
+            b"a=\"\\\"x; __Host-bm-gate=S; z=y\"",
+            // A quote in a name opens nothing; one at the start of the value does.
+            b"c\"x=\"y; __Host-bm-gate=S; z=w\"",
         ] {
-            assert_eq!(cookie(&cookies(&[line]), "__Host-bm-gate"), None);
+            let h = cookies(&[line]);
+            assert!(gate_hidden(&h), "{}", String::from_utf8_lossy(line));
+            assert_eq!(cookie(&h, "__Host-bm-gate"), None);
+        }
+        // Quoting that opens after the gate pair never hides it.
+        for line in [
+            &b"__Host-bm-gate=S; a=\"x;b=1\""[..],
+            b"a=\"x\"; __Host-bm-gate=S; b=\"y\"",
+        ] {
+            let h = cookies(&[line]);
+            assert!(!gate_hidden(&h), "{}", String::from_utf8_lossy(line));
+            assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
         }
         // Quotes that never span a separator are ordinary values.
         let h = cookies(&[b"a=\"x\"; __Host-bm-gate=S"]);

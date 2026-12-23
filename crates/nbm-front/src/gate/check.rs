@@ -8,6 +8,7 @@
 //! sign-in (row 6 navigation), never for an existing gate session.
 //!
 //! Never logged: the cookie, `X-Forwarded-Uri`, the query, `state`, `nonce` or the verifier.
+use crate::cookies;
 use crate::gate::{self, cookie, redirect};
 use crate::http::gate_host::{self, RealmState, Unresolved};
 use crate::http::page;
@@ -262,6 +263,9 @@ impl Req<'_> {
         plan: &Plan<'_>,
         headers: &HeaderMap,
     ) -> Result<Response, NbmError> {
+        if cookies::gate_hidden(headers) {
+            return Ok(gate::cookie_unreadable(self.state, realm, self.nonce));
+        }
         let Some(value) = cookie::read(headers) else {
             return self.sign_in(realm, plan, false);
         };

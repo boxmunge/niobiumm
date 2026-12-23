@@ -17,7 +17,7 @@ use crate::ops::member_effects::{
 use crate::paths::Paths;
 use nbm_journal::{remove_intent, witness_intent_path, Event, IntentRecord, Origin};
 use nbm_store::audit::{append, AuditEntry};
-use nbm_store::{open_store, OpenMode, StoreError};
+use nbm_store::StoreError;
 use nbm_types::{Clock, InviteId, RealmId, UserId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -174,7 +174,7 @@ pub(super) fn run(
     rec: &IntentRecord,
 ) -> Result<(), Fail> {
     let sweep = Sweep::open(id, rec)?;
-    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let now = clock.now();
     store.write_tx(|tx| sweep.run_in(tx, id, now, true))?;
     drop(store);

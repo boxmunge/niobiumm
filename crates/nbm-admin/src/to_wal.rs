@@ -184,10 +184,15 @@ fn refuse_sidecars(stores: &SharedDir, paths: &Paths, id: &RealmId) -> Result<()
     let store = paths.store(id);
     for suffix in ["-wal", "-shm", "-journal"] {
         let side = cstring(format!("{id}.sqlite{suffix}"))?;
-        if stores
-            .contains(&side)
-            .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?
-        {
+        let found = if suffix == "-journal" {
+            // Admin's own placeholder is not the store's journal (`nbm_store::hot_journal`).
+            nbm_store::to_wal::foreign_journal(&store).map_err(NbmError::from)?
+        } else {
+            stores
+                .contains(&side)
+                .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?
+        };
+        if found {
             return Err(NbmError::new(
                 ErrorCode::Conflict,
                 None,

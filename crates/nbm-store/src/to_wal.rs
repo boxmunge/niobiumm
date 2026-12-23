@@ -7,7 +7,9 @@
 //! (`admin_conn`) before it reads the file.
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
-use crate::hot_journal::{ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
+use crate::hot_journal::{
+    ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard,
+};
 use crate::meta::{self, Meta};
 use crate::open::{check_regular, classify, refuse_leftover_sidecars, verify};
 use crate::place::{check_private_parent, check_store_place};
@@ -28,6 +30,19 @@ fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
     move |source| StoreError::Sqlite {
         path: path.to_path_buf(),
         source,
+    }
+}
+
+/// Whether something other than admin's placeholder (`hot_journal`) is at the journal's name
+/// beside the store at `path`.
+///
+/// # Errors
+/// `Io` when the name can't be looked up.
+pub fn foreign_journal(path: &Path) -> Result<bool, StoreError> {
+    match refuse_journal(path) {
+        Ok(()) => Ok(false),
+        Err(StoreError::Tampered(_)) => Ok(true),
+        Err(e) => Err(e),
     }
 }
 

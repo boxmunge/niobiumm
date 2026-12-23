@@ -14,7 +14,6 @@ use crate::registry;
 use crate::state::{inspect, RealmState};
 use crate::tick_keys;
 use nbm_store::purge::{purge_expired, Purged};
-use nbm_store::{open_store, OpenMode};
 use nbm_types::{NbmError, RealmId};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -104,7 +103,7 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
     let purge = ctx
         .pool
         .run(move || -> Result<Purged, NbmError> {
-            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
             Ok(store.write_tx(|tx| purge_expired(tx, now))?)
         })
         .await;

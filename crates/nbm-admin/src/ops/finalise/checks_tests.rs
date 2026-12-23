@@ -6,7 +6,7 @@ use nbm_journal::{
     commit, history::superseded_name, reanchor, write_head, Actor, Anchor, CommitCtx, IntentExtra,
     JournalFile, OpCommit, Origin,
 };
-use nbm_store::{create_store, meta::set_snapshot_identity};
+use nbm_store::{create_store, meta::set_snapshot_identity, open_store, OpenMode};
 use nbm_types::Clock;
 use serde_json::json;
 

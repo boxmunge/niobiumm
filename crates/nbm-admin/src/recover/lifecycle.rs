@@ -11,7 +11,7 @@ use nbm_journal::{
 };
 use nbm_proto::SignerRequest;
 use nbm_store::audit::{append, AuditEntry};
-use nbm_store::{open_store, KeyState, OpenMode, RealmConfig, StoreError};
+use nbm_store::{KeyState, RealmConfig, StoreError};
 use nbm_types::{Clock, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -134,7 +134,7 @@ fn first_commit(
     } else {
         JournalFile::create(&path)?
     };
-    let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, &id)?;
     let now = clock.now();
     let effects = |tx: &Transaction| -> Result<(), StoreError> {
         write_config_copy(tx, cfg, now)?;

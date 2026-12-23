@@ -6,7 +6,7 @@
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::state::restored;
-use nbm_store::{meta, migrate, open_store, MigrateOutcome, OpenMode, Store, StoreError};
+use nbm_store::{meta, migrate, MigrateOutcome, Store, StoreError};
 use nbm_types::{NbmError, RealmId};
 
 /// Migrates every listed realm's store under the configuration lock and the realm's lock.
@@ -26,12 +26,12 @@ pub async fn migrate_all(ctx: &Ctx) {
 fn migrate_one(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     // An unopenable store (missing, tampered, too new, a -wal it doesn't own) is reported by
     // the realm's state.
-    if let Err(e) = crate::wal_fold::settle(paths, id) {
-        eprintln!("admin: the store of {id} was not opened: {}", e.message);
-        return Ok(());
-    }
-    let Ok(mut store) = open_store(&paths.store(id), id, OpenMode::Admin) else {
-        return Ok(());
+    let mut store = match crate::wal_verdict::open_checked(paths, id) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("admin: the store of {id} was not opened: {e}");
+            return Ok(());
+        }
     };
     let m = store.read_tx(meta::get)?;
     if restored(paths, id, &m) {

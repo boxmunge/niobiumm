@@ -45,8 +45,7 @@ use nbm_journal::{
 use nbm_proto::SignerRequest;
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::{
-    enrolments, meta, open_store, outbox, read_config, write_config, Head, KeyState, OpenMode,
-    RealmConfig, StoreError,
+    enrolments, meta, outbox, read_config, write_config, Head, KeyState, RealmConfig, StoreError,
 };
 use nbm_types::{ClientId, NbmError, RealmId};
 use rusqlite::Transaction;
@@ -216,7 +215,7 @@ pub(crate) fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
 /// op's store transaction never committed) nor the intent's last line (it did): admin
 /// writes no other head, so any other is an older copy or a forgery.
 fn rollback_guard(paths: &Paths, id: &RealmId, last: Option<Head>) -> Result<(), Fail> {
-    let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let store = crate::wal_verdict::open_checked(paths, id)?;
     let witness = read_head(&paths.witness_dir(), id)?;
     let store_head = store.read_tx(|tx| Ok(meta::get(tx)?.journal_head))?;
     let at_witness = witness.map_or(store_head.seq == 0, |w| store_head == w);
@@ -292,7 +291,7 @@ fn finish(
 ) -> Result<(), Fail> {
     let sweep = Sweep::after(id, rec)?;
     let last = reconcile(paths, id, rec)?;
-    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let witness_dir = paths.witness_dir();
     store.write_tx(|tx| store_effects(tx, id, rec, target, sweep.as_ref(), last, now))?;
     write_head(&witness_dir, id, last).map_err(|e| witness_io(&witness_dir, &e))?;

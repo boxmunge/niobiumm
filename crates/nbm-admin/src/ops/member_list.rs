@@ -7,7 +7,6 @@ use crate::envelope::parse_args;
 use crate::server::MAX_LINE;
 use crate::timefmt::rfc3339;
 use nbm_store::members::{list_members, listing_size, pending_invites};
-use nbm_store::{open_store, OpenMode};
 use nbm_types::{ErrorCode, NbmError, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -96,7 +95,7 @@ pub async fn member_list(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     ctx.pool
         .run(move || {
             ready(&paths, &id, now)?;
-            let store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            let store = crate::wal_verdict::open_checked(&paths, &id)?;
             let listed = store.read_tx(|tx| {
                 let n = listing_size(tx, now)?;
                 if n > LISTING_MAX {

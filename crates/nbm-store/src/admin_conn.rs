@@ -11,7 +11,10 @@
 //! - no statement may run for longer than [`ADMIN_STATEMENT_LIMIT`]: past it, SQLite stops the
 //!   statement and the caller gets an error naming the limit. A bare `COUNT(*)` of a whole
 //!   table runs as one step the deadline check never sees, so admin counts rows with
-//!   `count(rowid)`, which steps through the table.
+//!   `count(rowid)`, which steps through the table;
+//! - a whole call (an inspection, a tick step, a copy) may be given one budget with
+//!   [`within`]: every statement deadline and lock wait on this thread then ends with it, so
+//!   many statements can't each take the full statement limit.
 use crate::error::StoreError;
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -33,6 +36,31 @@ pub const ADMIN_STATEMENT_LIMIT: Duration = Duration::from_secs(120);
 const CHECK_EVERY: i32 = 10_000;
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+thread_local! {
+    /// When the call running on this thread must end (`u64::MAX`: no budget).
+    static CALL_END: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Runs `f` with a budget of `limit` for all of admin's store work on this thread: a
+/// statement, lock wait or stepped copy still running past it is stopped, and the store
+/// call fails as if its statement had run too long. Nested budgets keep the earlier end.
+pub fn within<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALL_END.with(|c| c.set(self.0));
+        }
+    }
+    let end = now_ms().saturating_add(limit_ms(limit));
+    let _restore = Restore(CALL_END.with(|c| c.replace(c.get().min(end))));
+    f()
+}
+
+/// The budget of the call running on this thread (see [`within`]) has run out.
+pub(crate) fn call_over() -> bool {
+    now_ms() > CALL_END.with(std::cell::Cell::get)
+}
 
 fn now_ms() -> u64 {
     u64::try_from(EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
@@ -86,7 +114,7 @@ fn bound_statements(conn: &mut Connection, limit: Duration) -> rusqlite::Result<
     )?;
     conn.progress_handler(
         CHECK_EVERY,
-        Some(move || now_ms() > check.load(Ordering::Relaxed)),
+        Some(move || now_ms() > check.load(Ordering::Relaxed) || call_over()),
     )
 }
 
@@ -102,7 +130,7 @@ pub(crate) fn explain_interrupt(path: &Path, e: StoreError) -> StoreError {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "a statement on the store ran for more than {} s and was stopped",
+                    "work on the store ran past its time limit (a statement may run {} s) and was stopped",
                     ADMIN_STATEMENT_LIMIT.as_secs()
                 ),
             ),
@@ -141,6 +169,26 @@ mod tests {
         // The next statement gets its own time.
         let one: i64 = c.query_row("SELECT 1", [], |r| r.get(0)).unwrap();
         assert_eq!(one, 1);
+    }
+
+    #[test]
+    fn a_call_budget_bounds_many_statements_together() {
+        let c = configured(ADMIN_STATEMENT_LIMIT);
+        let slow = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 400000) \
+                    SELECT count(x) FROM n";
+        let started = Instant::now();
+        let r = within(Duration::from_millis(300), || -> rusqlite::Result<()> {
+            loop {
+                c.query_row(slow, [], |r| r.get::<_, i64>(0))?;
+            }
+        });
+        assert_eq!(
+            r.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!call_over());
+        c.query_row(slow, [], |r| r.get::<_, i64>(0)).unwrap();
     }
 
     #[test]

@@ -318,7 +318,7 @@ fn admin_busy_wait(conn: &mut Connection) -> Result<(), StoreError> {
         if count == 0 {
             since = std::time::Instant::now();
         }
-        if since.elapsed() >= ADMIN_BUSY_WAIT {
+        if since.elapsed() >= ADMIN_BUSY_WAIT || crate::admin_conn::call_over() {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));

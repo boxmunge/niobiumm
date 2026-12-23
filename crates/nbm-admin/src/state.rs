@@ -7,8 +7,7 @@ use nbm_journal::witness::{read_gen, read_head, witness_intent_path};
 use nbm_journal::{read_intent, JournalError, JournalFile, Summary};
 use nbm_store::stats::{realm_stats, RealmStats};
 use nbm_store::{
-    meta, open_store, read_config, Head, Meta, OpenMode, RealmConfig, RegistryState, StoreError,
-    STORE_SCHEMA,
+    meta, read_config, Head, Meta, RealmConfig, RegistryState, StoreError, STORE_SCHEMA,
 };
 use nbm_types::RealmId;
 use serde::Serialize;
@@ -184,7 +183,7 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRea
     }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
-    let opened = open_store(&paths.store(id), id, OpenMode::Admin).and_then(|store| {
+    let opened = crate::wal_verdict::open_checked(paths, id).and_then(|store| {
         store.read_tx(|tx| {
             let m = meta::get(tx)?;
             if m.store_schema < STORE_SCHEMA {

@@ -36,7 +36,6 @@ mod tick_keys;
 mod timefmt;
 pub mod to_wal;
 mod unflushed;
-mod wal_fold;
 pub mod wal_verdict;
 
 use nbm_types::NbmError;

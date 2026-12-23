@@ -387,69 +387,18 @@ async fn store_behind_its_own_wal() -> (Env, String, PathBuf) {
     (stopped, id, path)
 }
 
-/// Such a store comes back ready at start, with what the `-wal` held: admin folds a private
-/// copy in.
+/// Such a store is never folded: whatever the `-wal` holds, a main file without the witness
+/// generation beside it stays awaiting finalise, nothing is changed, and finalise says to
+/// put the snapshot back without the old `-wal`.
 #[tokio::test]
-async fn a_store_behind_its_own_wal_is_folded_in_at_start() {
-    let (stopped, _id, _path) = store_behind_its_own_wal().await;
-    let back = restart(stopped).await;
-    let s = ok(
-        "realm.status",
-        &back
-            .admin
-            .call("realm.status", json!({"realm": "shop"}))
-            .await,
-    );
-    assert_eq!(s["state"], "ready", "{s}");
-    let m = ok(
-        "member.list",
-        &back
-            .admin
-            .call("member.list", json!({"realm": "shop"}))
-            .await,
-    );
-    assert!(m.to_string().contains("\"Wal\""), "{m}");
-}
-
-const HOLD_ENV: &str = "NBM_TEST_HOLD_STORE_OPEN";
-
-/// Run in a child process by [`a_store_another_process_holds_open_is_not_folded`]: opens the
-/// store named by `HOLD_ENV` as front would, says `held`, and keeps it open until killed.
-#[test]
-#[ignore = "a helper the fold test runs in a child process"]
-fn hold_store_open_helper() {
-    let Some(path) = std::env::var_os(HOLD_ENV) else {
-        return;
-    };
-    let c = rusqlite::Connection::open(path).unwrap();
-    let _: i64 = c
-        .query_row("SELECT count(*) FROM meta", [], |r| r.get(0))
-        .unwrap();
-    println!("held");
-    std::thread::sleep(Duration::from_secs(600));
-}
-
-/// While another process has the store open, admin doesn't fold its `-wal` in: the store,
-/// its `-wal` and its `-shm` are left as they are.
-#[tokio::test]
-async fn a_store_another_process_holds_open_is_not_folded() {
-    use std::io::BufRead;
+async fn a_store_behind_its_own_wal_stays_awaiting_finalise() {
     use std::os::unix::fs::MetadataExt;
     let (stopped, _id, path) = store_behind_its_own_wal().await;
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "hold_store_open_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env(HOLD_ENV, &path)
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let out = std::io::BufReader::new(child.stdout.take().unwrap());
-    assert!(out.lines().map_while(Result::ok).any(|l| l == "held"));
-    let ino = std::fs::metadata(&path).unwrap().ino();
+    let wal = path.with_extension("sqlite-wal");
+    let (ino, wal_bytes) = (
+        std::fs::metadata(&path).unwrap().ino(),
+        std::fs::read(&wal).unwrap(),
+    );
     let back = restart(stopped).await;
     let s = ok(
         "realm.status",
@@ -458,12 +407,13 @@ async fn a_store_another_process_holds_open_is_not_folded() {
             .call("realm.status", json!({"realm": "shop"}))
             .await,
     );
-    child.kill().unwrap();
-    child.wait().unwrap();
-    assert_ne!(s["state"], "ready", "{s}");
+    assert_eq!(s["state"], "awaiting_finalise", "{s}");
+    let r = finalise(&back.admin, json!({"realm": "shop"})).await;
+    let text = r.to_string();
+    assert!(text.contains("conflict") && text.contains("-wal"), "{r}");
+    assert!(text.contains("§9.2 step 3"), "{r}");
     assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
-    assert!(path.with_extension("sqlite-wal").exists());
-    assert!(path.with_extension("sqlite-shm").exists());
+    assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
 }
 
 /// A journal placed beside the copy while it is being made is refused, never played back,

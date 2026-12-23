@@ -8,7 +8,7 @@ use crate::ops::families;
 use crate::paths::Paths;
 use nbm_journal::{Event, JournalFile};
 use nbm_store::audit::append;
-use nbm_store::{assets, enrolments, open_store, OpenMode, RealmConfig, StoreError};
+use nbm_store::{assets, enrolments, RealmConfig, StoreError};
 use nbm_types::{ClientId, Clock, NbmError, RealmId, Sha256Hex};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -226,7 +226,7 @@ pub fn audit(
     event: &str,
     details: Value,
 ) -> Result<(), NbmError> {
-    let mut store = open_store(&paths.store(realm_id), realm_id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, realm_id)?;
     let record = entry(who, realm_id, at, event, details);
     store.write_tx(|tx| append(tx, &record).map(drop))?;
     Ok(())

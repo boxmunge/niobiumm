@@ -18,7 +18,7 @@ use nbm_journal::{
 };
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::witness::{head_to_value, hex32, parse_hex32};
-use nbm_store::{meta, open_store, ClientKind, Head, OpenMode, RealmConfig, StoreError};
+use nbm_store::{meta, ClientKind, Head, RealmConfig, StoreError};
 use nbm_types::{Clock, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -45,7 +45,7 @@ pub(super) fn check_bound(
         .last()
         .map(JournalLine::head)
         .ok_or_else(|| bad_intent("lines"))?;
-    let store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let store = crate::wal_verdict::open_checked(paths, id)?;
     if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st)?))? {
         return Ok(());
     }
@@ -99,7 +99,7 @@ pub(crate) fn finish_recorded(
     write_config_if_differs(paths, &target)?;
     let details = summary(&st, &target)?;
     let record = entry(&st.requester, id, now, "restore.finalised", details);
-    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let done = store.write_tx(|tx| {
         if committed(tx, last)? {
             return Ok(());
@@ -187,7 +187,7 @@ pub(crate) fn seal(
             r => drop(r?),
         }
     }
-    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let mut ctx = CommitCtx {
         journal: &mut journal,
         realm_id: id,

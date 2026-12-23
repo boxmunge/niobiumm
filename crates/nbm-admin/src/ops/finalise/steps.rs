@@ -22,9 +22,7 @@ use nbm_journal::{reanchor, write_head, Anchor, History, IntentRecord, JournalEr
 use nbm_proto::SignerRequest;
 use nbm_store::witness::{head_from_value, hex32};
 use nbm_store::Head;
-use nbm_store::{
-    meta, open_store, restore, KeyState, OpenMode, RealmConfig, StoreError, STORE_SCHEMA,
-};
+use nbm_store::{meta, restore, KeyState, RealmConfig, StoreError, STORE_SCHEMA};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -131,7 +129,7 @@ async fn bound(
                 r => drop(r?),
             }
         }
-        let m = open_store(&p.store(&id), &id, OpenMode::Admin)?.read_tx(meta::get)?;
+        let m = crate::wal_verdict::open_checked(p, &id)?.read_tx(meta::get)?;
         let epoch_ok = recorded <= Step::Replayed || m.restore_epoch == Some(epoch);
         let ok = hex32(&m.data_generation) == generation && epoch_ok;
         ok.then_some(m.restore_epoch)
@@ -149,7 +147,7 @@ const REV_FIX: &str =
 /// Step 5: a restored older store reaches this binary's schema, each migration
 /// atomic. `Ok(Err)` is a failed migration: the store stays at its older schema.
 fn migrate(p: &Paths, id: &RealmId, slug: &str) -> Result<Result<(), NbmError>, NbmError> {
-    let mut store = open_store(&p.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(p, id)?;
     Ok(migrate_store(&mut store).map(drop).map_err(|e| {
         eprintln!("admin: restore.finalise of {slug}: the migration failed: {e}");
         refuse(
@@ -174,7 +172,7 @@ fn reset_and_replay(
     // Replay's pass 1 is the pass that opens (and verifies) the history.
     let mut pass1 = Pass1::default();
     let history = History::open_with(&p.journal_dir(), id, None, |_, l| pass1.visit(&plan, l))?;
-    let mut store = open_store(&p.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(p, id)?;
     let f = store.write_tx(|tx| {
         let ended = restore::reset_runtime(tx, st.restore_epoch)?;
         let run = || -> Result<Option<Value>, NbmError> {

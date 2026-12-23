@@ -362,15 +362,24 @@ pub(crate) mod tests {
     fn a_planted_journal_or_fifo_is_replaced_by_the_placeholder() {
         let (_d, path, target) = setup();
         place_journal(&path, &target);
-        assert!(matches!(refuse_journal(&path), Err(StoreError::Tampered(_))));
+        assert!(matches!(
+            refuse_journal(&path),
+            Err(StoreError::Tampered(_))
+        ));
         ensure_placeholder(&path).unwrap();
         require_placeholder(&path).unwrap();
         assert!(target.exists());
         let j = sidecar(&path, "-journal");
         std::fs::remove_file(&j).unwrap();
-        let made = std::process::Command::new("mkfifo").arg(&j).status().unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(&j)
+            .status()
+            .unwrap();
         assert!(made.success());
-        assert!(matches!(refuse_journal(&path), Err(StoreError::Tampered(_))));
+        assert!(matches!(
+            refuse_journal(&path),
+            Err(StoreError::Tampered(_))
+        ));
         ensure_placeholder(&path).unwrap();
         require_placeholder(&path).unwrap();
     }
@@ -380,27 +389,37 @@ pub(crate) mod tests {
         let (_d, path, _) = setup();
         let j = sidecar(&path, "-journal");
         std::fs::write(&j, b"").unwrap();
-        assert!(matches!(refuse_journal(&path), Err(StoreError::Tampered(_))));
+        assert!(matches!(
+            refuse_journal(&path),
+            Err(StoreError::Tampered(_))
+        ));
         std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o440)).unwrap();
         refuse_journal(&path).unwrap();
         std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o640)).unwrap();
         std::fs::write(&j, b"x").unwrap();
         std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o440)).unwrap();
-        assert!(matches!(refuse_journal(&path), Err(StoreError::Tampered(_))));
+        assert!(matches!(
+            refuse_journal(&path),
+            Err(StoreError::Tampered(_))
+        ));
     }
 
     #[test]
     fn sqlite_reads_a_populated_store_beside_the_placeholder_and_leaves_it() {
         let (_d, path, _) = setup();
         ensure_placeholder(&path).unwrap();
-        for conn in [rw(&path), Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()] {
+        for conn in [
+            rw(&path),
+            Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap(),
+        ] {
             first_byte_read(&conn).unwrap();
             conn.query_row("SELECT count(rowid) FROM meta", [], |r| r.get::<_, i64>(0))
                 .unwrap();
         }
         let mut w = rw(&path);
         w.transaction().unwrap().commit().unwrap();
-        w.execute_batch("UPDATE meta SET journal_head_seq = journal_head_seq").unwrap();
+        w.execute_batch("UPDATE meta SET journal_head_seq = journal_head_seq")
+            .unwrap();
         drop(w);
         require_placeholder(&path).unwrap();
     }

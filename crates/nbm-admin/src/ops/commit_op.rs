@@ -8,7 +8,7 @@ use nbm_journal::{
     IntentExtra, IntentRecord, JournalFile, OpCommit,
 };
 use nbm_store::audit::{append, AuditEntry};
-use nbm_store::{open_store, write_config, Head, OpenMode, RealmConfig, StoreError};
+use nbm_store::{write_config, Head, RealmConfig, StoreError};
 use nbm_types::{canonical_json, Clock, ErrorCode, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::Value;
@@ -181,7 +181,7 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
         })?;
     let now = c.clock.now();
     crate::space::before_commit(c.paths);
-    let mut store = open_store(&c.paths.store(&c.realm_id), &c.realm_id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(c.paths, &c.realm_id)?;
     // The audit record commits in the same transaction as the change. A malformed last audit row
     // forged by front makes this append fail (Tampered) and the op refuse: accepted,
     // because front can already take its own realm offline (spec §2.7).

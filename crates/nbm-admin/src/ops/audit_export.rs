@@ -11,7 +11,7 @@ use crate::state::RealmState;
 use crate::timefmt::{rfc3339, stamp};
 use nbm_store::audit::{export_after, ChainBreak, ExportRange, StoredAudit};
 use nbm_store::witness::hex32;
-use nbm_store::{open_store, OpenMode, StoreError};
+use nbm_store::StoreError;
 use nbm_types::{canonical_json, ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -70,7 +70,7 @@ fn write_pass(
             "Put back a snapshot and run restore.finalise first.",
         ));
     }
-    let store = open_store(&path, id, OpenMode::Admin).map_err(store_err(slug))?;
+    let store = crate::wal_verdict::open_checked(paths, id).map_err(store_err(slug))?;
     let mut out: Option<BufWriter<File>> = None;
     let mut unprintable = None;
     let mut each = |r: &StoredAudit| -> Result<(), StoreError> {

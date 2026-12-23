@@ -10,7 +10,7 @@ use nbm_journal::{
     JournalLine,
 };
 use nbm_store::witness::{head_to_value, hex32};
-use nbm_store::{audit, meta, open_store, restore, Head, Meta, OpenMode, StoreError};
+use nbm_store::{audit, meta, restore, Head, Meta, StoreError};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta
         ),
         other => to_nbm(other),
     })?;
-    let store = open_store(&paths.store(id), id, OpenMode::Admin).map_err(&to_nbm)?;
+    let store = crate::wal_verdict::open_checked(paths, id).map_err(&to_nbm)?;
     restore::integrity_check(&store).map_err(&to_nbm)?;
     store
         .read_tx(|tx| {

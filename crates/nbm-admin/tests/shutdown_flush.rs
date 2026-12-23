@@ -90,3 +90,19 @@ async fn shutdown_flush_keeps_the_unflushed_record_of_a_realm_it_could_not_flush
     assert_eq!(missed.len(), 1, "{missed:?}");
     assert!(unflushed(&env, SHOP));
 }
+
+#[tokio::test]
+async fn shutdown_flush_takes_a_marker_whose_rows_were_already_journaled() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, SHOP);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    // An earlier flush journaled the row; `front`'s marker for it is still there.
+    nbm_admin::flush::flush_realm(&ctx, rid(SHOP)).await.unwrap();
+    let marker = marker(&env, SHOP);
+    std::fs::write(&marker, b"").unwrap();
+    assert_eq!(pending(&env, SHOP), 0);
+    let missed = shutdown_flush(&ctx, LONG, LONG).await;
+    assert!(missed.is_empty(), "{missed:?}");
+    assert!(marker.symlink_metadata().is_err());
+    assert!(!unflushed(&env, SHOP));
+}

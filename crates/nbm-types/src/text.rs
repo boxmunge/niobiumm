@@ -3,13 +3,16 @@ use crate::error::NbmError;
 use unicode_normalization::UnicodeNormalization;
 
 /// True for a character that changes how text is laid out or hides in it without showing:
-/// bidi embeddings, overrides and isolates, zero-width space, word joiner and the invisible
+/// bidi marks, embeddings, overrides and isolates, zero-width space, word joiner and the invisible
 /// operators, the byte-order mark, line and paragraph separators, and the interlinear
 /// annotation marks. Zero-width joiners and non-joiners stay: scripts and emoji need them.
 fn is_layout_char(c: char) -> bool {
     matches!(
         c,
         '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
             | '\u{2028}'..='\u{202E}'
             | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
@@ -50,6 +53,16 @@ pub fn text_rule(input: &str, min: usize, max: usize, field: &str) -> Result<Str
         )
         .at(field));
     }
+    if nfc
+        .chars()
+        .all(|c| c == '\u{200C}' || c == '\u{200D}' || c.is_whitespace())
+    {
+        return Err(NbmError::invalid(
+            "The text must contain at least one visible character",
+            "Add a letter, digit or symbol; spaces and joiners alone are not enough.",
+        )
+        .at(field));
+    }
     Ok(nfc)
 }
 
@@ -83,12 +96,28 @@ mod tests {
     #[test]
     fn bidi_overrides_and_invisible_layout_characters_are_refused() {
         for c in [
-            '\u{200B}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202D}', '\u{202E}', '\u{2060}',
-            '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{FEFF}', '\u{FFF9}',
+            '\u{200B}', '\u{200E}', '\u{200F}', '\u{061C}', '\u{2028}', '\u{2029}', '\u{202A}',
+            '\u{202D}', '\u{202E}', '\u{2060}', '\u{2064}', '\u{2066}', '\u{2067}', '\u{2068}',
+            '\u{2069}', '\u{FEFF}', '\u{FFF9}',
         ] {
             let e = text_rule(&format!("a{c}b"), 1, 64, "/x").unwrap_err();
             assert_eq!(e.field.as_deref(), Some("/x"), "{:04X}", u32::from(c));
         }
+    }
+
+    #[test]
+    fn text_without_a_visible_character_is_refused() {
+        for t in [
+            "   ",
+            "\u{200C}",
+            "\u{200D}\u{200C}",
+            " \u{200D} ",
+            "\u{3000}",
+        ] {
+            let e = text_rule(t, 1, 64, "/x").unwrap_err();
+            assert_eq!(e.field.as_deref(), Some("/x"), "{t:?}");
+        }
+        assert!(text_rule(" a ", 1, 64, "/x").is_ok());
     }
 
     #[test]

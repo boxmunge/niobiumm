@@ -74,7 +74,7 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present, are regular files.
-fn check_regular(path: &Path) -> Result<(), StoreError> {
+pub(crate) fn check_regular(path: &Path) -> Result<(), StoreError> {
     for (p, required) in [
         (path.to_path_buf(), true),
         (sidecar(path, "-wal"), false),
@@ -96,7 +96,7 @@ fn check_regular(path: &Path) -> Result<(), StoreError> {
 }
 
 /// Maps "this is not a usable database" to `Tampered`; other SQLite errors pass through.
-fn classify(path: &Path, e: StoreError) -> StoreError {
+pub(crate) fn classify(path: &Path, e: StoreError) -> StoreError {
     use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
     match e {
         StoreError::Sqlite {
@@ -342,9 +342,6 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
         first_read(&conn, path, g)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;
-        // A store not yet in WAL mode (a placed snapshot) reads its header again when
-        // `apply_pragmas` switches it; refuse a journal that appeared in between.
-        refuse_journal(path)?;
     }
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {

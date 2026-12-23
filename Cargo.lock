@@ -1589,6 +1589,7 @@ dependencies = [
  "nbm-testkit",
  "nbm-types",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

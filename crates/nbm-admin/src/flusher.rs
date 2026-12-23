@@ -9,6 +9,7 @@ use crate::shared_dir::SharedDir;
 use nbm_types::logtext::bytes_one_line;
 use nbm_types::RealmId;
 use std::collections::HashMap;
+use std::ffi::{CStr, CString};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinHandle;
@@ -27,6 +28,9 @@ pub struct MarkerLog {
     names: HashMap<String, i64>,
     overflow_at: Option<i64>,
     dir_at: Option<i64>,
+    /// Known realms whose marker was kept, by when that was last logged. Only known realms
+    /// are entered, so admin's own realm set bounds it.
+    kept_at: HashMap<RealmId, i64>,
 }
 
 /// What to log for an ignored marker.
@@ -44,6 +48,17 @@ impl MarkerLog {
             Some(at) if now.saturating_sub(at) < LOG_EVERY_SECS => false,
             _ => {
                 self.dir_at = Some(now);
+                true
+            }
+        }
+    }
+
+    /// Whether to log that `id`'s marker is kept (once a minute per realm).
+    fn should_log_kept(&mut self, id: RealmId, now: i64) -> bool {
+        match self.kept_at.get(&id) {
+            Some(at) if now.saturating_sub(*at) < LOG_EVERY_SECS => false,
+            _ => {
+                self.kept_at.insert(id, now);
                 true
             }
         }
@@ -104,7 +119,9 @@ struct Scan {
 /// Lists and removes up to [`MAX_PER_POLL`] entries of the marker directory through a
 /// checked handle (see [`SharedDir`]): a missing directory is an empty one. A known
 /// realm's marker is removed only after its `unflushed` record is durable (see
-/// `unflushed`); if that fails, the marker stays for the next poll.
+/// `unflushed`); if that fails, the marker stays for the next poll. When more entries are
+/// there than were listed, each known realm's marker is also looked up by name, so other
+/// entries never delay a known realm's flush.
 fn scan(
     paths: &crate::paths::Paths,
     known: &std::collections::BTreeSet<RealmId>,
@@ -117,21 +134,45 @@ fn scan(
         more: listing.more,
         ..Scan::default()
     };
+    let mut found = std::collections::BTreeSet::new();
     for name in listing.names {
         let id = name.to_str().ok().and_then(|n| RealmId::parse(n).ok());
-        let shown = bytes_one_line(name.to_bytes(), NAME_MAX);
         if let Some(id) = id.filter(|id| known.contains(id)) {
-            if let Err(e) = crate::unflushed::mark(paths, &id) {
-                scan.kept.push((id, e));
-                continue;
+            found.insert(id);
+        }
+        take(paths, known, &d, &name, &mut scan);
+    }
+    if scan.more {
+        for id in known.difference(&found) {
+            let name = CString::new(id.to_string()).map_err(std::io::Error::other)?;
+            if d.contains(&name)? {
+                take(paths, known, &d, &name, &mut scan);
             }
         }
-        if let Err(e) = d.remove(&name) {
-            scan.failed.push((shown.clone(), e));
-        }
-        scan.markers.push((shown, id));
     }
     Ok(scan)
+}
+
+/// Removes one marker entry, after recording a known realm's `unflushed` evidence.
+fn take(
+    paths: &crate::paths::Paths,
+    known: &std::collections::BTreeSet<RealmId>,
+    d: &SharedDir,
+    name: &CStr,
+    scan: &mut Scan,
+) {
+    let id = name.to_str().ok().and_then(|n| RealmId::parse(n).ok());
+    let shown = bytes_one_line(name.to_bytes(), NAME_MAX);
+    if let Some(id) = id.filter(|id| known.contains(id)) {
+        if let Err(e) = crate::unflushed::mark(paths, &id) {
+            scan.kept.push((id, e));
+            return;
+        }
+    }
+    if let Err(e) = d.remove(name) {
+        scan.failed.push((shown.clone(), e));
+    }
+    scan.markers.push((shown, id));
 }
 
 /// One poll: records and deletes every marker, flushes the realm of each known realm's,
@@ -155,7 +196,9 @@ pub async fn poll_markers(ctx: &Ctx, log: &mut MarkerLog) -> PollReport {
     };
     report.more = scan.more;
     for (id, e) in &scan.kept {
-        eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
+        if log.should_log_kept(*id, now) {
+            eprintln!("admin: {id}'s marker is kept: {} ({})", e.message, e.fix);
+        }
     }
     for (name, e) in &scan.failed {
         if log.should_log(name, now) == Logged::Name {
@@ -214,6 +257,7 @@ pub fn spawn_flusher(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     #[test]
@@ -223,6 +267,19 @@ mod tests {
         assert_eq!(log.should_log("x", 1059), Logged::Nothing);
         assert_eq!(log.should_log("y", 1001), Logged::Name);
         assert_eq!(log.should_log("x", 1060), Logged::Name);
+    }
+
+    #[test]
+    fn a_kept_marker_is_logged_once_a_minute_per_realm() {
+        let mut log = MarkerLog::default();
+        let (a, b) = (
+            RealmId::parse("rlm_01jf0000000000000000000001").unwrap(),
+            RealmId::parse("rlm_01jf0000000000000000000002").unwrap(),
+        );
+        assert!(log.should_log_kept(a, 1000));
+        assert!(!log.should_log_kept(a, 1059));
+        assert!(log.should_log_kept(b, 1001));
+        assert!(log.should_log_kept(a, 1060));
     }
 
     #[test]

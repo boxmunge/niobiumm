@@ -334,6 +334,8 @@ async fn finalise_migrates_restored_snapshot(downgrade: fn(&Path)) {
     );
     let snap = snapshot(&l, "shop").await;
     downgrade(&snap);
+    // Snapshots of earlier versions are in DELETE mode; finalise puts them in WAL mode.
+    nbm_testkit::seed::to_delete_mode(&snap);
     let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
     let res = finalised(&r, &id, json!({"realm": "shop"})).await;
     let schema = i64::from(nbm_store::STORE_SCHEMA);

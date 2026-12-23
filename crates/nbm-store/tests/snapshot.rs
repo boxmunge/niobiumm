@@ -78,6 +78,13 @@ fn snapshot_copy_is_one_file() {
     assert!(!d.path().join("snap.sqlite-shm").exists());
     let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o640);
+    // Header bytes 18 and 19 are 2 in WAL mode: admin opens the copy where it is put back.
+    let header = std::fs::read(&dest).unwrap();
+    assert_eq!(header.get(18..20), Some(&[2u8, 2][..]));
+    drop(src);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::rename(&dest, &path).unwrap();
+    open_store(&path, &realm(), OpenMode::Admin).unwrap();
 }
 
 #[test]

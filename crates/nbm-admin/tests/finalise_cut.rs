@@ -42,6 +42,13 @@ async fn snapshots_taken_after_a_cut_are_refused() {
     nbm_admin::flush::flush_realm(&l.admin.ctx, common::rid(&id))
         .await
         .unwrap();
+    // Export names carry the second; the second export must fall in a later one.
+    let second =
+        |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let taken = second(std::time::SystemTime::now());
+    while second(std::time::SystemTime::now()) == taken {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     let during = snapshot(&l, "shop").await;
     assert!(attested_seq(&during) > cut);
     let admin_flag = format!("SELECT realm_admin FROM users WHERE user_id = '{U}'");

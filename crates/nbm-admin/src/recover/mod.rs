@@ -39,9 +39,10 @@
 //! op's reason and `invite.voided` voids that invite. Rows the lines can't carry come from
 //! the intent's `rows` (hashes only): `member.reinvite` deletes the passkeys it recorded (ids
 //! only) and inserts its new bound invite. When its own store transaction never committed,
-//! the new invite was never usable, so every passkey the member holds is deleted, one
-//! enrolled after the crash included, which must be bound to the user of its `user.reinvited` line. The live reinvite
-//! deletes the passkeys after the lines, as recovery does, though the effects commute. Line
+//! the new invite was never usable, so every passkey the member holds is deleted, including
+//! one enrolled after the crash. The member is the user of the op's `user.reinvited` line.
+//! The live reinvite deletes the passkeys after the lines, as recovery does, though the
+//! effects commute. Line
 //! effects take the line's own time. They run on every roll-forward, so a store head forged
 //! by `front` can't make recovery skip a revocation. The audit record is the one
 //! effect that isn't idempotent. The rule for it: the op's store transaction committed if the
@@ -66,7 +67,7 @@ mod sweep;
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::timefmt::rfc3339;
-use nbm_journal::{read_intent, witness_gen_path, IntentRecord};
+use nbm_journal::{read_intent, witness_gen_path, witness_intent_path, IntentRecord};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use std::path::Path;
 
@@ -183,7 +184,22 @@ pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
 /// Finishes the realm's interrupted operation, if it has one, under the configuration lock
 /// and the realm's lock. Safe to call again whenever an earlier attempt was `Unresolved`.
 /// Returns the intent's op and the outcome; `None` when there was no intent.
+///
+/// A realm with no intent record takes neither lock, so the tick's call for every realm
+/// never waits behind one realm's long flush while holding the configuration lock. An
+/// intent written after this check is an op's own, finished under its locks, or is found
+/// by the next call.
 pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> {
+    let intent = witness_intent_path(&ctx.paths.witness_dir(), &id);
+    match ctx
+        .pool
+        .run(move || std::fs::symlink_metadata(intent))
+        .await
+    {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        // Present, or unknown: `recover_one` reads it under the locks and reports any error.
+        _ => {}
+    }
     let _config = ctx.config_lock.lock().await;
     let _realm = ctx.locks.lock(&id).await;
     let (op, done) = recover_one(ctx, id).await?;

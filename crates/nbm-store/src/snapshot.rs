@@ -18,8 +18,9 @@ pub struct SnapshotCopy {
 
 /// Copies `src` with SQLite's online backup API into `dest` (created new: mode 0640,
 /// fails if it exists), re-verifies the copy (schema hash, `meta.realm_id`), then in the
-/// copy sets `data_generation = generation` and `attested_head = attested`, switches it
-/// to `journal_mode=DELETE` so it is one self-contained file, closes it and fsyncs it.
+/// copy sets `data_generation = generation` and `attested_head = attested`, puts it in WAL
+/// mode (the only mode admin opens a store in), closes it, which checkpoints the WAL into
+/// the file and leaves one self-contained file, and fsyncs it.
 /// On any error `dest` is removed.
 ///
 /// # Errors
@@ -113,11 +114,11 @@ fn build(
         schema
     };
     let mode: String = dst
-        .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
+        .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
         .map_err(|e| StoreError::sqlite(&dst, e))?;
-    if !mode.eq_ignore_ascii_case("delete") {
+    if !mode.eq_ignore_ascii_case("wal") {
         return Err(StoreError::Tampered(format!(
-            "snapshot journal_mode is {mode}, not delete"
+            "snapshot journal_mode is {mode}, not wal"
         )));
     }
     dst.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;

@@ -9,6 +9,11 @@
 //!   and while the guard holds its shared lock no other connection in this process can take
 //!   the exclusive lock that playback needs. The real connection makes its first read under
 //!   the guard, so a journal that appears after the check is refused, never played back.
+//! - still under the guard, the real connection must be in WAL mode. A connection in WAL
+//!   mode never looks for a rollback journal again, so the guard can be released. A store
+//!   in any other mode is refused rather than switched: switching reads the header again,
+//!   outside the guard, and that read would play a journal back. `to_wal` switches such a
+//!   store through a copy in a directory `front` can't reach.
 use crate::error::StoreError;
 use crate::open::sidecar;
 use rusqlite::{Connection, OpenFlags};
@@ -42,8 +47,8 @@ pub(crate) fn refuse_journal(path: &Path) -> Result<(), StoreError> {
 
 /// A read-only connection holding a read transaction on the store (see the module doc).
 pub(crate) struct ReadGuard {
-    // Held only for its lock; dropping it ends the read transaction.
-    _held: Connection,
+    // Held for its lock; dropping it ends the read transaction.
+    held: Connection,
 }
 
 fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
@@ -59,6 +64,16 @@ fn first_byte_read(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 impl ReadGuard {
+    /// The journal mode the guard's connection read from the store's header.
+    ///
+    /// # Errors
+    /// `Sqlite` on failure.
+    pub(crate) fn journal_mode(&self, path: &Path) -> Result<String, StoreError> {
+        self.held
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(sq(path))
+    }
+
     /// # Errors
     /// `Tampered` when a hot journal is beside the store; `Sqlite` otherwise.
     pub(crate) fn take(path: &Path) -> Result<Self, StoreError> {
@@ -69,7 +84,7 @@ impl ReadGuard {
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
         match first_byte_read(&conn) {
-            Ok(_) => Ok(Self { _held: conn }),
+            Ok(_) => Ok(Self { held: conn }),
             Err(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code == READONLY_ROLLBACK => {
                 Err(journal_present(&sidecar(path, "-journal")))
             }
@@ -78,21 +93,25 @@ impl ReadGuard {
     }
 }
 
-/// `conn`'s first read, made while `guard` is held, which is released afterwards. A failure
-/// with a journal now beside the store is reported as tampering.
+/// `conn`'s first read and its journal-mode check, made while `guard` is held, which is
+/// released afterwards. A failure with a journal now beside the store is reported as
+/// tampering.
 ///
 /// # Errors
-/// `Tampered` as above; `Sqlite` for any other failure.
+/// `Tampered` as above; `NotWal` when the store is not in WAL mode; `Sqlite` for any other
+/// failure.
 pub(crate) fn first_read(
     conn: &Connection,
     path: &Path,
     guard: ReadGuard,
 ) -> Result<(), StoreError> {
     conn.busy_timeout(BUSY).map_err(sq(path))?;
-    let read = first_byte_read(conn);
+    let read = first_byte_read(conn)
+        .and_then(|_| conn.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)));
     drop(guard);
     match read {
-        Ok(_) => Ok(()),
+        Ok(mode) if mode.eq_ignore_ascii_case("wal") => Ok(()),
+        Ok(_) => Err(StoreError::NotWal(path.to_path_buf())),
         Err(e) => {
             refuse_journal(path)?;
             Err(sq(path)(e))
@@ -110,7 +129,7 @@ mod tests {
     const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
     /// A journal SQLite treats as hot, naming `super_journal` in its trailer.
-    fn plant(path: &Path, super_journal: &Path) {
+    fn place_journal(path: &Path, super_journal: &Path) {
         let mut j = vec![0u8; 512];
         j[..8].copy_from_slice(&MAGIC);
         j[20..24].copy_from_slice(&512u32.to_be_bytes());
@@ -134,13 +153,13 @@ mod tests {
         create_store(&path, &id, [7; 32]).unwrap();
         // A file SQLite accepts as this store's super-journal: the name pattern, and the
         // store's journal listed inside.
-        let victim = dir.join("victim-mj0123459ab");
+        let target = dir.join("other-mj0123459ab");
         let mut listed = sidecar(&path, "-journal")
             .into_os_string()
             .into_encoded_bytes();
         listed.push(0);
-        std::fs::write(&victim, listed).unwrap();
-        (d, path, victim)
+        std::fs::write(&target, listed).unwrap();
+        (d, path, target)
     }
 
     fn rw(path: &Path) -> Connection {
@@ -152,29 +171,29 @@ mod tests {
     fn without_a_guard_sqlite_plays_a_journal_back() {
         // The hazard the guard exists for: an ordinary first read consumes the journal and
         // deletes the super-journal it names.
-        let (_d, path, victim) = setup();
-        plant(&path, &victim);
+        let (_d, path, target) = setup();
+        place_journal(&path, &target);
         first_byte_read(&rw(&path)).unwrap();
-        assert!(!victim.exists() && !sidecar(&path, "-journal").exists());
+        assert!(!target.exists() && !sidecar(&path, "-journal").exists());
     }
 
     #[test]
     fn a_journal_that_appears_under_the_guard_is_refused_not_played_back() {
-        let (_d, path, victim) = setup();
+        let (_d, path, target) = setup();
         let guard = ReadGuard::take(&path).unwrap();
-        plant(&path, &victim);
+        place_journal(&path, &target);
         let r = first_read(&rw(&path), &path, guard);
         assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
-        assert!(victim.exists() && sidecar(&path, "-journal").exists());
+        assert!(target.exists() && sidecar(&path, "-journal").exists());
     }
 
     #[test]
     fn the_guard_refuses_a_journal_already_there() {
-        let (_d, path, victim) = setup();
-        plant(&path, &victim);
+        let (_d, path, target) = setup();
+        place_journal(&path, &target);
         let r = ReadGuard::take(&path);
         assert!(matches!(r, Err(StoreError::Tampered(_))));
-        assert!(victim.exists() && sidecar(&path, "-journal").exists());
+        assert!(target.exists() && sidecar(&path, "-journal").exists());
     }
 
     #[test]

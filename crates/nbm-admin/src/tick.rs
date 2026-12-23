@@ -160,8 +160,13 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     }
     let paths = ctx.paths.clone();
     let known: BTreeSet<String> = realms.keys().map(ToString::to_string).collect();
-    let (p, r) = (paths.clone(), realms.clone());
-    let rebuilt = ctx.pool.run(move || registry::refresh(&p, &r)).await;
+    // Under the configuration lock and from the realm set as it is now, so a rebuild by an
+    // op that ran during this tick is never replaced with an older one.
+    let rebuilt = {
+        let _config = ctx.config_lock.lock().await;
+        let (p, r) = (paths.clone(), ctx.realms.all().0);
+        ctx.pool.run(move || registry::refresh(&p, &r)).await
+    };
     match rebuilt {
         Ok(changed) => report.registry_rebuilt = changed,
         Err(e) => {

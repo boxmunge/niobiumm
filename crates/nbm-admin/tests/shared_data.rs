@@ -55,6 +55,21 @@ async fn a_poll_looks_at_a_bounded_number_of_markers() {
 }
 
 #[tokio::test]
+async fn a_known_realms_marker_is_found_among_many_other_entries() {
+    let (env, _s, ctx) = shop().await;
+    let dir = env.lib("data/outbox-pending");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..MAX_PER_POLL * 16 {
+        std::fs::write(dir.join(format!("{i:05}")), b"").unwrap();
+    }
+    touch(&env, SHOP);
+    let report = poll_markers(&ctx, &mut MarkerLog::default()).await;
+    assert!(report.more);
+    assert_eq!(report.flushed, vec![rid(SHOP)]);
+    assert!(!marker(&env, SHOP).exists());
+}
+
+#[tokio::test]
 async fn a_marker_that_is_a_directory_is_removed() {
     let (env, _s, ctx) = shop().await;
     let sub = marker(&env, "sub");

@@ -134,6 +134,11 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         }
         state => return Err(not_ready(&slug, state.as_str())),
     }
+    // A snapshot taken by an earlier version is put in WAL mode before any check reads it.
+    let (paths, s) = (ctx.paths.clone(), slug.clone());
+    ctx.pool
+        .run(move || crate::to_wal::ensure_wal(&paths, &id, &checks::store_error(&s)))
+        .await?;
     let (args, until) = (to_value(&a)?, a.replay_until_seq);
     let (paths, s) = (ctx.paths.clone(), slug.clone());
     let coverage = ctx

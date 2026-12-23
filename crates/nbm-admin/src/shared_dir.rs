@@ -71,6 +71,36 @@ impl SharedDir {
         }))
     }
 
+    /// Creates the directory `path` if nothing is there (its parent must exist), then opens
+    /// it as [`SharedDir::open`] does. A symbolic link or another user's directory put in
+    /// its place is refused, never followed.
+    ///
+    /// # Errors
+    /// As [`SharedDir::open`], or when the directory can't be created.
+    pub fn create(path: &Path) -> io::Result<Self> {
+        match rfs::mkdir(path, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+        Self::open(path)?.ok_or_else(|| problem(path, "was removed as it was created"))
+    }
+
+    /// Sets the directory's group through the handle.
+    ///
+    /// # Errors
+    /// When the group can't be set.
+    pub fn set_group(&self, gid: u32) -> io::Result<()> {
+        Ok(rfs::fchown(&self.fd, None, Some(rfs::Gid::from_raw(gid)))?)
+    }
+
+    /// Sets the directory's mode through the handle.
+    ///
+    /// # Errors
+    /// When the mode can't be set.
+    pub fn set_mode(&self, mode: rfs::RawMode) -> io::Result<()> {
+        Ok(rfs::fchmod(&self.fd, Mode::from_raw_mode(mode))?)
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
@@ -82,6 +112,66 @@ impl SharedDir {
     /// When the directory can't be read.
     pub fn list(&self, max: usize) -> io::Result<Listing> {
         list(self.fd.as_fd(), max)
+    }
+
+    /// Creates the regular file `name`, which must not exist, at `mode`.
+    ///
+    /// # Errors
+    /// When it exists or can't be created.
+    pub fn create_file(&self, name: &CStr, mode: rfs::RawMode) -> io::Result<std::fs::File> {
+        let fd = rfs::openat(
+            &self.fd,
+            name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(mode),
+        )?;
+        Ok(std::fs::File::from(fd))
+    }
+
+    /// Opens the entry `name` for reading without following it or blocking on it; `None`
+    /// when it isn't there.
+    ///
+    /// # Errors
+    /// When it is a symbolic link or can't be opened.
+    pub fn open_entry(&self, name: &CStr) -> io::Result<Option<std::fs::File>> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match rfs::openat(&self.fd, name, flags, Mode::empty()) {
+            Ok(fd) => Ok(Some(std::fs::File::from(fd))),
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io::Error::from(e)),
+        }
+    }
+
+    /// Renames the entry `name` to `to_name` in `to`, replacing what is there, and fsyncs
+    /// both directories.
+    ///
+    /// # Errors
+    /// When the rename or a sync fails.
+    pub fn rename_to(&self, name: &CStr, to: &SharedDir, to_name: &CStr) -> io::Result<()> {
+        rfs::renameat(&self.fd, name, &to.fd, to_name)?;
+        rfs::fsync(&to.fd)?;
+        rfs::fsync(&self.fd)?;
+        Ok(())
+    }
+
+    /// The directory's group.
+    ///
+    /// # Errors
+    /// When it can't be read.
+    pub fn gid(&self) -> io::Result<u32> {
+        Ok(rfs::fstat(&self.fd)?.st_gid)
+    }
+
+    /// Whether an entry `name` is there, whatever it is (never followed).
+    ///
+    /// # Errors
+    /// When it can't be looked up.
+    pub fn contains(&self, name: &CStr) -> io::Result<bool> {
+        match rfs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(Errno::NOENT) => Ok(false),
+            Err(e) => Err(io::Error::from(e)),
+        }
     }
 
     /// Removes the entry `name` whatever it is, never following it: a directory is

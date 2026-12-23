@@ -90,3 +90,22 @@ async fn a_flush_that_empties_the_outbox_clears_the_evidence() {
     );
     assert_eq!(res["journal"], "complete", "{res}");
 }
+
+#[tokio::test]
+async fn a_record_left_by_an_earlier_version_is_cleared_at_start_up() {
+    // An earlier version keeps no such record, so one it ran past is stale. Start-up flushes
+    // every ready realm, and a flush that leaves the outbox empty clears it.
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(
+        &mut signer,
+        common::SHOP,
+        "shop",
+        common::RealmOpts::default(),
+    )
+    .await;
+    let record = env.lib(&format!("witness/{}.unflushed", common::SHOP));
+    std::fs::write(&record, b"").unwrap();
+    let _admin = env.start_admin(std::time::Duration::from_secs(30)).await;
+    assert!(!record.exists());
+}

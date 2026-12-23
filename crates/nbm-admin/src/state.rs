@@ -138,7 +138,19 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
     }
 }
 
+/// The store's `-wal`, if it holds frames, is its own: one beside a put-back store is
+/// refused before anything opens the store (`nbm_store::wal_guard`).
+pub(crate) fn own_wal(paths: &Paths, id: &RealmId) -> Result<(), StoreError> {
+    let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
+    nbm_store::wal_guard::refuse_foreign_wal(&paths.store(id), gen)
+}
+
 fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
+    match own_wal(paths, id) {
+        Ok(()) => {}
+        Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
+        Err(_) => return StoreRead::Unreadable { tampered: false },
+    }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
     let opened = open_store(&paths.store(id), id, OpenMode::Admin).and_then(|store| {

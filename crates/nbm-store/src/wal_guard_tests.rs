@@ -1,0 +1,95 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+use crate::{create_store, meta, open_store, OpenMode};
+use nbm_types::RealmId;
+use std::fs;
+use std::path::PathBuf;
+
+const ID: &str = "rlm_01jf0000000000000000000000";
+
+fn id() -> RealmId {
+    RealmId::parse(ID).unwrap()
+}
+
+fn new_store(dir: &Path, gen: [u8; 32]) -> PathBuf {
+    let path = fs::canonicalize(dir).unwrap().join(format!("{ID}.sqlite"));
+    create_store(&path, &id(), gen).unwrap();
+    path
+}
+
+/// Commits a change that stays in the `-wal`, then stops as a crash would: the connection
+/// is leaked, so nothing is checkpointed on close.
+fn crash_with_frames(store: Store) {
+    store
+        .conn()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE meta SET journal_head_seq = 1;")
+        .unwrap();
+    std::mem::forget(store);
+}
+
+fn wal_len(path: &Path) -> u64 {
+    fs::metadata(sidecar(path, "-wal")).map_or(0, |m| m.len())
+}
+
+#[test]
+fn a_wal_with_frames_beside_a_put_back_store_is_refused() {
+    let old = tempfile::tempdir().unwrap();
+    let old_path = new_store(old.path(), [1; 32]);
+    crash_with_frames(open_store(&old_path, &id(), OpenMode::Admin).unwrap());
+    assert!(wal_len(&old_path) > 0);
+    // The put-back snapshot takes the old store's place; the old -wal stays.
+    let snap = tempfile::tempdir().unwrap();
+    let snap_path = new_store(snap.path(), [2; 32]);
+    fs::copy(&snap_path, &old_path).unwrap();
+    let e = refuse_foreign_wal(&old_path, Some([1; 32])).unwrap_err();
+    assert!(matches!(&e, StoreError::Tampered(m) if m.contains("-wal")), "{e}");
+    // Without the -wal the put-back is an ordinary restore.
+    fs::remove_file(sidecar(&old_path, "-wal")).unwrap();
+    let _ = fs::remove_file(sidecar(&old_path, "-shm"));
+    refuse_foreign_wal(&old_path, Some([1; 32])).unwrap();
+    assert_eq!(main_file_generation(&old_path).unwrap(), [2; 32]);
+}
+
+#[test]
+fn a_store_that_crashed_after_a_new_generation_was_checkpointed_opens() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let mut store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    store
+        .write_tx(|tx| meta::set_snapshot_identity(tx, [3; 32], None))
+        .unwrap();
+    store.checkpoint_truncate().unwrap();
+    assert_eq!(wal_len(&path), 0);
+    crash_with_frames(store);
+    assert!(wal_len(&path) > 0);
+    assert_eq!(main_file_generation(&path).unwrap(), [3; 32]);
+    refuse_foreign_wal(&path, Some([3; 32])).unwrap();
+    let reopened = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let m = reopened.read_tx(meta::get).unwrap();
+    assert_eq!((m.data_generation, m.journal_head.seq), ([3; 32], 1));
+}
+
+#[test]
+fn without_the_checkpoint_the_main_file_still_holds_the_old_generation() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let mut store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    store
+        .conn()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0;")
+        .unwrap();
+    store
+        .write_tx(|tx| meta::set_snapshot_identity(tx, [3; 32], None))
+        .unwrap();
+    std::mem::forget(store);
+    assert_eq!(main_file_generation(&path).unwrap(), [1; 32]);
+}
+
+#[test]
+fn an_absent_or_empty_wal_holds_nothing() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    refuse_foreign_wal(&path, None).unwrap();
+    fs::write(sidecar(&path, "-wal"), b"").unwrap();
+    refuse_foreign_wal(&path, Some([9; 32])).unwrap();
+}

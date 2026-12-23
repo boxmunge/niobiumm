@@ -114,6 +114,7 @@ pub(crate) fn finish_recorded(
         }
         done => done?,
     }
+    store.checkpoint_truncate()?;
     let dir = paths.witness_dir();
     write_head(&dir, id, last).map_err(|e| witness_io(&dir, &e))?;
     write_gen(&dir, id, generation).map_err(|e| witness_io(&dir, &e))?;
@@ -196,6 +197,8 @@ pub(crate) fn seal(
     };
     let head = commit(&mut ctx, &mut store, Some(op))?;
     fault_point!("finalise.sealed");
+    // The main file must hold G′ before the witness does (`nbm_store::wal_guard`).
+    store.checkpoint_truncate()?;
     write_gen(&witness_dir, id, generation).map_err(|e| witness_io(&witness_dir, &e))?;
     // The store that may have held unjournaled rows is gone, and the operator accepted it.
     crate::unflushed::clear(paths, id)?;

@@ -260,6 +260,64 @@ async fn a_wal_beside_an_old_snapshot_is_refused_untouched() {
     }
 }
 
+/// A `-wal` with frames beside a put-back WAL-mode snapshot belongs to the store it replaced:
+/// it is refused before anything opens the store, and both files stay as they were.
+#[tokio::test]
+async fn a_wal_with_frames_beside_a_put_back_wal_snapshot_is_refused_untouched() {
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"].as_str().unwrap().to_owned();
+    let snap = snapshot(&l, "shop").await;
+    let frames = l.env.lib("data/frames.sqlite");
+    let c = rusqlite::Connection::open(&frames).unwrap();
+    c.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(x); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    let wal = std::fs::read(l.env.lib("data/frames.sqlite-wal")).unwrap();
+    assert!(!wal.is_empty());
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |env| {
+        std::fs::write(env.lib(&format!("data/realms/{id}.sqlite-wal")), &wal).unwrap();
+    })
+    .await;
+    let s = ok(
+        "realm.status",
+        &r.admin.call("realm.status", json!({"realm": "shop"})).await,
+    );
+    assert_eq!(s["state"], "awaiting_finalise", "{s}");
+    let v = finalise(&r.admin, json!({"realm": "shop"})).await;
+    assert_eq!(refused(&v), ("conflict".into(), Some("/args/realm".into())), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("-wal"), "{v}");
+    assert_eq!(std::fs::read(r.env.store_path(&id)).unwrap(), std::fs::read(&snap).unwrap());
+    let side = r.env.lib(&format!("data/realms/{id}.sqlite-wal"));
+    assert_eq!(std::fs::read(side).unwrap(), wal);
+}
+
+/// A crash just after a finalise, with the next change still in the `-wal`, comes back
+/// ready: the seal left the new generation in the main file.
+#[tokio::test]
+async fn a_crash_after_finalise_with_frames_in_the_wal_comes_back_ready() {
+    let _one = CONVERSIONS.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"].as_str().unwrap().to_owned();
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    ok("restore.finalise", &finalise(&r.admin, json!({"realm": "shop"})).await);
+    let crashed = Env::new();
+    let fired = arm("commit.store_committed", &r.env, &crashed);
+    ok(
+        "keys.rotate",
+        &r.admin.call("keys.rotate", json!({"realm": "shop"})).await,
+    );
+    disarm();
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    let back = restart(crashed).await;
+    let s = ok(
+        "realm.status",
+        &back.admin.call("realm.status", json!({"realm": "shop"})).await,
+    );
+    assert_eq!(s["state"], "ready", "{s}");
+}
+
 /// A journal placed beside the copy while it is being made is refused, never played back,
 /// and the file it names stays.
 #[tokio::test]

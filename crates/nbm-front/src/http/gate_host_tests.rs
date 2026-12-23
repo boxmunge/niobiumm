@@ -120,6 +120,26 @@ async fn resolve_host_another_realm_claims_is_unavailable() {
 }
 
 #[tokio::test]
+async fn host_is_unavailable_while_another_realms_configuration_cannot_be_used() {
+    use crate::cache::fixtures::{sample_config, REALM_B};
+    let env = Env::new();
+    let club = sample_config(REALM_B, "club", "auth.club.example.com", &[]);
+    with_second_realm(&env, &club, "auth.club.example.com");
+    let (state, _) = env.state();
+    assert!(resolve(&state, &host(GATE), None).await.is_ok());
+    let path = env.paths.config(&club.realm.realm_id);
+    std::fs::write(&path, b"{").unwrap();
+    let (state, cap) = env.state();
+    let e = resolve(&state, &host(GATE), None).await.err().unwrap();
+    assert_eq!(e, Unresolved::Unavailable);
+    assert!(cap
+        .lines()
+        .iter()
+        .any(|l| l["event"] == "registry_disagrees"
+            && l["msg"].as_str().unwrap().contains("cannot be used")));
+}
+
+#[tokio::test]
 async fn resolve_host_that_is_an_auth_host_is_unavailable() {
     use crate::cache::fixtures::{sample_config, REALM_B};
     let env = Env::new();

@@ -55,7 +55,7 @@ fn migrate_at_current_is_noop() {
     let (_d, path) = fresh();
     let mut s = admin(&path);
     let o = migrate(&mut s).unwrap();
-    assert_eq!((o.from, o.to), (2, 2));
+    assert_eq!((o.from, o.to), (3, 3));
 }
 
 #[test]
@@ -119,22 +119,51 @@ fn schema_hash_matches_committed_constants() {
     let (_d, path) = fresh_v1();
     let h = admin(&path).schema_hash().unwrap();
     assert_eq!(h, nbm_store::SCHEMA_V1_HASH, "v1 DDL changed: {h:02x?}");
-    let (_d, path) = fresh();
+    let (_d, path) = fresh_at(2);
     let h = admin(&path).schema_hash().unwrap();
     assert_eq!(h, nbm_store::SCHEMA_V2_HASH, "v2 DDL changed: {h:02x?}");
+    let (_d, path) = fresh();
+    let h = admin(&path).schema_hash().unwrap();
+    assert_eq!(h, nbm_store::SCHEMA_V3_HASH, "v3 DDL changed: {h:02x?}");
 }
 
 #[test]
-fn fresh_v2_store_hash_equals_migrated_v1() {
+fn fresh_store_hash_equals_migrated_v1() {
     let (_d, v1) = fresh_v1();
     let mut s = admin(&v1);
-    assert_eq!(migrate(&mut s).unwrap().to, 2);
+    assert_eq!(migrate(&mut s).unwrap().to, 3);
     let migrated = s.schema_hash().unwrap();
-    let (_d2, v2) = fresh();
-    assert_eq!(admin(&v2).schema_hash().unwrap(), migrated);
-    assert_eq!(migrated, nbm_store::SCHEMA_V2_HASH);
+    let (_d2, v3) = fresh();
+    assert_eq!(admin(&v3).schema_hash().unwrap(), migrated);
+    assert_eq!(migrated, nbm_store::SCHEMA_V3_HASH);
     drop(s);
     open_store(&v1, &realm(), OpenMode::Admin).unwrap();
+}
+
+#[test]
+fn v2_store_migrates_to_v3_keeping_its_rows() {
+    let (_d, path) = fresh_at(2);
+    let mut s = admin(&path);
+    s.write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO ceremonies VALUES (?1, 'authenticate', ?2, ?3, NULL, NULL, x'', 99)",
+            rusqlite::params![[1u8; 32].as_slice(), [2u8; 32].as_slice(), [3u8; 32].as_slice()],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let o = migrate(&mut s).unwrap();
+    assert_eq!((o.from, o.to), (2, 3));
+    assert_eq!(s.schema_hash().unwrap(), nbm_store::SCHEMA_V3_HASH);
+    drop(s);
+    assert_eq!(user_version(&path), 3);
+    let mut s = admin(&path);
+    assert_eq!(s.write_tx(meta::get).unwrap().store_schema, 3);
+    let n: i64 = s
+        .write_tx(|tx| Ok(tx.query_row("SELECT COUNT(*) FROM ceremonies", [], |r| r.get(0)).unwrap()))
+        .unwrap();
+    assert_eq!(n, 1);
 }
 
 fn real_v2_fault(_tx: &rusqlite::Transaction) -> Result<(), StoreError> {
@@ -158,11 +187,11 @@ fn newer_store_than_binary_fails_closed() {
     let (_d, path) = fresh();
     Connection::open(&path)
         .unwrap()
-        .pragma_update(None, "user_version", 3)
+        .pragma_update(None, "user_version", 4)
         .unwrap();
     assert!(matches!(
         open_store(&path, &realm(), OpenMode::Admin),
-        Err(StoreError::TooNew(3))
+        Err(StoreError::TooNew(4))
     ));
 }
 
@@ -234,7 +263,7 @@ fn populated_v1_store_migrates_and_serves_v2_queries() {
         Ok(())
     })
     .unwrap();
-    assert_eq!(migrate(&mut s).unwrap().to, 2);
+    assert_eq!(migrate(&mut s).unwrap().to, 3);
     s.write_tx(|tx| {
         let e = NewEnrolment {
             invite_id: InviteId::parse("inv_01jf0000000000000000000002").unwrap(),

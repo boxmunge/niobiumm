@@ -6,7 +6,7 @@ use crate::error::StoreError;
 use rusqlite::{types::ValueRef, Connection};
 use sha2::{Digest, Sha256};
 
-pub const STORE_SCHEMA: u32 = 2;
+pub const STORE_SCHEMA: u32 = 3;
 
 /// Never run `ANALYZE` or `PRAGMA optimize` on a store: `sqlite_stat1` would add a
 /// `sqlite_master` row and make every store look tampered.
@@ -23,6 +23,20 @@ pub const SCHEMA_V2_HASH: [u8; 32] = [
     0x19, 0x57, 0x4e, 0xa6, 0x0e, 0x7c, 0xe2, 0x06, 0x82, 0x1b, 0x74, 0x16, 0xd4, 0xec, 0x58, 0x84,
     0xbb, 0xa2, 0x27, 0xf1, 0xbe, 0x51, 0xfe, 0x1e, 0x38, 0xa6, 0xd9, 0x7f, 0x66, 0x17, 0xe4, 0xc5,
 ];
+
+/// Hash of `sqlite_master` for a v3 store (v2 plus the migration below).
+pub const SCHEMA_V3_HASH: [u8; 32] = [
+    0xf5, 0x71, 0x7b, 0x60, 0x8e, 0x1f, 0x28, 0xe9, 0xd7, 0x32, 0x43, 0xd4, 0xd0, 0x46, 0xe3, 0x95,
+    0xe8, 0x3b, 0x9b, 0x04, 0x20, 0x59, 0x10, 0xd9, 0x98, 0x5a, 0x39, 0x7a, 0x2b, 0xa9, 0x4b, 0x9d,
+];
+
+/// Migration v3 `ceremony_key_indexes`: the per-address and per-cookie ceremony caps are
+/// counted from an index of that key's rows, never by visiting every live ceremony.
+/// Additive only: an older binary refuses the store on its version before reading it.
+pub(crate) const MIGRATION_V3: &str = "
+CREATE INDEX ceremonies_by_ip ON ceremonies (ip_key_hash, expires_at);
+CREATE INDEX ceremonies_by_cookie ON ceremonies (bound_cookie_hash, expires_at);
+";
 
 /// Migration v2 `app_enrolment`: invites gain the enrolling client and its outcome, and codes
 /// carry the enrolment outcome to the token endpoint.

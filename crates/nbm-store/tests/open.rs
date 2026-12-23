@@ -15,7 +15,7 @@ fn create_then_open_both_modes() {
     let m = s.write_tx(meta::get).unwrap();
     assert_eq!(m.realm_id, REALM);
     assert_eq!(m.data_generation, [7u8; 32]);
-    assert_eq!(m.store_schema, 2);
+    assert_eq!(m.store_schema, nbm_store::STORE_SCHEMA);
     assert_eq!(
         m.journal_head,
         Head {
@@ -146,10 +146,10 @@ fn wrong_realm_id_detected() {
 #[test]
 fn store_too_new_detected() {
     let (_d, path) = fresh();
-    raw(&path).pragma_update(None, "user_version", 3).unwrap();
+    raw(&path).pragma_update(None, "user_version", 4).unwrap();
     assert!(matches!(
         open_store(&path, &realm(), OpenMode::Admin),
-        Err(StoreError::TooNew(3))
+        Err(StoreError::TooNew(4))
     ));
 }
 
@@ -292,4 +292,37 @@ fn oversized_outbox_row_errors_for_admin() {
     let mut s = admin(&path);
     let r = s.write_tx(|tx| outbox::read(tx, 10));
     assert!(matches!(r, Err(StoreError::Sqlite { .. })), "{r:?}");
+}
+
+/// Every file in the store's directory, with its bytes.
+fn dir_bytes(dir: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let e = e.unwrap();
+            (e.file_name(), std::fs::read(e.path()).unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn store_one_version_newer_is_refused_and_left_byte_identical() {
+    let (d, path) = fresh();
+    let newer = i64::from(nbm_store::STORE_SCHEMA) + 1;
+    {
+        let c = raw(&path);
+        c.pragma_update(None, "user_version", newer).unwrap();
+        c.execute("UPDATE meta SET store_schema = ?1", [newer]).unwrap();
+    }
+    let before = dir_bytes(d.path());
+    assert_eq!(before.len(), 1, "only the store file is on disk");
+    let refused = open_store(&path, &realm(), OpenMode::Admin);
+    assert!(matches!(refused, Err(StoreError::TooNew(v)) if i64::from(v) == newer));
+    drop(refused);
+    // Front opens without the tamper policy; its meta read is where it refuses. Opening and
+    // dropping must not change the file either.
+    drop(open_store(&path, &realm(), OpenMode::Front).unwrap());
+    assert_eq!(dir_bytes(d.path()), before);
 }

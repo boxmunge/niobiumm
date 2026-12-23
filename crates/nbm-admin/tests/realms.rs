@@ -108,7 +108,7 @@ async fn health_of_ready_realms() {
             h["store_schema"].clone(),
             h["signer"].clone()
         ),
-        (json!(2), json!(2), json!("ok"))
+        (json!(2), json!(nbm_store::STORE_SCHEMA), json!("ok"))
     );
     assert_eq!(h["journal_writable"], true);
     assert_eq!(h["warnings"], json!([]));
@@ -119,7 +119,7 @@ async fn health_of_ready_realms() {
     assert_eq!(shop["journal_pending"], 0);
     assert_eq!(shop["journal_head_ok"], true);
     assert_eq!(shop["keys_consistent"], true);
-    assert_eq!(shop["store_schema"], 2);
+    assert_eq!(shop["store_schema"], nbm_store::STORE_SCHEMA);
     // With no members yet, nobody can sign in as realm admin (the correct warning).
     assert_eq!(codes(&shop["warnings"]), ["no_signable_admin"]);
     assert_eq!(shop["key_rotation_due_at"], "2026-03-17T19:35:00Z");

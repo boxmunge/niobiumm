@@ -2,7 +2,9 @@
 //! and `meta.store_schema`, so a failure leaves the store at its old schema (contract §9.4).
 use crate::error::StoreError;
 use crate::open::Store;
-use crate::schema::{schema_hash, MIGRATION_V2, SCHEMA_V2_HASH, STORE_SCHEMA};
+use crate::schema::{
+    schema_hash, MIGRATION_V2, MIGRATION_V3, SCHEMA_V2_HASH, SCHEMA_V3_HASH, STORE_SCHEMA,
+};
 use rusqlite::Transaction;
 
 pub struct Migration {
@@ -21,15 +23,28 @@ pub struct MigrateOutcome {
 }
 
 /// Every migration this binary knows. Schema v1 is the baseline.
-static MIGRATIONS: &[Migration] = &[Migration {
-    to: 2,
-    name: "app_enrolment",
-    expected_hash: SCHEMA_V2_HASH,
-    apply: v2,
-}];
+static MIGRATIONS: &[Migration] = &[
+    Migration {
+        to: 2,
+        name: "app_enrolment",
+        expected_hash: SCHEMA_V2_HASH,
+        apply: v2,
+    },
+    Migration {
+        to: 3,
+        name: "ceremony_key_indexes",
+        expected_hash: SCHEMA_V3_HASH,
+        apply: v3,
+    },
+];
 
 fn v2(tx: &Transaction) -> Result<(), StoreError> {
     tx.execute_batch(MIGRATION_V2)
+        .map_err(|e| StoreError::sqlite(tx, e))
+}
+
+fn v3(tx: &Transaction) -> Result<(), StoreError> {
+    tx.execute_batch(MIGRATION_V3)
         .map_err(|e| StoreError::sqlite(tx, e))
 }
 

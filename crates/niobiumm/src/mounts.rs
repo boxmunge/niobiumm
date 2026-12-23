@@ -99,20 +99,37 @@ fn check_one(role: Role, m: &Mount) -> Result<(), MountError> {
     }
     std::fs::read_dir(&m.path).map_err(|e| err(m, format!("cannot be read ({e})")))?;
     if m.access == Access::ReadWrite {
-        let probe = m.path.join(format!(
-            ".mount-probe-{}-{}",
-            role.name(),
-            std::process::id()
-        ));
+        let probe = m.path.join(probe_name(role)?);
         std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&probe)
-            .map_err(|e| err(m, format!("must be writable by {} ({e})", role.name())))?;
-        std::fs::remove_file(&probe)
-            .map_err(|e| err(m, format!("cannot remove its probe file ({e})")))?;
+            .map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => err(
+                    m,
+                    format!("its probe file {} already exists", probe.display()),
+                ),
+                _ => err(m, format!("must be writable by {} ({e})", role.name())),
+            })?;
+        std::fs::remove_file(&probe).map_err(|e| {
+            err(
+                m,
+                format!("cannot remove its probe file {} ({e})", probe.display()),
+            )
+        })?;
     }
     Ok(())
+}
+
+/// A probe name no other role can know in advance: some rw mounts are shared.
+fn probe_name(role: Role) -> Result<String, MountError> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|e| MountError {
+        path: PathBuf::new(),
+        problem: format!("no randomness for the mount probe ({e})"),
+    })?;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!(".mount-probe-{}-{hex}", role.name()))
 }
 
 /// Checks every mount `role` needs under `root`.
@@ -143,4 +160,36 @@ pub fn describe(role: Role, root: &Path) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn a_planted_file_does_not_block_the_writability_check() {
+        let dir = std::env::temp_dir().join(probe_name(Role::Admin).unwrap());
+        std::fs::create_dir(&dir).unwrap();
+        // The name the probe used to have, which another writer of the mount could guess.
+        let pid = std::process::id();
+        std::fs::write(dir.join(format!(".mount-probe-admin-{pid}")), b"").unwrap();
+        let m = Mount {
+            path: dir.clone(),
+            access: Access::ReadWrite,
+            file: false,
+        };
+        let r = check_one(Role::Admin, &m);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn probe_names_are_unpredictable() {
+        let (a, b) = (
+            probe_name(Role::Admin).unwrap(),
+            probe_name(Role::Admin).unwrap(),
+        );
+        assert!(a != b && a.len() == ".mount-probe-admin-".len() + 32);
+    }
 }

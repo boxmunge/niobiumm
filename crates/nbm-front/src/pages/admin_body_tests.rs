@@ -4,14 +4,14 @@
     clippy::string_slice,
     clippy::arithmetic_side_effects
 )]
-use super::{AdminMemberView, AdminTokens, AdminView};
+use super::{AdminMemberView, AdminPaging, AdminTokens, AdminView};
 use crate::cache::fixtures::{sample_config, REALM_A};
 use crate::mw::headers::CspNonce;
 use crate::pages::activity::ActivityLine;
 use crate::pages::css::BUILTIN_LIGHT;
 use crate::pages::msg::Msg;
 use crate::pages::{render, Page, PageCtx};
-use nbm_store::member_admin::InviteView;
+use nbm_store::member_pages::InviteView;
 use nbm_store::members::{MemberRow, UserState};
 use nbm_types::{Brand, InviteId, RoleName, Ulid};
 use serde_json::{json, Value};
@@ -63,6 +63,8 @@ fn admin_view() -> AdminView {
         tokens: tokens(),
         members: vec![member(1, EVIL)],
         invites: vec![invite(Some(EVIL), None)],
+        names: std::collections::BTreeMap::new(),
+        paging: AdminPaging::default(),
         activity: vec![ActivityLine {
             at: 1_800_000_000,
             text: EVIL.into(),
@@ -239,12 +241,13 @@ async fn member_rows_stay_small() {
     assert!(!full.contains("data-member"));
 }
 
-/// A new invitation for a member the list no longer has is named as the activity list names
+/// A new invitation for a member the realm no longer has is named as the activity list names
 /// an unknown actor, never with an empty name.
 #[tokio::test]
 async fn invite_for_an_unlisted_member_names_someone() {
     let mut v = admin_view();
     let listed = v.members[0].user_id;
+    v.names.insert(listed, v.members[0].display_name.clone());
     v.invites = vec![
         invite(None, Some(listed)),
         invite(None, Some(Ulid::from_bytes([9; 16]))),
@@ -282,4 +285,75 @@ async fn palette_swatches_match_their_labels_in_either_scheme() {
     assert!(out.contains(&format!("<code>{}</code>", BUILTIN_DARK.join(" "))));
     let out = html(&page, &ctx(&json!({"colors": light()}))).await;
     assert!(!out.contains(">Dark<"));
+}
+
+/// The fullest admin page (every row of both lists at its longest, every member holding every
+/// role, the full activity list) fits in the largest answer front sends.
+#[tokio::test]
+async fn the_fullest_admin_page_fits_the_largest_answer() {
+    use crate::admin::PAGE_ROWS;
+    use crate::http::serve::MAX_RESPONSE;
+    let rows = usize::try_from(PAGE_ROWS).unwrap();
+    let roles: Vec<RoleName> = (0..64)
+        .map(|i| RoleName::parse(&format!("r{i:0>31}")).unwrap())
+        .collect();
+    let long = "\"".repeat(64);
+    let mut v = admin_view();
+    v.script = crate::ceremony::ADMIN_JS;
+    v.active_roles = roles.clone();
+    v.members = (0..rows)
+        .map(|n| {
+            let mut m = member(1, &long);
+            m.user_id = Ulid::from_bytes([u8::try_from(n).unwrap(); 16]);
+            m.roles = roles.clone();
+            m.realm_admin = true;
+            m.last_sign_in_at = Some(1_800_000_000);
+            m
+        })
+        .collect();
+    v.invites = (0..rows)
+        .map(|_| {
+            let mut i = invite(Some(&long), None);
+            i.roles = roles.clone();
+            i.realm_admin = true;
+            i
+        })
+        .collect();
+    v.activity = (0..100)
+        .map(|_| ActivityLine {
+            at: 1_800_000_000,
+            // Two names at their longest, in the longest sentence the activity list has.
+            text: format!("{}{}", "\"".repeat(128), "x".repeat(120)),
+        })
+        .collect();
+    v.paging = AdminPaging {
+        search: Some(long.clone()),
+        paged: true,
+        next_members: Some(Ulid::from_bytes([1; 16])),
+        next_invites: Some(InviteId::new(Ulid::from_bytes([2; 16]))),
+    };
+    let out = html(&Page::Admin(v), &ctx(&json!({}))).await;
+    assert!(out.len() <= MAX_RESPONSE, "{} bytes", out.len());
+}
+
+#[tokio::test]
+async fn paging_links_carry_the_last_row_and_the_search() {
+    let mut v = admin_view();
+    let last = Ulid::from_bytes([3; 16]);
+    let inv = InviteId::new(Ulid::from_bytes([4; 16]));
+    v.paging = AdminPaging {
+        search: Some("a&b".into()),
+        paged: false,
+        next_members: Some(last),
+        next_invites: Some(inv),
+    };
+    let out = html(&Page::Admin(v.clone()), &ctx(&json!({}))).await;
+    assert!(out.contains(&format!("href=\"/r/shop/admin?after={last}&amp;q=a%26b\"")), "{out}");
+    assert!(out.contains(&format!("href=\"/r/shop/admin?invites_after={inv}\"")));
+    assert!(out.contains("href=\"/r/shop/admin\">Back to the start"));
+    assert!(out.contains("name=\"q\" value=\"a&amp;b\""));
+    v.paging = AdminPaging::default();
+    let out = html(&Page::Admin(v), &ctx(&json!({}))).await;
+    assert!(!out.contains("More members") && !out.contains("Back to the start"));
+    assert!(!out.contains("More invitations"));
 }

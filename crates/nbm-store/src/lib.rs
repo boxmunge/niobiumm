@@ -7,6 +7,9 @@
 #[cfg(all(feature = "test-hooks", not(debug_assertions)))]
 compile_error!("test-hooks is for debug builds only");
 
+mod admin_conn;
+#[cfg(test)]
+mod admin_open_tests;
 pub mod assets;
 pub mod audit;
 pub mod ceremonies;
@@ -25,11 +28,13 @@ mod hot_journal;
 pub mod invite_token;
 pub mod limits;
 pub mod member_admin;
+pub mod member_pages;
 pub mod members;
 pub mod meta;
 mod migrate;
 mod open;
 pub mod outbox;
+mod place;
 mod pool;
 pub mod purge;
 pub mod refresh;
@@ -42,6 +47,7 @@ pub mod stats;
 pub mod to_wal;
 pub mod witness;
 
+pub use admin_conn::ADMIN_STATEMENT_LIMIT;
 pub use config::{
     read_config, write_config, ClientEntry, ClientKind, EnrolmentCfg, GateRouteEntry, KeyEntry,
     KeyState, RealmConfig, RealmSettings, RoleEntry, RoleState,

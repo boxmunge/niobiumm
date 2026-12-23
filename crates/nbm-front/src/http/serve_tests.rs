@@ -1,6 +1,7 @@
 //! The connection loop's bounds, over real sockets with shortened limits.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
+use crate::http::conn_io::WritePace;
 use axum::routing::get;
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -11,12 +12,25 @@ const SHORT: Limits = Limits {
     connections: 2,
     head_timeout: Duration::from_millis(200),
     max_head: 8 * 1024,
+    write: WritePace {
+        grace: Duration::from_millis(200),
+        min_rate: 1024,
+        limit: Duration::from_millis(500),
+    },
+    place_wait: Duration::from_millis(300),
+    place_waiters: 2,
 };
+
+/// More than the socket buffers on both ends hold.
+const BIG: usize = 32 * 1024 * 1024;
 
 async fn start(limits: Limits) -> (SocketAddr, oneshot::Sender<()>, crate::log::Captured) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let app = Router::new().route("/", get(|| async { "ok" }));
+    let app = Router::new()
+        .route("/", get(|| async { "ok" }))
+        .route("/slow", get(std::future::pending::<()>))
+        .route("/big", get(|| async { vec![b'a'; BIG] }));
     let (log, cap) = Logger::capture();
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(run(listener, app, log, limits, async move {
@@ -67,8 +81,8 @@ async fn kept_alive_connection_is_closed_when_idle() {
 }
 
 #[tokio::test]
-async fn oversized_head_is_refused() {
-    let (addr, _stop, _) = start(SHORT).await;
+async fn oversized_head_is_refused_and_logged() {
+    let (addr, _stop, cap) = start(SHORT).await;
     let mut s = TcpStream::connect(addr).await.unwrap();
     let big = format!(
         "GET / HTTP/1.1\r\nHost: a\r\nCookie: x={}\r\n\r\n",
@@ -87,18 +101,39 @@ async fn oversized_head_is_refused() {
         ),
         Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset),
     }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let logged = cap.lines();
+    let line = logged.iter().find(|l| l["event"] == "head_too_large");
+    assert_eq!(line.expect("a head_too_large line")["status"], 431);
+}
+
+async fn get_ok(addr: SocketAddr) -> bool {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 64];
+    let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await;
+    matches!(read, Ok(Ok(n)) if buf.get(..n).unwrap().starts_with(b"HTTP/1.1 200"))
+}
+
+async fn send(addr: SocketAddr, path: &str) -> TcpStream {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(format!("GET {path} HTTP/1.1\r\nHost: a\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    s
 }
 
 #[tokio::test]
-async fn connections_over_the_cap_are_closed_at_once() {
+async fn busy_connections_over_the_cap_close_a_new_one() {
     let limits = Limits {
         head_timeout: Duration::from_secs(30),
         ..SHORT
     };
     let (addr, _stop, cap) = start(limits).await;
-    let _a = TcpStream::connect(addr).await.unwrap();
-    let _b = TcpStream::connect(addr).await.unwrap();
-    // Let the loop accept both before the third arrives.
+    let _a = send(addr, "/slow").await;
+    let _b = send(addr, "/slow").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let mut over = TcpStream::connect(addr).await.unwrap();
     assert!(closed_within(&mut over, Duration::from_secs(5))
@@ -107,14 +142,40 @@ async fn connections_over_the_cap_are_closed_at_once() {
     assert!(cap.lines().iter().any(|l| l["event"] == "connections_full"));
     drop(_a);
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let mut again = TcpStream::connect(addr).await.unwrap();
-    again
-        .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
-        .await
-        .unwrap();
+    assert!(get_ok(addr).await);
+}
+
+#[tokio::test]
+async fn idle_connections_give_way_to_a_new_one_at_the_cap() {
+    let limits = Limits {
+        head_timeout: Duration::from_secs(30),
+        ..SHORT
+    };
+    let (addr, _stop, _) = start(limits).await;
+    // One kept alive after its answer, one that has sent nothing yet.
+    let mut kept = send(addr, "/").await;
     let mut buf = [0u8; 64];
-    let n = again.read(&mut buf).await.unwrap();
+    let n = kept.read(&mut buf).await.unwrap();
     assert!(buf.get(..n).unwrap().starts_with(b"HTTP/1.1 200"));
+    let _silent = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(get_ok(addr).await);
+}
+
+#[tokio::test]
+async fn an_answer_left_unread_frees_its_connection() {
+    let limits = Limits {
+        connections: 1,
+        head_timeout: Duration::from_secs(30),
+        place_wait: Duration::from_secs(3),
+        ..SHORT
+    };
+    let (addr, _stop, _) = start(limits).await;
+    let _unread = send(addr, "/big").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    assert!(get_ok(addr).await);
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[tokio::test]

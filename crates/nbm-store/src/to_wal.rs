@@ -3,14 +3,16 @@
 //! `hot_journal`). Instead admin copies it, under the guard, into a directory only admin can
 //! reach, switches and checks the copy there, and renames it over the store. This module
 //! holds the store halves of that: reading such a store without a write connection, the
-//! guarded copy, and the switch of the copy.
+//! guarded copy, and the switch of the copy. Every connection gets admin's settings
+//! (`admin_conn`) before it reads the file.
+use crate::admin_conn::{explain_interrupt, harden};
 use crate::error::StoreError;
-use crate::hot_journal::{refuse_journal, ReadGuard};
+use crate::hot_journal::{refuse_journal, refuse_wal_beside_rollback, ReadGuard};
 use crate::meta::{self, Meta};
 use crate::open::{check_regular, classify, sidecar, verify};
+use crate::place::{check_private_parent, check_store_place};
 use nbm_types::fsutil::FileId;
 use nbm_types::RealmId;
-use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -29,9 +31,18 @@ fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
     }
 }
 
+/// A read-only connection with admin's settings.
+fn read_only(path: &Path) -> Result<Connection, StoreError> {
+    let mut conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
+    harden(&mut conn)?;
+    Ok(conn)
+}
+
 /// Takes the guard on a store with no journal beside it; `None` when it is in WAL mode.
 fn guard_unless_wal(path: &Path) -> Result<Option<ReadGuard>, StoreError> {
+    check_store_place(path)?;
     refuse_journal(path)?;
+    refuse_wal_beside_rollback(path)?;
     check_regular(path)?;
     let guard = ReadGuard::take(path).map_err(|e| classify(path, e))?;
     if guard.journal_mode(path)?.eq_ignore_ascii_case("wal") {
@@ -50,10 +61,12 @@ pub fn meta_unless_wal(path: &Path, realm_id: &RealmId) -> Result<Option<Meta>, 
     let Some(_guard) = guard_unless_wal(path)? else {
         return Ok(None);
     };
-    let conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
+    let conn = read_only(path)?;
     let tx = conn.unchecked_transaction().map_err(sq(path))?;
     let read = verify(&tx, &realm_id.to_string(), &[]).and_then(|()| meta::get(&tx));
-    read.map(Some).map_err(|e| classify(path, e))
+    read.map(Some)
+        .map_err(|e| explain_interrupt(path, e))
+        .map_err(|e| classify(path, e))
 }
 
 /// Copies a store that is not in WAL mode into `dest`, byte for byte, while the read guard
@@ -71,9 +84,11 @@ pub fn copy_unless_wal(
         return Ok(None);
     };
     {
-        let conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
+        let conn = read_only(path)?;
         let tx = conn.unchecked_transaction().map_err(sq(path))?;
-        verify(&tx, &realm_id.to_string(), &[]).map_err(|e| classify(path, e))?;
+        verify(&tx, &realm_id.to_string(), &[])
+            .map_err(|e| explain_interrupt(path, e))
+            .map_err(|e| classify(path, e))?;
     }
     let io = |e| StoreError::io(path, e);
     let fd = rustix::fs::open(
@@ -109,26 +124,26 @@ pub fn copy_unless_wal(
 
 /// Checks the copy at `copy` (schema hash, `meta`, `PRAGMA integrity_check`), puts it in
 /// WAL mode and closes it, which leaves it one file, then fsyncs it. `copy` must be in a
-/// directory only admin can write.
+/// directory nobody else can add files to: switching writes through a rollback journal
+/// beside it, so that directory is checked first, and the switch refuses a journal already
+/// there.
 ///
 /// # Errors
-/// `Tampered` / `TooNew` when the copy fails a check; `Io` / `Sqlite` otherwise.
+/// `Io` when the directory is shared; `Tampered` / `TooNew` when the copy fails a check;
+/// `Io` / `Sqlite` otherwise.
 pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
+    check_private_parent(copy)?;
+    refuse_journal(copy)?;
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let conn = Connection::open_with_flags(copy, flags).map_err(sq(copy))?;
+    let mut conn = Connection::open_with_flags(copy, flags).map_err(sq(copy))?;
+    harden(&mut conn)?;
     let checked = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
-            .map_err(err)?;
-        conn.pragma_update(None, "trusted_schema", false)
-            .map_err(err)?;
-        conn.pragma_update(None, "temp_store", "MEMORY")
-            .map_err(err)?;
         verify(&conn, &realm_id.to_string(), &[])?;
         let rows: Vec<String> = conn
-            .prepare("PRAGMA integrity_check")
+            .prepare("PRAGMA integrity_check(1)")
             .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
             .map_err(err)?;
         if !matches!(rows.as_slice(), [only] if only == "ok") {
@@ -148,7 +163,9 @@ pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
             )))
         }
     })();
-    checked.map_err(|e| classify(copy, e))?;
+    checked
+        .map_err(|e| explain_interrupt(copy, e))
+        .map_err(|e| classify(copy, e))?;
     conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
     for suffix in ["-wal", "-shm", "-journal"] {
         let p = sidecar(copy, suffix);

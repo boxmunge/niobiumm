@@ -17,6 +17,7 @@ pub(crate) mod invite_token;
 mod keys;
 pub mod locks;
 mod migrate_stores;
+mod new_store;
 mod ops;
 pub mod paths;
 pub mod quota;

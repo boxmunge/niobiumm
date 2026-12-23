@@ -168,7 +168,7 @@ pub(crate) fn checked_display_name(table: &str, id: &str, s: String) -> Result<S
     }
 }
 
-fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
+pub(crate) fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
     RoleName::parse(s).map_err(|_| tampered(table, id, "a role name does not parse"))
 }
 

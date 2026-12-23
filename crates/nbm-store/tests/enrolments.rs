@@ -3,7 +3,7 @@ mod common;
 use common::*;
 use nbm_store::enrol::live_invite;
 use nbm_store::enrolments::{self, NewEnrolment, Outcome};
-use nbm_store::member_admin::pending_invite_views;
+use nbm_store::member_pages::pending_invites_page;
 use nbm_store::members::pending_invites;
 use nbm_store::purge::{purge_expired, GRACE_SECS};
 use nbm_types::{ClientId, InviteId, RoleName, UserId};
@@ -42,7 +42,7 @@ fn enrolment_rows_hidden_from_invites_and_lists() {
     s.write_tx(|tx| {
         assert_eq!(live_invite(tx, &[1; 32], NOW)?, None);
         assert!(pending_invites(tx, NOW)?.is_empty());
-        assert!(pending_invite_views(tx, NOW)?.is_empty());
+        assert!(pending_invites_page(tx, NOW, None, 10)?.is_empty());
         let (admin_flag, by): (i64, String) = tx
             .query_row("SELECT realm_admin, created_by FROM invites", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))

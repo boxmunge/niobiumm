@@ -23,6 +23,8 @@ pub struct FileId {
     ino: u64,
     len: u64,
     mtime: (i64, i64),
+    /// A write can set mtime back, never ctime.
+    ctime: (i64, i64),
 }
 
 impl FileId {
@@ -33,6 +35,7 @@ impl FileId {
             ino: m.ino(),
             len: m.size(),
             mtime: (m.mtime(), m.mtime_nsec()),
+            ctime: (m.ctime(), m.ctime_nsec()),
         }
     }
 }

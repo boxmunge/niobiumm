@@ -109,10 +109,7 @@ fn cookie_strip_vectors_match_contract_tables() {
     }
     assert_eq!(by(8)["app_pairs"], serde_json::json!(["a=1", "b=2"]));
     assert_eq!(by(8)["lines"], "separate_or_joined");
-    assert_eq!(
-        by(9)["app_pairs_one_of"],
-        serde_json::json!([["a=\"x", "__Host-bm-gate=y\""], ["a=\"x"]])
-    );
+    assert_eq!(by(9)["app_pairs"], serde_json::json!(["a=\"x"]));
     assert_eq!(by(9)["never_parsable"], "__Host-bm-gate");
 }
 
@@ -181,7 +178,7 @@ fn contract_matches_its_frozen_manifest() {
 #[test]
 fn contract_version_notes() {
     let text = contract();
-    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.2."));
+    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.3."));
     let section = |title: &str| -> String {
         let (_, from) = text
             .split_once(&format!("## {title}\n"))
@@ -196,6 +193,10 @@ fn contract_version_notes() {
     assert!(s22.contains("no semantic change"), "2.2 is rename-only");
     for part in ["§2.5", "nbm_enrolment_endpoint", "__Host-nbm-", "/niobiumm"] {
         assert!(s22.contains(part), "Changes in 2.2 names {part}");
+    }
+    let s23 = section("Changes in 2.3");
+    for part in ["§7.1", "vector 9", "text rule"] {
+        assert!(s23.contains(part), "Changes in 2.3 names {part}");
     }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));
     assert!(

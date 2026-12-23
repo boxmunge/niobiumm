@@ -127,7 +127,7 @@ pub(crate) fn internal(message: String, fix: &str) -> NbmError {
 
 /// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is
 /// logged and left alone: only root can put files in the witness directory.
-fn open_intents(witness_dir: &Path) -> Result<Vec<RealmId>, NbmError> {
+pub(crate) fn open_intents(witness_dir: &Path) -> Result<Vec<RealmId>, NbmError> {
     let entries = match std::fs::read_dir(witness_dir) {
         Ok(e) => e,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),

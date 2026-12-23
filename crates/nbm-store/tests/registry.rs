@@ -38,6 +38,15 @@ fn registry_refuses_shared_gate_host() {
 }
 
 #[test]
+fn registry_refuses_gate_host_that_is_an_auth_host() {
+    let a = sample_config(REALM_A, "shop", "shop.example.com", &["app.example.com"]);
+    let b = sample_config(REALM_B, "blog", "app.example.com", &[]);
+    let e = Registry::build(&[a, b], &[]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.contains("app.example.com"));
+}
+
+#[test]
 fn registry_refuses_duplicate_slug() {
     let a = sample_config(REALM_A, "shop", "shop.example.com", &[]);
     let b = sample_config(REALM_B, "shop", "other.example.com", &[]);

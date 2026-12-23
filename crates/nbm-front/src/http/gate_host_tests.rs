@@ -83,6 +83,53 @@ async fn resolve_cross_checks_the_registry_against_the_configuration() {
     assert!(line["msg"].as_str().unwrap().contains("auth_host"));
 }
 
+/// The shop plus a second realm `club`, listed in the registry with the given auth host.
+fn with_second_realm(env: &Env, club_cfg: &nbm_store::RealmConfig, club_auth: &str) {
+    use crate::cache::fixtures::{realm, REALM_B};
+    nbm_store::write_config(&env.paths.config_dir(), club_cfg).unwrap();
+    let mut reg = nbm_store::Registry::build(&[env.config.clone(), club_cfg.clone()], &[]).unwrap();
+    let entry = reg
+        .slugs
+        .values_mut()
+        .find(|e| e.realm_id == realm(REALM_B));
+    entry.unwrap().auth_host = host(club_auth);
+    nbm_store::write_registry(&env.paths.config_dir(), &reg).unwrap();
+}
+
+#[tokio::test]
+async fn resolve_host_another_realm_claims_is_unavailable() {
+    use crate::cache::fixtures::{sample_config, REALM_B};
+    let env = Env::new();
+    // The registry maps GATE to the shop, but the club's configuration lists it too.
+    let mut club = sample_config(
+        REALM_B,
+        "club",
+        "auth.club.example.com",
+        &["club.example.com"],
+    );
+    club.gate_routes[0].host = host(GATE);
+    nbm_store::write_config(&env.paths.config_dir(), &club).unwrap();
+    let mut reg = nbm_store::Registry::build(std::slice::from_ref(&env.config), &[]).unwrap();
+    let other = nbm_store::Registry::build(std::slice::from_ref(&club), &[]).unwrap();
+    reg.slugs.extend(other.slugs);
+    nbm_store::write_registry(&env.paths.config_dir(), &reg).unwrap();
+    let (state, cap) = env.state();
+    let e = resolve(&state, &host(GATE), None).await.err().unwrap();
+    assert_eq!(e, Unresolved::Unavailable);
+    assert_eq!(cap.lines()[0]["event"], "registry_disagrees");
+}
+
+#[tokio::test]
+async fn resolve_host_that_is_an_auth_host_is_unavailable() {
+    use crate::cache::fixtures::{sample_config, REALM_B};
+    let env = Env::new();
+    let club = sample_config(REALM_B, "club", "auth.club.example.com", &[]);
+    with_second_realm(&env, &club, GATE);
+    let (state, _) = env.state();
+    let e = resolve(&state, &host(GATE), None).await.err().unwrap();
+    assert_eq!(e, Unresolved::Unavailable);
+}
+
 #[tokio::test]
 async fn resolve_store_not_ready_is_maintenance() {
     let env = Env::new();

@@ -68,27 +68,85 @@ fn journal_gate_hosts(paths: &Paths, id: &RealmId) -> Result<Vec<Host>, String> 
         .collect()
 }
 
-/// Every gate host that a realm other than `except` has routes on, with that realm's slug.
+/// The hosts the realms other than `except` hold: gate hosts (one realm each) and auth hosts.
+#[derive(Debug, Default, Clone)]
+pub struct Claims {
+    pub gate: BTreeMap<Host, RealmSlug>,
+    pub auth: BTreeMap<Host, RealmSlug>,
+}
+
+impl Claims {
+    /// Why a realm whose auth host is `own_auth` can't have gate routes on `host`, if it can't:
+    /// a gate host belongs to one realm and is never any realm's auth host.
+    #[must_use]
+    pub fn gate_host_refusal(&self, host: &Host, own_auth: &Host) -> Option<String> {
+        if let Some(slug) = self.gate.get(host) {
+            return Some(format!(
+                "The gate host {host} already has gate routes in realm {slug}; a gate host belongs to one realm."
+            ));
+        }
+        if host == own_auth {
+            return Some(format!(
+                "The gate host {host} is this realm's own auth host."
+            ));
+        }
+        self.auth.get(host).map(|slug| {
+            format!("The gate host {host} is the auth host of realm {slug}; an auth host never carries gate routes.")
+        })
+    }
+}
+
+/// What every realm other than `except` holds, from its configuration file (or journal) and
+/// from the target of any operation of its still open: a host an unfinished operation is about
+/// to claim already counts.
 ///
 /// # Errors
-/// `conflict` when some other realm's gate hosts can't be determined.
-pub fn other_gate_hosts(
+/// `conflict` when some other realm's hosts can't be determined.
+pub fn other_claims(
     paths: &Paths,
     realms: &BTreeMap<RealmId, RealmEntry>,
     except: Option<&RealmId>,
-) -> Result<BTreeMap<Host, RealmSlug>, NbmError> {
+) -> Result<Claims, NbmError> {
     let (configs, pending) = known(paths, realms, except)?;
-    let from_configs = configs.into_iter().flat_map(|c| {
-        let slug = c.realm.slug.clone();
-        c.gate_routes
-            .into_iter()
-            .map(move |r| (r.host, slug.clone()))
-    });
-    let from_pending = pending.into_iter().flat_map(|p| {
-        let slug = p.slug.clone();
-        p.gate_hosts.into_iter().map(move |h| (h, slug.clone()))
-    });
-    Ok(from_configs.chain(from_pending).collect())
+    let mut claims = Claims::default();
+    for c in configs {
+        add_config(&mut claims, &c);
+    }
+    for p in pending {
+        claims.auth.insert(p.auth_host, p.slug.clone());
+        claims
+            .gate
+            .extend(p.gate_hosts.into_iter().map(|h| (h, p.slug.clone())));
+    }
+    let witness = paths.witness_dir();
+    for id in crate::recover::open_intents(&witness)?
+        .iter()
+        .filter(|id| Some(*id) != except)
+    {
+        let unreadable = |why: String| {
+            NbmError::new(
+                ErrorCode::Conflict,
+                None,
+                format!("The unfinished operation of realm {id} can't be read ({why}), so the hosts it claims are unknown."),
+                "Let admin finish or discard that operation first; until then no realm can take on new gate routes.",
+            )
+        };
+        let rec = nbm_journal::read_intent(&witness, id).map_err(|e| unreadable(e.to_string()))?;
+        if let Some(target) = rec.and_then(|r| r.target_config) {
+            let cfg: RealmConfig =
+                serde_json::from_value(target).map_err(|e| unreadable(e.to_string()))?;
+            add_config(&mut claims, &cfg);
+        }
+    }
+    Ok(claims)
+}
+
+fn add_config(claims: &mut Claims, c: &RealmConfig) {
+    let slug = &c.realm.slug;
+    claims.auth.insert(c.realm.auth_host.clone(), slug.clone());
+    claims
+        .gate
+        .extend(c.gate_routes.iter().map(|r| (r.host.clone(), slug.clone())));
 }
 
 /// Rebuilds and writes `config/registry.json` for the known realms.

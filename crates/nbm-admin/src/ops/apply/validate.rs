@@ -1,6 +1,7 @@
 //! Every rule of contract §6.5 and §6.21 that the argument types can't express, checked
 //! against the state as it would be after the apply (spec §10 step 1).
 use super::args::{ApplyArgs, ClientArgs, SessionArgs};
+use crate::registry::Claims;
 use nbm_store::limits::Limits;
 use nbm_store::{ClientKind, RealmConfig, RoleState};
 use nbm_types::{
@@ -258,7 +259,7 @@ fn check_routes(
     a: &ApplyArgs,
     current: Option<&RealmConfig>,
     clients: &[After<'_>],
-    others: &BTreeMap<Host, RealmSlug>,
+    others: &Claims,
 ) -> Result<(), NbmError> {
     // Routes of clients that stay as they are.
     let kept_ids: BTreeSet<&ClientId> = current
@@ -288,10 +289,10 @@ fn check_routes(
         let ci = i.to_string();
         for (j, r) in c.gate_routes.0.iter().enumerate() {
             let rj = j.to_string();
-            if let Some(slug) = others.get(&r.host) {
+            if let Some(why) = others.gate_host_refusal(&r.host, &a.spec.auth_host) {
                 return Err(conflict(
                     at(&["clients", &ci, "gate_routes", &rj, "host"]),
-                    format!("The gate host {} already has gate routes in realm {slug}; a gate host belongs to one realm.", r.host),
+                    why,
                     "Use a different host, or remove the routes from the other realm first.",
                 ));
             }
@@ -455,7 +456,7 @@ fn check_mint(a: &ApplyArgs, current: Option<&RealmConfig>) -> Result<(), NbmErr
 pub fn validate_apply(
     a: &ApplyArgs,
     current: Option<&RealmConfig>,
-    others: &BTreeMap<Host, RealmSlug>,
+    others: &Claims,
     stored_assets: &BTreeSet<Sha256Hex>,
 ) -> Result<ValidatedApply, NbmError> {
     if let Some(c) = current.filter(|c| c.realm.auth_host != a.spec.auth_host) {
@@ -466,6 +467,16 @@ pub fn validate_apply(
                 c.realm.slug, c.realm.auth_host
             ),
             "Send the realm's current auth host.",
+        ));
+    }
+    if let Some(slug) = others.gate.get(&a.spec.auth_host) {
+        return Err(conflict(
+            at(&["auth_host"]),
+            format!(
+                "The host {} already has gate routes in realm {slug}; an auth host never carries gate routes.",
+                a.spec.auth_host
+            ),
+            "Choose a different auth host.",
         ));
     }
     let display_name = text_rule(&a.spec.display_name, 1, 64, &at(&["display_name"]))?;

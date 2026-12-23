@@ -118,6 +118,15 @@ impl Registry {
                 }
             }
         }
+        if let Some((host, owner)) = reg
+            .gate_hosts
+            .iter()
+            .find(|(h, _)| reg.slugs.values().any(|e| &e.auth_host == *h))
+        {
+            return Err(conflict(format!(
+                "The host {host} is realm {owner}'s gate host and also an auth host"
+            )));
+        }
         Ok(reg)
     }
 }

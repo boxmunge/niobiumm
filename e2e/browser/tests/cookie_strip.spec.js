@@ -17,11 +17,7 @@ const names = (pairs) => pairs.map((p) => p.split("=", 1)[0].trim());
 for (const v of vectors.request) {
   test(`request vector ${v.id}: ${v.note}`, () => {
     const got = pairsOf(stripCookieLines(v.cookie_lines));
-    if (v.app_pairs_one_of) {
-      expect(v.app_pairs_one_of).toContainEqual(got);
-    } else {
-      expect(got).toEqual(v.app_pairs);
-    }
+    expect(got).toEqual(v.app_pairs);
     // Whatever else a vector allows, the app never receives a gate cookie.
     expect(names(got).filter((n) => vectors.strip_names.includes(n))).toEqual([]);
   });

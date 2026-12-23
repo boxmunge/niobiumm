@@ -143,6 +143,28 @@ pub(crate) async fn redo_keys(ctx: &Ctx, cfg: &RealmConfig) -> Result<(), NbmErr
     Ok(())
 }
 
+/// Refuses to write a target whose gate hosts another realm (or another realm's open operation)
+/// holds, or that is an auth host: recovery runs under the configuration lock, like the apply
+/// that recorded the target, and never lets two realms claim one host.
+fn check_hosts_unclaimed(
+    paths: &Paths,
+    realms: &std::collections::BTreeMap<RealmId, nbm_journal::RealmEntry>,
+    cfg: &RealmConfig,
+) -> Result<(), Fail> {
+    let id = cfg.realm.realm_id;
+    let claims = crate::registry::other_claims(paths, realms, Some(&id))?;
+    let own = &cfg.realm.auth_host;
+    for r in &cfg.gate_routes {
+        if let Some(why) = claims.gate_host_refusal(&r.host, own) {
+            return Err(Fail::Retry(internal(
+                format!("The interrupted operation of {id} can't be finished: {why}"),
+                "Remove the conflicting routes from the other realm, or discard the operation; admin retries.",
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn roll_forward(
     ctx: &Ctx,
     id: RealmId,
@@ -153,6 +175,11 @@ pub(super) async fn roll_forward(
     ctx.pool.run(move || rollback_guard(&paths, &id)).await?;
     let target = target_config(&id, &rec)?;
     if let Some(cfg) = target.clone() {
+        let (paths, realms) = (ctx.paths.clone(), ctx.realms.all().0);
+        let held = cfg.clone();
+        ctx.pool
+            .run(move || check_hosts_unclaimed(&paths, &realms, &held))
+            .await?;
         let paths = ctx.paths.clone();
         ctx.pool
             .run(move || write_config_if_differs(&paths, &cfg))

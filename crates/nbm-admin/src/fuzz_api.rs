@@ -1,6 +1,6 @@
 //! Fuzz-only entry points, compiled only under `cfg(fuzzing)` (set by cargo-fuzz): thin
 //! wrappers that call private parsers, with no logic of their own.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use nbm_store::RealmConfig;
 use nbm_types::NbmError;
@@ -17,7 +17,7 @@ use crate::ops::finalise;
 /// As `parse_args` and `validate_apply`.
 pub fn realm_apply_validate(args: &Value, current: Option<&RealmConfig>) -> Result<(), NbmError> {
     let a: ApplyArgs = parse_args(args)?;
-    validate_apply(&a, current, &BTreeMap::new(), &BTreeSet::new()).map(|_| ())
+    validate_apply(&a, current, &Default::default(), &BTreeSet::new()).map(|_| ())
 }
 
 /// Wraps `parse_args::<ops::finalise::Args>` (the `restore.finalise` argument shape).

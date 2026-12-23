@@ -7,8 +7,8 @@ use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
 use crate::http::serve::{BODY_GRACE, BODY_MIN_RATE, BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
 use crate::mw::headers::{self, CspNonce};
-use axum::body::{Body, Bytes};
 use axum::body::HttpBody as _;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use axum::http::request::Parts;
@@ -401,7 +401,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test(start_paused = true)]

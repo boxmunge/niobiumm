@@ -137,7 +137,7 @@ Any mismatch (an unexpected trigger, view, index or table, a changed column, a w
 
 **The configuration.**
 - `admin` writes it atomically: write a temp file, fsync it, rename it over the old one, then fsync the directory. Mode 0640, group 64100.
-- `admin` also writes the same JSON into the store's `config_copy` table, as information for a person inspecting a snapshot. **Nothing ever reads `config_copy`**: not finalise, not the registry, not crash recovery.
+- `admin` also writes the same JSON into the store's `config_copy` table, as information for a person inspecting a snapshot. **Nothing ever reads `config_copy`**: not finalise, not the registry, not crash recovery. `front` reads only its `revision`, inside a write that grants access, to tell whether the grant was decided under the configuration in force. When `admin` committed a newer revision meanwhile, the grant is judged once more against that revision's configuration file: it goes through if the auth host is unchanged and every role it assigns is still the same active role, it is refused with the reason if a role is no longer active, and it is refused for a retry if the file is not yet at that revision.
 - `front` caches each realm's parsed configuration, stats the file on each request that needs it, and reloads it when its mtime or inode changes. A configuration that fails to parse, or names a different `realm_id`, answers `503` for that realm and logs an error. There is no "last good copy".
 
 **The derived registry.** `config/registry.json` maps each slug to `{realm_id, auth_host, state}`, and each gate host to its `realm_id`.

@@ -435,7 +435,7 @@ pub async fn staged_write<T: Send + 'static>(
         ));
     }
     let grants = events.iter().any(|e| e.event.grants_access());
-    write_with(realm, grants, move |tx| Ok((f(tx)?, events))).await
+    write_with(realm, grants, grants, move |tx| Ok((f(tx)?, events))).await
 }
 
 /// Like [`staged_write`], but `f` returns the events along with its result, so a change that
@@ -450,7 +450,7 @@ pub async fn staged_write_with<T: Send + 'static>(
     realm: &RealmCtx,
     f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
 ) -> Result<T, NbmError> {
-    write_with(realm, false, f).await
+    write_with(realm, false, false, f).await
 }
 
 /// Like [`staged_write_with`], for a change that may grant access. While the realm's admin
@@ -467,7 +467,20 @@ pub async fn granting_write_with<T: Send + 'static>(
     realm: &RealmCtx,
     f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
 ) -> Result<T, NbmError> {
-    write_with(realm, true, f).await
+    write_with(realm, true, true, f).await
+}
+
+/// Like [`granting_write_with`], but never waits: for a change that refuses itself while any
+/// admin op is open (the realm admin page, whose script retries), so its removals go through
+/// at once and its grants are refused, not held.
+///
+/// # Errors
+/// `realm_not_ready`; a store error from `f` or from staging, logged.
+pub async fn page_write_with<T: Send + 'static>(
+    realm: &RealmCtx,
+    f: impl FnOnce(&Transaction) -> Result<(T, Vec<Staged>), StoreError> + Send + 'static,
+) -> Result<T, NbmError> {
+    write_with(realm, true, false, f).await
 }
 
 /// `f` waits in its slot until a transaction may run it: one let go for a running admin op
@@ -477,6 +490,7 @@ type Slot<F> = Arc<Mutex<Option<F>>>;
 async fn write_with<T: Send + 'static, F>(
     realm: &RealmCtx,
     may_grant: bool,
+    waits: bool,
     f: F,
 ) -> Result<T, NbmError>
 where
@@ -484,25 +498,25 @@ where
 {
     let claimed_at = realm.clock.now();
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
-    let deadline = Instant::now()
-        .checked_add(crate::admin_busy::WAIT)
-        .unwrap_or_else(Instant::now);
+    // The admin wait leaves the request time for the write itself (`crate::deadline`).
+    let deadline = crate::deadline::before_write(crate::admin_busy::WAIT);
     let slot: Slot<F> = Arc::new(Mutex::new(Some(f)));
     loop {
-        if may_grant {
+        if waits {
             crate::admin_busy::settle(&witness_dir, &realm_id, deadline).await;
         }
-        if let Some(out) = attempt(realm, may_grant, deadline, claimed_at, &slot).await? {
+        if let Some(out) = attempt(realm, may_grant, waits, deadline, claimed_at, &slot).await? {
             return Ok(out);
         }
     }
 }
 
-/// One transaction. With `may_grant`, a record that looks like a running op's, before
+/// One transaction. With `waits`, a record that looks like a running op's, before
 /// `deadline`, ends the transaction before `f` runs, having written nothing: `None`.
 async fn attempt<T: Send + 'static, F>(
     realm: &RealmCtx,
     may_grant: bool,
+    waits: bool,
     deadline: Instant,
     claimed_at: i64,
     slot: &Slot<F>,
@@ -520,7 +534,7 @@ where
             move |tx| {
                 // Admin writes an intent only while it holds this lock, so what this sees
                 // holds for the whole transaction.
-                if may_grant
+                if waits
                     && Instant::now() < deadline
                     && crate::admin_busy::record(&witness_dir, &realm_id)
                         == crate::admin_busy::Record::Running

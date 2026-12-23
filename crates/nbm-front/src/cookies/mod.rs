@@ -189,7 +189,9 @@ mod tests {
             assert_eq!(gate_hider(&h), None);
         }
         let took = start.elapsed();
-        assert!(took < std::time::Duration::from_millis(60), "took {took:?}");
+        // A linear scan takes milliseconds even in a debug build on a busy machine; one that
+        // searches the gate pairs for every quoted byte takes several seconds here.
+        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     }
 
     fn with(origins: &[&str]) -> HeaderMap {

@@ -118,8 +118,26 @@ async fn a_member_holds_at_most_the_session_limit_and_only_the_oldest_ends() {
         family("foffline", "01jfaa00000000000000000002", 1)
     );
     exec(&front, &seed);
+    let limit_lines = || {
+        front
+            .cap
+            .lines()
+            .iter()
+            .filter(|l| l["event"] == "session_limit_reached")
+            .count()
+    };
+    assert_eq!(limit_lines(), 0);
 
     sign_in(&front, &mut auth).await;
+    // The owner can see why the oldest session stopped working.
+    assert_eq!(limit_lines(), 1);
+    let line = front
+        .cap
+        .lines()
+        .into_iter()
+        .find(|l| l["event"] == "session_limit_reached")
+        .unwrap();
+    assert!(line["msg"].as_str().unwrap().contains(&user), "{line}");
 
     let ended = |sid: &str| {
         text(

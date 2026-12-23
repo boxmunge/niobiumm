@@ -424,3 +424,72 @@ async fn a_request_without_a_resolved_address_is_a_logged_500() {
 }
 
 use http_body_util::BodyExt as _;
+
+#[tokio::test]
+async fn every_request_below_the_share_runs_within_its_deadline() {
+    let (log, _) = Logger::capture();
+    let app = Router::new()
+        .route(
+            "/left",
+            get(|| async {
+                let left = crate::deadline::bounded(Duration::from_secs(60));
+                left.as_millis().to_string()
+            }),
+        )
+        .layer(layer_with(log, LIMITS));
+    let r = app.oneshot(from("/left", "192.0.2.1")).await.unwrap();
+    let body = axum::body::to_bytes(r.into_body(), 100).await.unwrap();
+    let left: u128 = std::str::from_utf8(&body).unwrap().parse().unwrap();
+    let deadline = crate::deadline::REQUEST_DEADLINE.as_millis();
+    assert!(left <= deadline && left > deadline - 1000, "{left} ms left");
+}
+
+#[tokio::test]
+async fn admin_pages_count_their_largest_answer_from_admission() {
+    let (log, _) = Logger::capture();
+    let limits = ShareLimits {
+        max_response: 60,
+        ..LIMITS
+    };
+    let release = Arc::new(Release::new());
+    let held = Arc::clone(&release);
+    let app = Router::new()
+        .route(
+            "/r/shop/admin",
+            get(move || {
+                let held = Arc::clone(&held);
+                async move {
+                    held.notified().await;
+                    "page"
+                }
+            }),
+        )
+        .layer(layer_with(log, limits));
+    // Two pages being built reserve 120 bytes: over the 100 in all, so a third is refused
+    // before its handler runs, however small its answer would be.
+    let pages: Vec<_> = ["192.0.2.1", "192.0.2.2"]
+        .iter()
+        .map(|ip| tokio::spawn(app.clone().oneshot(from("/r/shop/admin", ip))))
+        .collect();
+    tokio::task::yield_now().await;
+    let third = app
+        .clone()
+        .oneshot(from("/r/shop/admin", "192.0.2.3"))
+        .await
+        .unwrap();
+    assert_eq!(third.status(), StatusCode::SERVICE_UNAVAILABLE);
+    release.notify_waiters();
+    let mut answers = Vec::new();
+    for h in pages {
+        let r = h.await.unwrap().unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        answers.push(r);
+    }
+    // Built, they count their own 4 bytes each, and room is back.
+    let again = app
+        .oneshot(from("/r/shop/admin", "192.0.2.3"))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+    drop(answers);
+}

@@ -3,6 +3,7 @@
 //! that runs inside it.
 use crate::ceremony::engine::{self, Origin};
 use crate::ceremony::rp;
+use crate::log::{Level, Line, Logger};
 use crate::realm_ctx::RealmCtx;
 use crate::session::{self, cookie};
 use crate::stage::{ClaimedActor, FrontEvent, Staged};
@@ -10,7 +11,7 @@ use axum::http::HeaderMap;
 use nbm_store::audit::AuditEntry;
 use nbm_store::sessions::{self, EndReason, EndScope, NewSession};
 use nbm_store::StoreError;
-use nbm_types::{NbmError, Ulid, UserId};
+use nbm_types::{NbmError, RealmId, RealmSlug, Ulid, UserId};
 use rusqlite::Transaction;
 
 /// The most live sessions one member holds. Opening one more ends the oldest (reason
@@ -37,6 +38,9 @@ pub struct Fresh {
     idle: i64,
     /// The live session this browser presented: its user and cookie hash.
     superseded: Option<(UserId, [u8; 32])>,
+    logger: Logger,
+    realm_id: RealmId,
+    slug: RealmSlug,
 }
 
 impl Fresh {
@@ -57,6 +61,9 @@ impl Fresh {
             cookie: cookie_value,
             public_sid,
             idle,
+            logger: realm.logger.clone(),
+            realm_id: realm.realm_id,
+            slug: realm.slug.clone(),
             absolute,
             superseded,
         })
@@ -97,8 +104,25 @@ impl Fresh {
         if let Some((previous, hash)) = &self.superseded {
             supersede(*previous, hash)?;
         }
-        for hash in oldest_past_limit(tx, &user, now)? {
-            supersede(user, &hash)?;
+        let past_limit = oldest_past_limit(tx, &user, now)?;
+        for hash in &past_limit {
+            supersede(user, hash)?;
+        }
+        if !past_limit.is_empty() {
+            // A shared or automated account signing in from many places ends its own oldest
+            // sessions; the line says why they stopped working.
+            self.logger.emit_coalesced(
+                &format!("session_limit_reached {}", self.realm_id),
+                Line::new(
+                    Level::Info,
+                    "session_limit_reached",
+                    format!(
+                        "member {user} holds {MAX_LIVE_SESSIONS_PER_MEMBER} live sessions; a new sign-in ends their oldest ({} ended)",
+                        past_limit.len()
+                    ),
+                )
+                .realm(&self.slug),
+            );
         }
         sessions::create(
             tx,

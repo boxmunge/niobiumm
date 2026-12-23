@@ -197,9 +197,10 @@ impl Shares {
             .is_none_or(|e| e.bytes < self.limits.source_bytes)
     }
 
-    /// One of `key`'s places, waiting for it up to the limit; `None` when the share's queue is
-    /// full, its answer bytes are, or the wait ran out.
-    async fn take(self: &Arc<Self>, key: Key) -> Option<Held> {
+    /// One of `key`'s places, waiting for it up to the limit, with `reserve` answer bytes
+    /// counted from admission; `None` when the share's queue is full, its answer bytes are, or
+    /// the wait ran out.
+    async fn take(self: &Arc<Self>, key: Key, reserve: usize) -> Option<Held> {
         let places = {
             let mut table = self.table();
             if !self.bytes_allow(&table, &key) {
@@ -217,19 +218,35 @@ impl Shares {
                 return None;
             }
             entry.users = entry.users.saturating_add(1);
-            Arc::clone(&entry.places)
+            entry.bytes = entry.bytes.saturating_add(reserve);
+            let places = Arc::clone(&entry.places);
+            table.bytes = table.bytes.saturating_add(reserve);
+            places
         };
         let user = User {
             shares: Arc::clone(self),
             key,
         };
-        match tokio::time::timeout(self.limits.wait, places.acquire_owned()).await {
+        let wait = crate::deadline::bounded(self.limits.wait);
+        match tokio::time::timeout(wait, places.acquire_owned()).await {
             Ok(Ok(place)) => Some(Held {
-                bytes: 0,
+                bytes: reserve,
                 _place: place,
                 user,
             }),
-            _ => None,
+            _ => {
+                self.release(&key, reserve);
+                None
+            }
+        }
+    }
+
+    /// Lets go of `n` answer bytes counted against `key`'s share and the total.
+    fn release(&self, key: &Key, n: usize) {
+        let mut table = self.table();
+        table.bytes = table.bytes.saturating_sub(n);
+        if let Some(entry) = table.entries.get_mut(key) {
+            entry.bytes = entry.bytes.saturating_sub(n);
         }
     }
 }
@@ -262,26 +279,24 @@ struct Held {
 }
 
 impl Held {
-    /// Counts `n` answer bytes against the share and the total, whatever they hold already.
+    /// Counts the answer's `n` bytes against the share and the total in place of what was
+    /// reserved at admission, whatever they hold already.
     fn count_bytes(&mut self, n: usize) {
-        let mut table = self.user.shares.table();
+        let shares = Arc::clone(&self.user.shares);
+        shares.release(&self.user.key, self.bytes);
+        let mut table = shares.table();
         table.bytes = table.bytes.saturating_add(n);
         if let Some(entry) = table.entries.get_mut(&self.user.key) {
             entry.bytes = entry.bytes.saturating_add(n);
         }
-        self.bytes = self.bytes.saturating_add(n);
+        self.bytes = n;
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        if self.bytes == 0 {
-            return;
-        }
-        let mut table = self.user.shares.table();
-        table.bytes = table.bytes.saturating_sub(self.bytes);
-        if let Some(entry) = table.entries.get_mut(&self.user.key) {
-            entry.bytes = entry.bytes.saturating_sub(self.bytes);
+        if self.bytes > 0 {
+            self.user.shares.release(&self.user.key, self.bytes);
         }
     }
 }
@@ -304,6 +319,14 @@ impl ShareTicket {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Whether the request holds a place in an app client's share.
+    #[cfg(test)]
+    pub(crate) fn on_client_share(&self) -> bool {
+        self.slot()
+            .as_ref()
+            .is_some_and(|h| matches!(h.user.key, Key::Client(..)))
+    }
+
     /// Moves the request from its source's share to app client `client`'s in `realm`: the
     /// source's place is let go first, then the client's is waited for as any share's is.
     /// Call it once the client's secret (or access token) has verified, and before the
@@ -320,7 +343,7 @@ impl ShareTicket {
             }
             *slot = None;
         }
-        let held = self.shares.take(key).await.ok_or(ClientShareFull)?;
+        let held = self.shares.take(key, 0).await.ok_or(ClientShareFull)?;
         *self.slot() = Some(held);
         Ok(())
     }
@@ -382,10 +405,28 @@ fn is_light(parts: &Parts) -> bool {
             .is_some_and(|(_, tail)| matches!(tail, "jwks" | ".well-known/openid-configuration"))
 }
 
+/// A `GET` of the realm admin page or one of its member pages: the largest answers front
+/// builds, up to [`MAX_RESPONSE`]. Their bytes are counted from admission, so a burst of
+/// them is held to the answer budget before any is built.
+fn is_admin_page(parts: &Parts) -> bool {
+    parts.method == Method::GET
+        && parts
+            .uri
+            .path()
+            .strip_prefix("/r/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(_, tail)| tail == "admin" || tail.starts_with("admin/"))
+}
+
 async fn middleware(State(shares): State<Arc<Shares>>, req: Request, next: Next) -> Response {
     if is_healthz(&req) {
         return next.run(req).await;
     }
+    // Every wait from here to the commit point takes its time from this deadline.
+    crate::deadline::within(share(shares, req, next)).await
+}
+
+async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
     let (mut parts, body) = req.into_parts();
     let head = head_of(&parts);
     let Some(ClientIp(ip)) = parts.extensions.get::<ClientIp>().copied() else {
@@ -398,7 +439,12 @@ async fn middleware(State(shares): State<Arc<Shares>>, req: Request, next: Next)
     } else {
         Key::Ordinary(source)
     };
-    let Some(held) = shares.take(key).await else {
+    let reserve = if is_admin_page(&parts) {
+        shares.limits.max_response
+    } else {
+        0
+    };
+    let Some(held) = shares.take(key, reserve).await else {
         return busy(&head);
     };
     let ticket = ShareTicket {

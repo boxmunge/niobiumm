@@ -68,7 +68,8 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
     if is_healthz(&req) {
         return next.run(req).await;
     }
-    let place = tokio::time::timeout(places.wait, Arc::clone(&places.free).acquire_owned()).await;
+    let wait = crate::deadline::bounded(places.wait);
+    let place = tokio::time::timeout(wait, Arc::clone(&places.free).acquire_owned()).await;
     let Ok(Ok(_place)) = place else {
         return busy(&req.into_parts().0);
     };

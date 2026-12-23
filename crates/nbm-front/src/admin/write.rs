@@ -15,7 +15,7 @@ use crate::log::{Level, Line};
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
 use crate::session::{cookie, SessionCtx, RECENT_AUTH};
-use crate::stage::{granting_write_with, ClaimedActor, FrontEvent, Staged};
+use crate::stage::{page_write_with, ClaimedActor, FrontEvent, Staged};
 use axum::http::header::{RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::Response;
@@ -221,7 +221,7 @@ pub async fn run<T: Send + 'static>(
         witness_dir: state.paths().witness_dir(),
         origin: Origin::new(realm, ip, rid),
     };
-    let written = granting_write_with(realm, move |tx| in_tx(tx, req, f)).await;
+    let written = page_write_with(realm, move |tx| in_tx(tx, req, f)).await;
     match written {
         Ok(Ok(effect)) => Ok(effect),
         Ok(Err(deny)) => Err(refusal(realm, deny)),

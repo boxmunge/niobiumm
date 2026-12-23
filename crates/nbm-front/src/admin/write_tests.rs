@@ -466,6 +466,8 @@ async fn admin_write_refused_while_intent_open() {
     let mut b = signed_in_as(&front, &user(1), true, 0).await;
     let token = admin_token(&front, &b);
     let mut path = None;
+    // A page write refuses at once while an op is open; it never waits for the op.
+    let start = std::time::Instant::now();
     for bytes in [
         &br#"{"op":"member.disable","step":"appended"}"#[..],
         br#"{"op":"realm.prune","step":"lines_built"}"#,
@@ -483,6 +485,11 @@ async fn admin_write_refused_while_intent_open() {
         assert_eq!(headers["retry-after"], "2");
         assert_eq!(written(&front), (0, 0));
     }
+    let took = start.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "four refusals took {took:?}"
+    );
     // Garbage is logged, once per realm.
     let unreadable = front
         .cap

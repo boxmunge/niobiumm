@@ -272,22 +272,36 @@ impl Staged {
 /// journals the backlog first. Far above what any single request stages.
 pub const GRANT_BACKLOG_CAP: usize = 2048;
 
-/// Refuses, inside the transaction, a change that grants access while the realm's outbox
-/// holds `GRANT_BACKLOG_CAP` rows or more, while `admin` has marked its journal full, or while
-/// `admin` has marked the journal's filesystem low on space.
-/// The whole change rolls back.
+/// Why the realm's journal is not taking growth just now, or `None` when it is: `admin` has
+/// marked the journal's filesystem low on space, or the realm's journal over its quota, or the
+/// outbox holds [`GRANT_BACKLOG_CAP`] rows or more.
+///
+/// # Errors
+/// A witness or store read that fails.
+pub(crate) fn journal_held(
+    tx: &Transaction,
+    witness_dir: &Path,
+    realm_id: &RealmId,
+) -> Result<Option<&'static str>, StoreError> {
+    Ok(if space_low(witness_dir).map_err(StoreError::Witness)? {
+        Some("the journal's filesystem is low on free space")
+    } else if journal_full(witness_dir, realm_id).map_err(StoreError::Witness)? {
+        Some("the realm's journal is over its quota")
+    } else if outbox::at_least(tx, GRANT_BACKLOG_CAP)? {
+        Some("too many changes are waiting to be journaled")
+    } else {
+        None
+    })
+}
+
+/// Refuses, inside the transaction, a change that grants access while the journal is held
+/// ([`journal_held`]). The whole change rolls back.
 fn refuse_grant_while_held(
     tx: &Transaction,
     witness_dir: &Path,
     realm_id: &RealmId,
 ) -> Result<(), StoreError> {
-    let why = if space_low(witness_dir).map_err(StoreError::Witness)? {
-        "the journal's filesystem is low on free space"
-    } else if journal_full(witness_dir, realm_id).map_err(StoreError::Witness)? {
-        "the realm's journal is over its quota"
-    } else if outbox::at_least(tx, GRANT_BACKLOG_CAP)? {
-        "too many changes are waiting to be journaled"
-    } else {
+    let Some(why) = journal_held(tx, witness_dir, realm_id)? else {
         return Ok(());
     };
     Err(StoreError::Refused(NbmError::new(
@@ -299,7 +313,8 @@ fn refuse_grant_while_held(
 }
 
 /// Runs `f` and stages `events` in one `BEGIN IMMEDIATE` transaction on the realm's store,
-/// then touches `data/outbox-pending/<realm_id>` so `admin` flushes soon.
+/// then touches `data/outbox-pending/<realm_id>` so `admin` flushes soon. The touch runs on the
+/// store's pool thread right after the commit, so it happens even if the caller stops waiting.
 ///
 /// The change and its events commit together or not at all. A marker that cannot be touched
 /// after the commit is logged (`marker_touch_failed`) and the call still succeeds: the rows are
@@ -336,42 +351,36 @@ pub async fn staged_write_with<T: Send + 'static>(
 ) -> Result<T, NbmError> {
     let claimed_at = realm.clock.now();
     let (witness_dir, realm_id) = (realm.store.witness_dir(), realm.realm_id);
-    let (out, staged) = realm
+    let (logger, slug) = (realm.logger.clone(), realm.slug.clone());
+    realm
         .store
-        .write(move |tx| {
-            let (out, events) = f(tx)?;
-            if events.iter().any(|e| e.event.grants_access()) {
-                refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
-            }
-            for event in &events {
-                outbox::stage(tx, &event.to_row(claimed_at))?;
-            }
-            Ok((out, !events.is_empty()))
-        })
-        .await?;
-    if staged {
-        touch_marker(realm).await;
-    }
-    Ok(out)
-}
-
-async fn touch_marker(realm: &RealmCtx) {
-    if let Err(e) = realm.store.touch_outbox_marker().await {
-        let marker = realm.store.outbox_marker();
-        realm.logger.emit_coalesced(
-            &format!("marker_touch_failed {}", realm.realm_id),
-            Line::new(
-                Level::Error,
-                "marker_touch_failed",
-                format!(
-                    "realm {}: staged events are committed but the marker {} could not be touched: {e}; admin flushes them on its next tick",
-                    realm.realm_id,
-                    marker.display()
-                ),
-            )
-            .realm(&realm.slug),
-        );
-    }
+        .write_staged(
+            move |tx| {
+                let (out, events) = f(tx)?;
+                if events.iter().any(|e| e.event.grants_access()) {
+                    refuse_grant_while_held(tx, &witness_dir, &realm_id)?;
+                }
+                for event in &events {
+                    outbox::stage(tx, &event.to_row(claimed_at))?;
+                }
+                Ok((out, !events.is_empty()))
+            },
+            move |marker, e| {
+                logger.emit_coalesced(
+                    &format!("marker_touch_failed {realm_id}"),
+                    Line::new(
+                        Level::Error,
+                        "marker_touch_failed",
+                        format!(
+                            "realm {realm_id}: staged events are committed but the marker {} could not be touched: {e}; admin flushes them on its next tick",
+                            marker.display()
+                        ),
+                    )
+                    .realm(&slug),
+                );
+            },
+        )
+        .await
 }
 
 #[cfg(test)]

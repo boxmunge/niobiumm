@@ -1,7 +1,11 @@
 //! `POST /r/<realm>/revoke` (RFC 7009; contract §4.7). The client authenticates as at `/token`
 //! (the failure buckets are shared), and its requests count towards the same per-client
 //! request volume. A refresh token revokes its whole family; a live access token (one
-//! userinfo would still accept) goes on the deny list by `jti` until its own `exp`. Only a
+//! userinfo would still accept) goes on the deny list by `jti` until its own `exp`. While the
+//! realm's journal is held (`stage::journal_held`), a live access token instead revokes its
+//! whole family, as its refresh token would: one journal line per family rather than one per
+//! access token, and the token is refused everywhere just the same (RFC 7009 §2.1 allows
+//! revoking the refresh token along with an access token). Only a
 //! revocation that changes state is written and journaled. Anything else answers `200` with
 //! nothing written and nothing said: an unknown, malformed, expired, already revoked, no
 //! longer live or foreign-client token is indistinguishable from a revoked one. `token_type_hint` is accepted and ignored: both
@@ -16,16 +20,19 @@ use crate::audit_origin::Origin;
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
-use crate::stage::{staged_write_with, ClaimedActor, FrontEvent, RevokeReason, Staged};
+use crate::stage::{
+    journal_held, staged_write_with, ClaimedActor, FrontEvent, RevokeReason, Staged,
+};
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use axum::routing::post;
 use axum::Router;
 use nbm_store::{audit, deny, members, refresh, StoreError};
-use nbm_types::ClientId;
+use nbm_types::{ClientId, RealmId, Ulid};
 use rusqlite::Transaction;
 use serde_json::json;
+use std::path::PathBuf;
 
 /// The route template, for log lines.
 pub const ROUTE: &str = "/r/{realm}/revoke";
@@ -49,6 +56,12 @@ fn target(realm: &RealmCtx, client: ClientId, text: &str, now: i64) -> Option<Ta
     (c.aud == client && now < c.exp).then(|| Target::Access(Box::new(c)))
 }
 
+/// Where the realm's journal state is read, for [`journal_held`].
+struct Journal {
+    witness_dir: PathBuf,
+    realm_id: RealmId,
+}
+
 /// One transaction: the revocation and its staged event, or nothing at all.
 fn apply(
     tx: &Transaction,
@@ -56,6 +69,7 @@ fn apply(
     client: ClientId,
     origin: &Origin,
     epoch: Option<i64>,
+    journal: &Journal,
 ) -> Result<Vec<Staged>, StoreError> {
     let actor = ClaimedActor::Client(client);
     match what {
@@ -64,6 +78,9 @@ fn apply(
             // denied) is refused everywhere already: denying it changes nothing.
             if userinfo::live(tx, c, origin.at, epoch)?.is_err() {
                 return Ok(Vec::new());
+            }
+            if journal_held(tx, &journal.witness_dir, &journal.realm_id)?.is_some() {
+                return Ok(vec![revoke_family(tx, c.gid, client, origin)?]);
             }
             let new = deny::insert(tx, &c.jti, c.exp)?;
             Ok(if new {
@@ -83,25 +100,32 @@ fn apply(
             if row.client_id != client || row.revoked {
                 return Ok(Vec::new());
             }
-            let gid = row.public_gid.to_string();
-            let reason = RevokeReason::Revoked;
-            members::revoke_family(tx, &gid, reason.as_str(), origin.at)?;
-            let entry = origin.client_entry(
-                client,
-                "family.revoked",
-                gid,
-                json!({"reason": reason.as_str()}),
-            );
-            audit::append(tx, &entry)?;
-            Ok(vec![Staged {
-                event: FrontEvent::FamilyRevoked {
-                    gid: row.public_gid,
-                    reason,
-                },
-                actor,
-            }])
+            Ok(vec![revoke_family(tx, row.public_gid, client, origin)?])
         }
     }
+}
+
+/// Revokes the family `gid` at the client's request: the row, its audit entry and the event
+/// to stage.
+fn revoke_family(
+    tx: &Transaction,
+    gid: Ulid,
+    client: ClientId,
+    origin: &Origin,
+) -> Result<Staged, StoreError> {
+    let reason = RevokeReason::Revoked;
+    members::revoke_family(tx, &gid.to_string(), reason.as_str(), origin.at)?;
+    let entry = origin.client_entry(
+        client,
+        "family.revoked",
+        gid.to_string(),
+        json!({"reason": reason.as_str()}),
+    );
+    audit::append(tx, &entry)?;
+    Ok(Staged {
+        event: FrontEvent::FamilyRevoked { gid, reason },
+        actor: ClaimedActor::Client(client),
+    })
 }
 
 async fn revoke(
@@ -133,8 +157,12 @@ async fn run(
     let cid = client.client_id;
     if let Some(what) = target(realm, cid, text, origin.at) {
         let epoch = realm.restore_epoch;
+        let journal = Journal {
+            witness_dir: realm.store.witness_dir(),
+            realm_id: realm.realm_id,
+        };
         staged_write_with(realm, move |tx| {
-            apply(tx, &what, cid, &origin, epoch).map(|staged| ((), staged))
+            apply(tx, &what, cid, &origin, epoch, &journal).map(|staged| ((), staged))
         })
         .await
         .map_err(|e| unavailable(realm, ROUTE, &e))?;

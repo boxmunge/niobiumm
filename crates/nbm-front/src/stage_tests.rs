@@ -386,6 +386,34 @@ fn staged_write_with_stages_returned_events() {
 }
 
 #[test]
+fn staged_write_leaves_its_marker_when_the_caller_stops_waiting() {
+    let rt = rt();
+    let e = env(&rt);
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let (entered, inside) = tokio::sync::oneshot::channel::<()>();
+    let write = staged_write(
+        &e.ctx,
+        move |tx| {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            insert_user(tx)
+        },
+        two_events(),
+    );
+    // The caller stops waiting once the change is running, before it commits.
+    rt.block_on(async {
+        tokio::select! {
+            _ = write => panic!("the write finished before it was released"),
+            _ = inside => {}
+        }
+    });
+    release.send(()).unwrap();
+    // The next turn on the realm's connection runs after the commit and its touch.
+    assert_eq!(e.rows(&rt).len(), 2);
+    assert!(e.marker().exists());
+}
+
+#[test]
 fn revoke_reasons_match_store_constants() {
     assert_eq!(
         RevokeReason::UserDisabled.as_str(),

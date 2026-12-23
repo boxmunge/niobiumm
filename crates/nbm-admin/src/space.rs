@@ -4,9 +4,10 @@
 //! in every realm. Nothing that removes access is refused for space.
 //!
 //! A reserve file of [`RESERVE_BYTES`] in the journal directory keeps room for those changes
-//! when something else fills the filesystem: `admin` deletes it once free space is under its
-//! size, on its poll and before every journal commit, and writes it again on its poll once
-//! free space is back above the floor with room for it.
+//! when something else fills the filesystem. `admin` writes it on its poll once free space is
+//! under [`ARM_BELOW_BYTES`] (a roomy filesystem needs none) while still above the floor with
+//! room for it, and deletes it once free space is under its size, on its poll and before
+//! every journal commit.
 use crate::paths::Paths;
 use nbm_store::witness::{witness_space_low_path, WITNESS_MODE};
 use nbm_types::fsutil::atomic_write;
@@ -21,6 +22,9 @@ pub const FLOOR_BYTES: u64 = 1 << 30;
 /// The size of the reserve file.
 pub const RESERVE_BYTES: u64 = 64 << 20;
 
+/// Free bytes under which the reserve is written.
+pub const ARM_BELOW_BYTES: u64 = 4 << 30;
+
 /// The reserve file's name in the journal directory.
 pub const RESERVE_NAME: &str = "space-reserve";
 
@@ -29,11 +33,13 @@ pub const RESERVE_NAME: &str = "space-reserve";
 pub struct Limits {
     pub floor: u64,
     pub reserve: u64,
+    pub arm_below: u64,
 }
 
 pub const LIMITS: Limits = Limits {
     floor: FLOOR_BYTES,
     reserve: RESERVE_BYTES,
+    arm_below: ARM_BELOW_BYTES,
 };
 
 /// Bytes an unprivileged writer may still use on the filesystem holding `dir`.
@@ -105,7 +111,11 @@ pub fn settle(
         std::fs::remove_file(&reserve)?;
         File::open(paths.journal_dir())?.sync_all()?;
         (held, changed.reserve) = (false, Some(false));
-    } else if !held && refill && free >= limits.floor.saturating_add(limits.reserve) {
+    } else if !held
+        && refill
+        && free < limits.arm_below
+        && free >= limits.floor.saturating_add(limits.reserve)
+    {
         write_reserve(&reserve, limits.reserve)?;
         (held, changed.reserve) = (true, Some(true));
     }
@@ -222,6 +232,7 @@ mod tests {
     const SMALL: Limits = Limits {
         floor: 1000,
         reserve: 100,
+        arm_below: 4000,
     };
 
     fn root() -> (tempfile::TempDir, Paths) {
@@ -264,15 +275,18 @@ mod tests {
     }
 
     #[test]
-    fn the_reserve_is_written_above_the_floor_and_released_under_its_own_size() {
+    fn the_reserve_is_written_when_space_tightens_and_released_under_its_own_size() {
         let (_d, p) = root();
+        // A roomy filesystem needs none.
+        let (s, _) = settle(&p, Ok(5000), SMALL, true).unwrap();
+        assert!(!s.reserve_held);
         // Room for the floor but not the reserve on top: not written.
         let (s, _) = settle(&p, Ok(1050), SMALL, true).unwrap();
         assert!(!s.reserve_held);
         // A commit never writes it.
-        let (s, _) = settle(&p, Ok(5000), SMALL, false).unwrap();
+        let (s, _) = settle(&p, Ok(3000), SMALL, false).unwrap();
         assert!(!s.reserve_held);
-        let (s, c) = settle(&p, Ok(5000), SMALL, true).unwrap();
+        let (s, c) = settle(&p, Ok(3000), SMALL, true).unwrap();
         assert!(s.reserve_held);
         assert_eq!(c.reserve, Some(true));
         assert_eq!(std::fs::metadata(reserve_path(&p)).unwrap().len(), 100);
@@ -282,8 +296,11 @@ mod tests {
         let (s, c) = settle(&p, Ok(99), SMALL, false).unwrap();
         assert!(!s.reserve_held && !reserve_path(&p).exists());
         assert_eq!(c.reserve, Some(false));
-        // Not written back while under the floor.
+        // Not written back while under the floor; kept once written, however roomy.
         let (s, _) = settle(&p, Ok(900), SMALL, true).unwrap();
         assert!(!s.reserve_held);
+        settle(&p, Ok(3000), SMALL, true).unwrap();
+        let (s, _) = settle(&p, Ok(9000), SMALL, true).unwrap();
+        assert!(s.reserve_held);
     }
 }

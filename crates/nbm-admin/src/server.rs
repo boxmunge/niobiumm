@@ -311,31 +311,22 @@ impl Server {
     }
 }
 
-/// How long the shutdown flush may take, so a stuck store can't hang the stop.
-const FINAL_FLUSH: Duration = Duration::from_secs(5);
-
 async fn final_flush(ctx: &Ctx) -> Result<(), NbmError> {
-    let failed = tokio::time::timeout(FINAL_FLUSH, crate::flush::flush_all(ctx))
-        .await
-        .map_err(|_| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
-                format!(
-                    "The final journal flush did not finish in {FINAL_FLUSH:?}; staged events may be unjournaled."
-                ),
-                "Check the store and journal, then restart admin; the start-up flush journals what is staged.",
-            )
-        })?;
-    if failed > 0 {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
-            format!("The final journal flush failed for {failed} realm(s); staged events may be unjournaled."),
-            "Check the admin log above, then restart admin; the start-up flush journals what is staged.",
-        ));
+    use crate::shutdown_flush::{shutdown_flush, PER_REALM, TOTAL};
+    let missed = shutdown_flush(ctx, PER_REALM, TOTAL).await;
+    if missed.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let names: Vec<String> = missed.iter().map(|(id, _)| id.to_string()).collect();
+    Err(NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!(
+            "The final journal flush did not complete for {}; their staged events may be unjournaled.",
+            names.join(", ")
+        ),
+        "Check the admin log above, then restart admin; the start-up flush journals what is staged.",
+    ))
 }
 
 enum Frame {

@@ -1,0 +1,92 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! The flush admin runs once on the way out: each realm on its own, within its own budget.
+mod common;
+use common::tick::*;
+use common::views::two_realms;
+use common::*;
+use nbm_admin::shutdown_flush::shutdown_flush;
+use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
+
+const LONG: Duration = Duration::from_secs(10);
+
+fn unflushed(env: &Env, id: &str) -> bool {
+    env.lib(&format!("witness/{id}.unflushed"))
+        .symlink_metadata()
+        .is_ok()
+}
+
+#[tokio::test]
+async fn shutdown_flush_journals_a_ready_realm_beside_a_store_too_new_one() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, BLOG);
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    raw.pragma_update(None, "user_version", 99).unwrap();
+    drop(raw);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let missed = shutdown_flush(&ctx, LONG, LONG).await;
+    assert!(missed.is_empty(), "{missed:?}");
+    assert_eq!(pending(&env, BLOG), 0);
+    assert!(events(&env, BLOG).contains(&"user.created".to_owned()));
+}
+
+#[tokio::test]
+async fn shutdown_flush_names_a_failing_realm_and_journals_the_other() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, SHOP);
+    stage_user_created(&env, BLOG);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let store = env.store_path(SHOP);
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let missed = shutdown_flush(&ctx, LONG, LONG).await;
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert_eq!(missed[0].0, rid(SHOP));
+    assert_eq!(pending(&env, BLOG), 0);
+    assert_eq!(pending(&env, SHOP), 1);
+}
+
+#[tokio::test]
+async fn shutdown_flush_does_not_let_a_slow_realm_starve_the_other() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, SHOP);
+    stage_user_created(&env, BLOG);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    // The shop realm is busy for longer than its budget.
+    let held = ctx.locks.lock(&rid(SHOP)).await;
+    let started = Instant::now();
+    let missed = shutdown_flush(&ctx, Duration::from_secs(2), LONG).await;
+    assert!(started.elapsed() < Duration::from_secs(8));
+    drop(held);
+    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert_eq!(missed[0].0, rid(SHOP));
+    assert!(missed[0].1.contains("did not finish"), "{missed:?}");
+    assert_eq!(pending(&env, BLOG), 0);
+    assert_eq!(pending(&env, SHOP), 1);
+}
+
+#[tokio::test]
+async fn shutdown_flush_names_realms_it_has_no_time_left_for() {
+    let (env, _s) = two_realms().await;
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let _shop = ctx.locks.lock(&rid(SHOP)).await;
+    let _blog = ctx.locks.lock(&rid(BLOG)).await;
+    let total = Duration::from_millis(300);
+    let missed = shutdown_flush(&ctx, Duration::from_secs(5), total).await;
+    let ids: Vec<_> = missed.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), 2, "{missed:?}");
+    assert!(missed[1].1.contains("not reached"), "{missed:?}");
+}
+
+#[tokio::test]
+async fn shutdown_flush_keeps_the_unflushed_record_of_a_realm_it_could_not_flush() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, SHOP);
+    std::fs::write(env.lib(&format!("witness/{SHOP}.unflushed")), b"").unwrap();
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let held = ctx.locks.lock(&rid(SHOP)).await;
+    let missed = shutdown_flush(&ctx, Duration::from_secs(2), LONG).await;
+    drop(held);
+    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert!(unflushed(&env, SHOP));
+}

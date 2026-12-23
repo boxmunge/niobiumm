@@ -83,12 +83,50 @@ async fn the_recovery_retry_finishes_an_interrupted_intent_between_ticks() {
     assert!(intent.exists());
     let _signer = copy.start_signer().await;
     // A record a running op could still own is left alone.
+    let mut backoff = nbm_admin::tick::RetryBackoff::default();
     age_intent(&copy, &id, 1);
-    nbm_admin::tick::retry_stale_intents(&ctx).await;
+    nbm_admin::tick::retry_stale_intents(&ctx, &mut backoff).await;
     assert!(intent.exists(), "a fresh record waits");
     // Once it has stood for longer, the retry finishes it without a tick.
     age_intent(&copy, &id, 120);
-    nbm_admin::tick::retry_stale_intents(&ctx).await;
+    nbm_admin::tick::retry_stale_intents(&ctx, &mut backoff).await;
     assert!(!intent.exists());
     assert_consistent(&copy, &id);
+}
+
+/// A retry that keeps failing the same way (here, the signer is down) backs off: the pass
+/// after a repeated failure leaves the realm alone and doesn't wait for the configuration
+/// lock.
+#[tokio::test]
+async fn the_recovery_retry_backs_off_after_the_same_failure() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let copy = Env::new();
+    let fired = arm("keys_rotate.config", &l.env, &copy);
+    ok(
+        "keys.rotate",
+        &l.admin.call("keys.rotate", json!({"realm": "shop"})).await,
+    );
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    let (_signer, rt) = copy.start_killable_signer().await;
+    let ctx = ctx_for(&copy, Moving::at(common::NOW)).await;
+    rt.shutdown_background();
+    let intent = copy.lib(&format!("witness/{id}.intent"));
+    age_intent(&copy, &id, 120);
+    let mut backoff = nbm_admin::tick::RetryBackoff::default();
+    nbm_admin::tick::retry_stale_intents(&ctx, &mut backoff).await;
+    nbm_admin::tick::retry_stale_intents(&ctx, &mut backoff).await;
+    assert!(intent.exists());
+    let _held = ctx.config_lock.lock().await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        nbm_admin::tick::retry_stale_intents(&ctx, &mut backoff),
+    )
+    .await
+    .expect("the backed-off realm is left alone");
 }

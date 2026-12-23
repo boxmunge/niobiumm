@@ -1,7 +1,8 @@
 //! The admin page's reinvite (spec §9, contract §6.14): wipes the member's passkeys, ends
 //! everything they hold and binds a new invite to them. The invite URL is in the one JSON
 //! reply and nowhere else: not logged, audited, staged or stored (only its SHA-256 is).
-use super::members::{accept, draft, effect, holding_events, member_page, refused, MemberReq};
+use super::invites::may_make;
+use super::members::{accept, draft, effect, member_page, refused, MemberReq};
 use super::write;
 use crate::ceremony::api::JsonBody;
 use crate::http::state::AppState;
@@ -9,7 +10,7 @@ use crate::mw::request_id::{ClientIp, RequestId};
 use crate::pages::format;
 use crate::realm_ctx::RealmCtx;
 use crate::session::SessionCtx;
-use crate::stage::{FrontEvent, RevokeReason};
+use crate::stage::{journal_held, FrontEvent};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::response::Response;
@@ -51,6 +52,7 @@ pub(super) async fn reinvite(
         Err(e) => return write::unavailable(&realm, REINVITE_ROUTE, &rid, &e),
     };
     let user = req.user_id;
+    let (witness_dir, realm_id) = (state.paths().witness_dir(), realm.realm_id);
     let done = write::run(
         &state,
         &realm,
@@ -62,6 +64,11 @@ pub(super) async fn reinvite(
             // The contract default; an expiry outside the formatter's years fails the write.
             let expires_at = now.saturating_add(INVITE_TTL_DEFAULT);
             let expires = format::date_time(expires_at).map_err(StoreError::Refused)?;
+            let created_by = format!("admin_page:{}", actor.user_id);
+            // A reinvite makes a page invitation: the same pace and shares as any other.
+            if let Some(deny) = may_make(tx, &created_by, now)? {
+                return Ok(Err(deny));
+            }
             let invite = NewInvite {
                 invite_id,
                 token_hash,
@@ -69,7 +76,7 @@ pub(super) async fn reinvite(
                 realm_admin: false,
                 name_hint: None,
                 for_user_id: Some(user),
-                created_by: format!("admin_page:{}", actor.user_id),
+                created_by,
                 created_at: now,
                 expires_at,
             };
@@ -77,18 +84,27 @@ pub(super) async fn reinvite(
                 Ok(d) => d,
                 Err(r) => return refused(tx, &user, r),
             };
-            let ended = &done.ended;
-            let mut events = vec![FrontEvent::UserReinvited { user_id: user }];
-            events.extend(holding_events(user, ended, RevokeReason::UserReinvited));
+            let ended = done.ended;
+            // The one `user.reinvited` stands for every holding it ended, as the socket's
+            // line does. While the journal is held, a reinvite that removed no passkey stages
+            // nothing: replaying it would remove nothing an earlier line did not.
+            let noop =
+                done.passkeys_removed == 0 && journal_held(tx, &witness_dir, &realm_id)?.is_some();
+            let events = if noop {
+                Vec::new()
+            } else {
+                vec![FrontEvent::UserReinvited { user_id: user }]
+            };
             let details = json!({
                 "invite_id": invite_id.to_string(),
                 "passkeys_removed": done.passkeys_removed,
-                "sessions_ended": ended.sids.len(),
-                "families_revoked": ended.gids.len(),
+                "sessions_ended": ended.sessions,
+                "families_revoked": ended.families,
             });
             let audit = draft("user.reinvited", &user, details);
             let mut e = effect(expires, events, vec![audit]);
-            e.ended_own_session = ended.sids.contains(&actor.public_sid);
+            // Every session of the member ended, the actor's own among them when it is theirs.
+            e.ended_own_session = actor.user_id == user && ended.sessions > 0;
             Ok(Ok(e))
         },
     )

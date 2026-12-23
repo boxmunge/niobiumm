@@ -386,3 +386,29 @@ async fn pending_page_invites_are_capped_per_admin_and_per_realm() {
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
     assert_eq!(v["error"]["code"], "invites_full");
 }
+
+/// A page reinvite makes a page invitation: it is paced and capped with the admin's other
+/// page invitations.
+#[tokio::test]
+async fn page_reinvites_are_paced_with_page_invites() {
+    let front = Front::new();
+    let a = user(1);
+    let mut b = signed_in_as(&front, &a, true, 0).await;
+    let bob = user(2);
+    super::members_tests::seed(&front, &bob, "Bob", false, 1);
+    let now = front.clock.now();
+    invites_by(
+        &front,
+        &format!("admin_page:{a}"),
+        60,
+        0,
+        now - 10,
+        now + 1_000,
+    );
+    let before = written(&front);
+    let reinvite = "/r/shop/admin/members/reinvite";
+    let (status, v, _) = act(&front, &mut b, reinvite, json!({"user_id": bob})).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
+    assert_eq!(v["error"]["code"], "throttled");
+    assert_eq!(written(&front), before);
+}

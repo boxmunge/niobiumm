@@ -40,7 +40,7 @@ pub(crate) const MAKE_WINDOW: i64 = 600;
 
 /// Whether `creator` may make another invitation at `now`: under its pace, its own share of
 /// pending invitations and the realm's.
-fn may_make(
+pub(super) fn may_make(
     tx: &rusqlite::Transaction,
     creator: &str,
     now: i64,

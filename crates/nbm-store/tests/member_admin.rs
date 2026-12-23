@@ -2,6 +2,7 @@
 mod common;
 use common::*;
 use nbm_store::member_admin::*;
+use nbm_store::member_pages::pending_invites_page;
 use nbm_store::members::{list_members, pending_invites, NewInvite, UserState};
 use nbm_store::{Store, StoreError};
 use nbm_testkit::seed::*;
@@ -389,12 +390,12 @@ fn revoke_invite_only_pending() {
 }
 
 #[test]
-fn pending_invite_views_match_pending_invites() {
+fn pending_invite_pages_match_pending_invites() {
     let mut s = Seeded::new(
         &(invite_mix() + &raw_invite("inv_01jf7000000000000000000005", 5, NOW + 9, "NULL", "NULL")),
     );
     let (views, pending) =
-        s.tx(|tx| Ok((pending_invite_views(tx, NOW)?, pending_invites(tx, NOW)?)));
+        s.tx(|tx| Ok((pending_invites_page(tx, NOW, None, 100)?, pending_invites(tx, NOW)?)));
     let ids: Vec<_> = views.iter().map(|v| v.invite_id).collect();
     assert_eq!(ids, pending.iter().map(|p| p.invite_id).collect::<Vec<_>>());
     assert_eq!(ids.len(), 2);

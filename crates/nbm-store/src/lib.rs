@@ -24,6 +24,7 @@ mod hot_journal;
 pub mod invite_token;
 pub mod limits;
 pub mod member_admin;
+pub mod member_pages;
 pub mod members;
 pub mod meta;
 mod migrate;

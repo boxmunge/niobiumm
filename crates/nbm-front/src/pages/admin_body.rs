@@ -9,10 +9,11 @@ use super::format;
 use super::msg::Msg;
 use super::tpl::{join, render_template, template, Fragment, Slot, Template};
 use super::PageCtx;
-use nbm_store::member_admin::InviteView;
+use crate::admin::SEARCH_MAX;
+use nbm_store::member_pages::InviteView;
 use nbm_store::members::{MemberRow, UserState};
-use nbm_types::{NbmError, RoleName, UserId};
-use std::collections::HashMap;
+use nbm_types::{InviteId, NbmError, RoleName, UserId};
+use std::collections::BTreeMap;
 
 const ADMIN: Template = template!("admin");
 const MEMBER: Template = template!("admin_member");
@@ -26,6 +27,17 @@ const PALETTE: Template = template!("palette");
 const SWATCH: Template = template!("palette_swatch");
 const PALETTE_DARK: Template = template!("palette_dark");
 const NOTE: Template = template!("account_note");
+const PAGE_LINK: Template = template!("admin_page_link");
+
+/// Where the admin page's lists are: the search it shows, whether it is past the start of
+/// either list, and the last row shown when the list goes on.
+#[derive(Debug, Clone, Default)]
+pub struct AdminPaging {
+    pub search: Option<String>,
+    pub paged: bool,
+    pub next_members: Option<UserId>,
+    pub next_invites: Option<InviteId>,
+}
 
 /// The form tokens the admin pages embed: the write token and the reauth pair.
 #[derive(Debug, Clone)]
@@ -38,8 +50,12 @@ pub struct AdminTokens {
 #[derive(Debug, Clone)]
 pub struct AdminView {
     pub tokens: AdminTokens,
+    /// One page of members, and of pending invitations.
     pub members: Vec<MemberRow>,
     pub invites: Vec<InviteView>,
+    /// The display names the invitation titles mention.
+    pub names: BTreeMap<UserId, String>,
+    pub paging: AdminPaging,
     pub activity: Vec<ActivityLine>,
     pub active_roles: Vec<RoleName>,
     /// The longest invitation name hint the page accepts.
@@ -182,14 +198,14 @@ fn member_row(m: &MemberRow, slug: &str) -> Result<Fragment, NbmError> {
 /// list does an unknown actor.
 fn invite_row(
     i: &InviteView,
-    names: &HashMap<UserId, &str>,
+    names: &BTreeMap<UserId, String>,
     slug: &str,
 ) -> Result<Fragment, NbmError> {
     let title = match (&i.name_hint, &i.for_user_id) {
         (Some(hint), _) => hint.clone(),
         (None, Some(user)) => {
             let who = match names.get(user) {
-                Some(name) => *name,
+                Some(name) => name.as_str(),
                 None => Msg::ActivitySomeone.text()?,
             };
             Msg::AdminInvitesForMember.fill(&[("member", who)])?
@@ -303,6 +319,41 @@ fn realm_slug<'a>(ctx: &'a PageCtx, what: &str) -> Result<&'a str, NbmError> {
         .ok_or_else(|| internal(format!("{what} needs a realm look")))
 }
 
+fn link(href: String, label: Msg) -> Result<Fragment, NbmError> {
+    render_template(&PAGE_LINK, &[("href", text(href)), ("label", msg(label)?)])
+}
+
+/// The links under the two lists: the next page of each, and the start of both.
+fn paging_links(p: &AdminPaging, slug: &str) -> Result<(Fragment, Fragment), NbmError> {
+    let base = format!("/r/{slug}/admin");
+    let query = |pairs: &[(&str, String)]| {
+        let mut q = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in pairs {
+            q.append_pair(k, v);
+        }
+        format!("{base}?{}", q.finish())
+    };
+    let mut members = Vec::new();
+    if let Some(last) = p.next_members {
+        let mut pairs = vec![("after", last.to_string())];
+        if let Some(s) = &p.search {
+            pairs.push(("q", s.clone()));
+        }
+        members.push(link(query(&pairs), Msg::AdminMembersNext)?);
+    }
+    if p.paged || p.search.is_some() {
+        members.push(link(base.clone(), Msg::AdminMembersStart)?);
+    }
+    let invites = match p.next_invites {
+        Some(last) => link(
+            query(&[("invites_after", last.to_string())]),
+            Msg::AdminInvitesNext,
+        )?,
+        None => empty(),
+    };
+    Ok((join(members), invites))
+}
+
 pub(super) fn admin(view: &AdminView, ctx: &PageCtx) -> Result<Body, NbmError> {
     let slug = realm_slug(ctx, "the admin page")?;
     let mut slots = script_root(&view.tokens, view.recent_until, view.script_msgs, ctx, slug)?;
@@ -311,14 +362,14 @@ pub(super) fn admin(view: &AdminView, ctx: &PageCtx) -> Result<Body, NbmError> {
         .iter()
         .map(|m| member_row(m, slug))
         .collect::<Result<Vec<_>, _>>()?;
-    let names: HashMap<UserId, &str> = view
-        .members
-        .iter()
-        .map(|m| (m.user_id, m.display_name.as_str()))
-        .collect();
+    let members_none = match (members.is_empty(), view.paging.search.is_some()) {
+        (true, true) => note(Msg::AdminMembersNoneFound)?,
+        _ => empty(),
+    };
+    let (members_more, invites_more) = paging_links(&view.paging, slug)?;
     let (invites, invites_none) = list(
         &view.invites,
-        |i| invite_row(i, &names, slug),
+        |i| invite_row(i, &view.names, slug),
         Msg::AdminInvitesNone,
     )?;
     let (activity, activity_none) = list(&view.activity, activity_row, Msg::AdminActivityNone)?;
@@ -332,6 +383,13 @@ pub(super) fn admin(view: &AdminView, ctx: &PageCtx) -> Result<Body, NbmError> {
         ("col_passkeys", msg(Msg::AdminColPasskeys)?),
         ("col_last_sign_in", msg(Msg::AdminColLastSignIn)?),
         ("members", html(join(members))),
+        ("members_none", html(members_none)),
+        ("members_more", html(members_more)),
+        ("search_url", text(format!("/r/{slug}/admin"))),
+        ("search_label", msg(Msg::AdminMembersSearchLabel)?),
+        ("search", text(view.paging.search.clone().unwrap_or_default())),
+        ("search_max", text(SEARCH_MAX.to_string())),
+        ("search_button", msg(Msg::AdminMembersSearchButton)?),
         ("invite_heading", msg(Msg::AdminInviteHeading)?),
         ("roles_label", msg(Msg::AdminInviteRolesLabel)?),
         ("roles", html(role_boxes(&view.active_roles, &[])?)),
@@ -343,6 +401,7 @@ pub(super) fn admin(view: &AdminView, ctx: &PageCtx) -> Result<Body, NbmError> {
         ("invites_heading", msg(Msg::AdminInvitesHeading)?),
         ("invites", html(invites)),
         ("invites_none", html(invites_none)),
+        ("invites_more", html(invites_more)),
         ("activity_heading", msg(Msg::AdminActivityHeading)?),
         ("activity", html(activity)),
         ("activity_none", html(activity_none)),

@@ -19,7 +19,7 @@ async fn api_error_body_exact() {
 }
 
 /// Every code, by an exhaustive match, so a new code can't skip the copy check.
-const ALL_CODES: [PageCode; 23] = [
+const ALL_CODES: [PageCode; 24] = [
     PageCode::BadRequest,
     PageCode::Forbidden,
     PageCode::NotSignedIn,
@@ -42,6 +42,7 @@ const ALL_CODES: [PageCode; 23] = [
     PageCode::NoSuchMember,
     PageCode::RoleInvalid,
     PageCode::InviteGone,
+    PageCode::InvitesFull,
     PageCode::AdminBusy,
 ];
 
@@ -53,7 +54,7 @@ fn exhaustive(c: PageCode) -> usize {
         | PasskeyFailed | SigninReplaced | SigninStale | ReauthRequired | LastPasskey
         | TooManyPasskeys | NameInvalid | PasskeyNotResident | NotAdmin | LastAdmin
         | LastSignableAdmin | MemberDisabled | NoSuchMember | RoleInvalid | InviteGone
-        | AdminBusy | EnrolmentInvalid => ALL_CODES.len(),
+        | InvitesFull | AdminBusy | EnrolmentInvalid => ALL_CODES.len(),
     }
 }
 

@@ -148,7 +148,7 @@ pub(crate) fn user_id(table: &str, id: &str, s: &str) -> Result<UserId, StoreErr
     UserId::parse(s).map_err(|_| tampered(table, id, "a user id does not parse"))
 }
 
-fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
+pub(crate) fn role(table: &str, id: &str, s: &str) -> Result<RoleName, StoreError> {
     RoleName::parse(s).map_err(|_| tampered(table, id, "a role name does not parse"))
 }
 

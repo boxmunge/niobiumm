@@ -17,6 +17,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use nbm_store::invite_token::{new_invite_id, InviteToken, INVITE_TTL_DEFAULT};
 use nbm_store::member_admin;
+use nbm_store::member_pages::{self, ADMIN_PAGE_CREATOR};
 use nbm_store::members::{insert_invite, NewInvite};
 use nbm_store::StoreError;
 use nbm_types::{text_rule, ErrorCode, InviteId, NbmError, RoleName};
@@ -28,6 +29,31 @@ const REVOKE_ROUTE: &str = "/r/{realm}/admin/invites/revoke";
 
 /// The longest name hint, in characters.
 pub(super) const NAME_HINT_MAX: usize = 64;
+/// The most admin-page invitations pending in a realm at once.
+pub(crate) const PENDING_PER_REALM: u64 = 1_000;
+/// The most pending invitations one admin may have made on the page.
+pub(crate) const PENDING_PER_ADMIN: u64 = 250;
+/// The most invitations one admin may make in [`MAKE_WINDOW`] seconds.
+pub(crate) const MADE_PER_WINDOW: u64 = 60;
+/// The window [`MADE_PER_WINDOW`] counts in, in seconds.
+pub(crate) const MAKE_WINDOW: i64 = 600;
+
+/// Whether `creator` may make another invitation at `now`: under its pace, its own share of
+/// pending invitations and the realm's.
+fn may_make(tx: &rusqlite::Transaction, creator: &str, now: i64) -> Result<Option<Deny>, StoreError> {
+    let since = now.saturating_sub(MAKE_WINDOW).saturating_add(1);
+    let (made, oldest) = member_pages::invites_created_since(tx, creator, since)?;
+    if made >= MADE_PER_WINDOW {
+        // `oldest` is set whenever `made` is not zero; it leaves the window at `oldest + 600`.
+        let left = oldest.map_or(MAKE_WINDOW, |o| o.saturating_add(MAKE_WINDOW).saturating_sub(now));
+        return Ok(Some(Deny::Throttled(u64::try_from(left).unwrap_or(1).max(1))));
+    }
+    let (realm, own) = member_pages::pending_page_invite_counts(tx, now, creator)?;
+    if realm >= PENDING_PER_REALM || own >= PENDING_PER_ADMIN {
+        return Ok(Some(Deny::InvitesFull));
+    }
+    Ok(None)
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -120,6 +146,10 @@ pub(super) async fn invite(
         &ip,
         INVITE_ROUTE,
         move |tx, actor, now| {
+            let creator = format!("{ADMIN_PAGE_CREATOR}{}", actor.user_id);
+            if let Some(deny) = may_make(tx, &creator, now)? {
+                return Ok(Err(deny));
+            }
             // The contract default; an expiry outside the formatters' years fails the write.
             let expires_at = now.saturating_add(INVITE_TTL_DEFAULT);
             let expires = format::date_time(expires_at).map_err(StoreError::Refused)?;
@@ -139,7 +169,7 @@ pub(super) async fn invite(
                 realm_admin,
                 name_hint,
                 for_user_id: None,
-                created_by: format!("admin_page:{}", actor.user_id),
+                created_by: creator,
                 created_at: now,
                 expires_at,
             };

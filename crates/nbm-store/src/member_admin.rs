@@ -10,13 +10,15 @@
 use crate::error::StoreError;
 use crate::members::{
     clear_user_access, credential_ids, delete_credentials, end_session, insert_invite,
-    list_members, live_gids, live_sids, other_active_admins, other_signable_admins,
-    pending_invite_ids_created_by, pending_invite_ids_for, pending_invites, revoke_family,
+    live_gids, live_sids, other_active_admins, other_signable_admins,
+    pending_invite_ids_created_by, pending_invite_ids_for, revoke_family,
     set_state, sql, tampered, user_facts, void_invite, MemberRow, NewInvite, UserFacts, UserState,
 };
+pub use crate::member_pages::InviteView;
+use crate::member_pages::{member_by_id, pending_invite};
 use nbm_types::{InviteId, RoleName, Ulid, UserId};
 use rusqlite::{params, Transaction};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 /// Session `end_reason` and family `revoke_reason` when a member is disabled.
 pub const REASON_DISABLED: &str = "user_disabled";
@@ -373,65 +375,12 @@ pub fn void_created_invites(
     Ok(ids)
 }
 
-/// One member as [`list_members`] reports them (same validation: a malformed row anywhere
-/// in the member table fails the read); `None` if there is no such member.
+/// One member, read by key; `None` if there is no such member.
 ///
 /// # Errors
-/// `Sqlite` on failure; `Tampered` if any member row is malformed.
+/// `Sqlite` on failure; `Tampered` if the member's row is malformed.
 pub fn member(tx: &Transaction, user: &UserId) -> Result<Option<MemberRow>, StoreError> {
-    Ok(list_members(tx)?.into_iter().find(|m| m.user_id == *user))
-}
-
-/// A pending invite as the admin page shows it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InviteView {
-    pub invite_id: InviteId,
-    pub roles: Vec<RoleName>,
-    pub realm_admin: bool,
-    pub name_hint: Option<String>,
-    pub for_user_id: Option<UserId>,
-    pub expires_at: i64,
-}
-
-fn name_hints(tx: &Transaction, now: i64) -> Result<BTreeMap<String, Option<String>>, StoreError> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT invite_id, name_hint FROM invites \
-             WHERE consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?1 \
-             AND client_id IS NULL",
-        )
-        .map_err(|e| sql(tx, e))?;
-    let rows = stmt
-        .query_map([now], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-        })
-        .map_err(|e| sql(tx, e))?;
-    rows.map(|r| r.map_err(|e| sql(tx, e))).collect()
-}
-
-/// The invites [`pending_invites`] returns, in its order, with their name hints.
-///
-/// # Errors
-/// `Sqlite` on failure; `Tampered` if any row is malformed.
-pub fn pending_invite_views(tx: &Transaction, now: i64) -> Result<Vec<InviteView>, StoreError> {
-    let mut hints = name_hints(tx, now)?;
-    pending_invites(tx, now)?
-        .into_iter()
-        .map(|p| {
-            let id = p.invite_id.to_string();
-            let name_hint = hints.remove(&id).ok_or_else(|| {
-                tampered("invites", &id, "the pending invite has no name_hint row")
-            })?;
-            Ok(InviteView {
-                invite_id: p.invite_id,
-                roles: p.roles,
-                realm_admin: p.realm_admin,
-                name_hint,
-                for_user_id: p.for_user_id,
-                expires_at: p.expires_at,
-            })
-        })
-        .collect()
+    member_by_id(tx, user)
 }
 
 /// Voids the invite and drops its ceremonies if it is pending (neither consumed, voided
@@ -440,7 +389,7 @@ pub fn pending_invite_views(tx: &Transaction, now: i64) -> Result<Vec<InviteView
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if any invite row is malformed.
 pub fn revoke_invite(tx: &Transaction, id: &InviteId, now: i64) -> Result<bool, StoreError> {
-    if !pending_invites(tx, now)?.iter().any(|p| p.invite_id == *id) {
+    if pending_invite(tx, now, id)?.is_none() {
         return Ok(false);
     }
     void_invite(tx, id, now)?;

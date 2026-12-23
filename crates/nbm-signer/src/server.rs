@@ -194,8 +194,9 @@ impl Server {
         let mut shutdown = std::pin::pin!(shutdown);
         // Audit windows close on time even when no signature arrives to close them.
         let mut sweep = tokio::time::interval(Duration::from_secs(SWEEP_EVERY_SECS.unsigned_abs()));
-        // Held counts a signature deferred are written soon even when no signature follows.
-        let mut held = tokio::time::interval(crate::audit_held::WRITE_GAP);
+        // Held counts a signature deferred are written soon even when no signature follows;
+        // ticking twice a gap keeps the wait within one gap.
+        let mut held = tokio::time::interval(crate::audit_held::WRITE_TICK);
         held.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut held_failing = false;
         loop {

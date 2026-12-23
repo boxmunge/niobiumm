@@ -94,6 +94,8 @@ fn config_part(f: &Inspection, cfg: &RealmConfig, now: i64) -> Result<Value, Nbm
 pub async fn realm_status(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     let Args { realm } = parse_args(args)?;
     let (id, entry, too_new) = resolve(ctx, &realm)?;
+    // Taken before the read: a read made while start-up work runs may predate it.
+    let starting = ctx.starting.is_on();
     let f = inspect_realm(ctx, id, too_new).await;
     let now = ctx.clock.now();
     let issuer = f.config.as_ref().map_or_else(
@@ -102,7 +104,7 @@ pub async fn realm_status(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     );
     let mut out = json!({
         "realm_id": id, "realm": entry.slug, "issuer": issuer, "auth_host": entry.auth_host,
-        "state": f.state,
+        "state": crate::startup::shown_state(starting, f.state),
         "display_name": null, "revision": null, "session": null, "brand": null,
         "brand_assets_missing": null, "roles": null, "clients": null, "keys": null,
         "created_at": null,

@@ -100,6 +100,7 @@ Contract 2.4 adds to 2.3 and removes no field or shape. Its schema changes are a
 - §3.3: `front` keeps each client address (the `X-Forwarded-For` address; for IPv6 its `/56` prefix) to a share of its capacity: at most 16 requests at once, 16 more waiting up to 2 seconds, and 1 MiB of answers waiting to be written. Over its share an address gets `503` with `Retry-After: 1`, `temporarily_unavailable` on the token, revocation, enrolment and userinfo endpoints. An answer the peer stops reading closes its connection after at most 30 seconds, and idle kept-alive connections are closed when `front` has no connection place left. A proxy that reuses its upstream connections needs no change.
 - §2.3, §9.2: `admin` gives `data/` and `data/realms/` the sticky bit at start-up (mode 3770), and adds it to an existing directory of its own that lacks it. A store in `data/realms/` must be a regular file owned by `admin`'s user, which §9.2 step 3's "with the data directory's ownership" already gives a put-back snapshot; a store owned by anyone else is not opened, and the realm is not ready until its ownership is corrected. `admin` builds a new store, and converts a put-back store to WAL mode, in a directory named `.admin-work.<16 hex>` that it makes inside `data/realms/` and removes when done; start-up removes any it left.
 - §2.3: `/run/niobiumm/admin` may also hold `starting`, an empty file `admin` keeps while its start-up work on the stores runs. If it is still there at the next start, `admin` binds its socket first and finishes that work afterwards.
+- §6.3, §6.6, §6.16, §9.1: while `admin` finishes its start-up work after binding its socket, every realm reports the new state `starting`, `health` carries the new instance warning `admin_starting`, and every op other than `ping`, `health`, `realm.status` and `realm.list` is refused with the new error code `admin_starting`, which is retryable. A control plane waits while a realm is `starting` (it is not a failure, and not `store_not_migrated`) and retries a refused op once it has passed. A stop (`SIGTERM`) during the start-up work ends it and removes `starting`, so only a start-up that ended without a stop (the process killed, or the host losing power) leaves the file behind.
 - §9.1: a put-back store not in WAL mode with a `-wal` or `-shm` beside it is not opened, and `restore.finalise` refuses it with `conflict` naming the file, as for a `-journal`.
 
 This document is the interface between niobiumm (the identity provider) and the control plane that runs it. Today that control plane is boxmunge. The JSON Schemas in `schemas/` are normative for the admin socket. Where this prose and a schema disagree, that is a bug: report it, and don't pick one.
@@ -619,6 +620,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 | `cap_exceeded` | A count limit was exceeded, whether a per-array limit (for example a 17th redirect URI) or a per-realm total. `message` names the cap and the current count. |
 | `conflict` | The request contradicts current state. `message` says how. |
 | `internal` | An unexpected failure. `message` carries a reference id that is also in the IdP log. Nothing was changed. |
+| `admin_starting` | `admin` is serving while it finishes its start-up work on the stores, and the op needs them. Nothing was changed. Retry once `realm.status` no longer reports `starting` (§9.1). |
 
 **Mapping schema failures to codes.** The JSON Schemas are normative, and a validation failure maps to a code as follows:
 - an `op` value that isn't in the enum → `unknown_op`;
@@ -629,7 +631,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 
 `field` points at the offending member.
 
-**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated` or `journal_too_new`. `restore.finalise` on a `ready` realm is refused with `conflict`.
+**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated` or `journal_too_new`. While every realm is `starting` (§9.1), an op other than `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting` instead. `restore.finalise` on a `ready` realm is refused with `conflict`.
 
 ### 6.4 Ops
 
@@ -804,7 +806,7 @@ Fixed, and not settings: three open ceremonies per browser cookie, ten failures 
 }
 ```
 
-`state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated` or `journal_too_new`.
+`state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `starting` (§9.1).
 - `realm_id`, `realm`, `state`, `issuer` and `auth_host` are never null.
 - In any state other than `ready`, every other field may be `null` when the store can't be read.
 - In `ready`, only these may be null: `disabled_at` (an active role), `secret_rotated_at` (a client that never had a secret), `previous_secret_valid_until` (no previous secret valid), `finalised_at` (never restored).
@@ -945,7 +947,7 @@ Journaled as a detection-only `keys.rotated` entry.
 }
 ```
 
-`signer` is `ok`, `throttled` or `unreachable`. `state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated` or `journal_too_new`.
+`signer` is `ok`, `throttled` or `unreachable`. `state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `starting` (§9.1).
 - `journal_last_seq` is `0` for an empty journal. `journal_last_at` is then `null`.
 - `store_schema`, `active_kid` and `key_rotation_due_at` are `null` when the store can't be read.
 - `journal_pending` is the number of journal lines staged in the store but not yet appended. It should be `0` within seconds.
@@ -969,6 +971,7 @@ Journaled as a detection-only `keys.rotated` entry.
   - `unknown_store`, which names the file but belongs to no realm;
   - `journal_space_low`: the journal or witness filesystem has less than 1 GiB free, or its free space can't be measured. Changes that grant access are refused with `503` in every realm until it is back above that; changes that remove access, and every admin-socket op, still work. To clear it, free space on that filesystem or grow it.
   - `signer_audit_counts_only`: the signer audit holds 7 days of records and counts signatures per realm, key and kind instead of recording each one. Signing continues; per-signature detail resumes once the oldest records age out.
+  - `admin_starting`: `admin` is serving while it finishes its start-up work on the stores (§9.1); every realm is `starting` until it is done, and no realm reports `migration_failed` before then.
 
 The IdP never refuses `health`.
 
@@ -1230,7 +1233,9 @@ Every journal line carries `jv`, the journal format version. A realm journal wit
 
 Journal entries are never rewritten. A change to the journal format therefore can't be rolled back past; the only way forward is to upgrade again.
 
-Wherever this contract lists realm states (`realm.status`, `realm.list`, `health`), the full set is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated` and `journal_too_new`.
+`admin` normally does its start-up work on the stores (migrations, interrupted operations, the journal flush) before it binds its socket. When the previous start-up ended before that work was done without being stopped (`/run/niobiumm/admin/starting` is still there, §2.3), it binds first and does the work afterwards. Until the work is done, every realm reports **`starting`** in `realm.status`, `realm.list` and `health`, `health` carries the instance warning `admin_starting`, and every op except `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting`. `starting` is not a failure: wait for it to pass (it lasts as long as the start-up work, normally seconds), then read the state again. How `front` serves a realm does not depend on it.
+
+Wherever this contract lists realm states (`realm.status`, `realm.list`, `health`), the full set is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` and `starting`.
 
 ### 9.2 How the control plane restores a realm
 

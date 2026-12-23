@@ -28,6 +28,7 @@ pub mod server;
 pub mod shared_dir;
 pub mod shutdown_flush;
 pub mod space;
+pub mod startup;
 pub mod state;
 mod stray_stores;
 pub mod tick;
@@ -123,8 +124,8 @@ impl AdminConfig {
 }
 
 /// Binds the admin socket and serves until `shutdown` resolves, then flushes once and
-/// returns. A `shutdown` during start-up, while admin still waits for the signer, returns
-/// `Ok` at once.
+/// returns. A `shutdown` before the socket is bound (while admin waits for the signer or does
+/// its start-up work on the stores) returns `Ok` at once.
 ///
 /// # Errors
 /// A refusal to start, a listener failure, or a failed final flush.

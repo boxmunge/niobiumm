@@ -112,6 +112,8 @@ fn ip_and_realm_caps_refuse_and_expired_rows_do_not_count() {
         Ok(())
     })
     .unwrap();
+    // An address holding its fair share is refused at the realm cap.
+    fill_ip(&mut s3, 1, FAIR_SHARE, 2000);
     assert!(matches!(
         add(&mut s3, &new(1, 1, 1, CeremonyKind::Authenticate), 1000),
         Inserted::Capped {
@@ -123,6 +125,54 @@ fn ip_and_realm_caps_refuse_and_expired_rows_do_not_count() {
         add(&mut s3, &new(1, 1, 1, CeremonyKind::Authenticate), 2000),
         Inserted::Ok
     );
+}
+
+fn all_rows(s: &nbm_store::Store) -> i64 {
+    s.read_tx(|tx| {
+        Ok(tx
+            .query_row("SELECT COUNT(*) FROM ceremonies", [], |r| r.get(0))
+            .unwrap())
+    })
+    .unwrap()
+}
+
+#[test]
+fn full_realm_still_starts_for_an_address_holding_few_and_for_members() {
+    let (_d, mut s) = store();
+    // The realm is full of ceremonies spread over many addresses.
+    fill_ip(&mut s, 9, 100, 1100);
+    s.write_tx(|tx| {
+        tx.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 19900) \
+             INSERT INTO ceremonies SELECT randomblob(32), 'authenticate', randomblob(32), \
+             randomblob(32), NULL, NULL, x'00', 1200 FROM n;",
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    // A new address starts, replacing the realm's oldest ceremony; the realm stays at its cap.
+    assert_eq!(
+        add(&mut s, &new(1, 1, 1, CeremonyKind::Authenticate), 1000),
+        Inserted::Ok
+    );
+    assert_eq!(all_rows(&s), Caps::DEFAULT.per_realm);
+    assert_eq!(ip_rows(&s, 9), 99, "the oldest ceremony was replaced");
+    // An address at its fair share is refused...
+    fill_ip(&mut s, 2, FAIR_SHARE, 1200);
+    assert!(matches!(
+        add(&mut s, &new(2, 2, 2, CeremonyKind::Authenticate), 1000),
+        Inserted::Capped {
+            limit: "ceremonies_per_realm",
+            ..
+        }
+    ));
+    // ...but a signed-in member's start from it is not.
+    assert_eq!(
+        add(&mut s, &new(3, 3, 2, CeremonyKind::Reauthenticate), 1000),
+        Inserted::Ok
+    );
+    assert_eq!(all_rows(&s), Caps::DEFAULT.per_realm + FAIR_SHARE);
 }
 
 #[test]

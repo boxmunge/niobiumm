@@ -1,6 +1,7 @@
 //! Token signing through the signer (contract §4.5): one connection, an ID token and an access
 //! token. The front holds no key; it only builds claims.
 use crate::http::state::AppState;
+use crate::log::{Level, Line};
 use crate::realm_ctx::RealmCtx;
 use nbm_proto::{SignerClient, SignerRequest, TokenKind};
 use nbm_types::{ErrorCode, NbmError};
@@ -58,9 +59,10 @@ pub async fn sign_both(
 }
 
 /// As [`sign_both`], and on failure runs `cleanup` with the error, answering with what it
-/// returns. Both run as a task of their own, so a request that stops waiting (the handler
-/// timeout, a client gone) still finishes the cleanup: a grant that committed and was not
-/// delivered is always undone or revoked.
+/// returns. Both run detached ([`detached`]): when the request stopped waiting (the handler
+/// timeout, a client gone) the cleanup still runs, and it runs too when signing succeeded but
+/// the tokens could no longer be handed over, so a grant that committed and was not delivered
+/// is always undone or revoked.
 ///
 /// # Errors
 /// What `cleanup` returns.
@@ -72,26 +74,86 @@ pub async fn sign_both_or_clean_up<F, Fut>(
     cleanup: F,
 ) -> Result<Minted, NbmError>
 where
-    F: FnOnce(RealmCtx, NbmError) -> Fut + Send + 'static,
+    F: FnOnce(RealmCtx, NbmError) -> Fut + Send + Clone + 'static,
     Fut: Future<Output = NbmError> + Send,
 {
     let (state, realm) = (state.clone(), realm.clone());
-    let task = tokio::spawn(async move {
+    let (on_error, late) = (cleanup.clone(), realm.clone());
+    let work = async move {
         match sign_both(&state, &realm, claims_id, claims_at).await {
             Ok(m) => Ok(m),
-            Err(e) => Err(cleanup(realm, e).await),
+            Err(e) => Err(on_error(realm, e).await),
+        }
+    };
+    detached(work, move |out| async move {
+        if out.is_ok() {
+            let e = cleanup(late.clone(), not_delivered()).await;
+            undelivered(&late, &e);
+        }
+    })
+    .await?
+}
+
+/// The error a cleanup is given for tokens signed but never handed to the client.
+#[must_use]
+pub fn not_delivered() -> NbmError {
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        "the request stopped waiting before its tokens were handed over",
+        "Nothing to do: the grant was undone, and the client may retry.",
+    )
+}
+
+/// Logs what the cleanup of an undelivered grant answered.
+pub fn undelivered(realm: &RealmCtx, e: &NbmError) {
+    realm.logger.emit(
+        Line::new(
+            Level::Warn,
+            "grant_not_delivered",
+            format!(
+                "a grant was not delivered and was cleaned up: {}",
+                e.message
+            ),
+        )
+        .realm(&realm.slug),
+    );
+}
+
+/// Runs `work` as a task of its own, so it finishes whether or not the request still waits,
+/// and hands its answer to the request. When the request has stopped waiting, `late` runs on
+/// the answer instead, in the same task.
+///
+/// # Errors
+/// `internal` when the task ended without an answer; a panic in it is resumed here.
+pub async fn detached<T, W, L, LF>(work: W, late: L) -> Result<T, NbmError>
+where
+    T: Send + 'static,
+    W: Future<Output = T> + Send + 'static,
+    L: FnOnce(T) -> LF + Send + 'static,
+    LF: Future<Output = ()> + Send,
+{
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        if let Err(out) = tx.send(work.await) {
+            late(out).await;
         }
     });
-    match task.await {
-        Ok(r) => r,
-        Err(e) => match e.try_into_panic() {
-            Ok(p) => std::panic::resume_unwind(p),
-            Err(e) => Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
-                format!("the signing task ended without an answer: {e}"),
-                "Report this as a bug.",
-            )),
-        },
+    if let Ok(out) = rx.await {
+        return Ok(out);
     }
+    match task.await {
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => Err(ended(&e.to_string())),
+        Ok(()) => Err(ended("no answer was sent")),
+    }
+}
+
+fn ended(why: &str) -> NbmError {
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!("the grant task ended without an answer: {why}"),
+        "Report this as a bug.",
+    )
 }

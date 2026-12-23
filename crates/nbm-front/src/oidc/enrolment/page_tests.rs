@@ -119,8 +119,25 @@ async fn enrolment_cancel_redirects_access_denied_with_state() {
         "the name hint pre-fills: {html}"
     );
     assert!(html.contains("Cancel and go back to shop"), "{html}");
-    assert!(html.contains("href=\"/r/shop/enrolment/cancel\""), "{html}");
-    let (s, _, h) = b.get("/r/shop/enrolment/cancel").await;
+    assert!(
+        html.contains("<form method=\"post\" action=\"/r/shop/enrolment/cancel\">"),
+        "{html}"
+    );
+    let txn = attr(&html, "data-txn");
+    // A cancel from another site, by `GET`, or naming another transaction changes nothing.
+    let (s, _, _) = b.get("/r/shop/enrolment/cancel").await;
+    assert_eq!(s, StatusCode::METHOD_NOT_ALLOWED);
+    let mut elsewhere = b.fork().without_origin();
+    let (s, _, _) = elsewhere
+        .post_form("/r/shop/enrolment/cancel", &format!("txn={txn}"))
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = b.post_form("/r/shop/enrolment/cancel", "txn=other").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(b.jar.contains_key(AUTHZ));
+    let (s, _, h) = b
+        .post_form("/r/shop/enrolment/cancel", &format!("txn={txn}"))
+        .await;
     assert_eq!(s, StatusCode::FOUND);
     assert_eq!(
         h["location"],
@@ -133,7 +150,9 @@ async fn enrolment_cancel_redirects_access_denied_with_state() {
     assert!(!b.jar.contains_key(AUTHZ));
     assert!(live(&front, &id), "cancel leaves the enrolment live");
     // Cancel again without a transaction: the expired notice, no redirect.
-    let (s, html, _) = b.get("/r/shop/enrolment/cancel").await;
+    let (s, html, _) = b
+        .post_form("/r/shop/enrolment/cancel", &format!("txn={txn}"))
+        .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(html.contains("data-page=\"authorize-expired\""), "{html}");
     after_authorize.assert_unchanged_except(&StoreSnapshot::take(&front.store_path()), &[]);
@@ -227,6 +246,48 @@ async fn enrolment_token_survives_an_authorize_request_that_fails() {
     front.sql("ALTER TABLE sessions_away RENAME TO sessions");
     let (s, _) = authorize(&mut b, &client, CB, &token, "a").await;
     assert_eq!(s, StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
+async fn enrolment_token_survives_a_request_too_large_to_seal() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    // Within the parameter limit, but too large once sealed into the cookie.
+    let huge = "\u{1}".repeat(1000);
+    let (s, h) = authorize(&mut b, &client, CB, &token, &huge).await;
+    assert_eq!(s, StatusCode::FOUND);
+    let pairs = redirect(&h, CB);
+    assert_eq!(value(&pairs, "error"), Some("invalid_request"));
+    assert!(!b.jar.contains_key(AUTHZ));
+    let (s, h) = authorize(&mut b, &client, CB, &token, "a").await;
+    assert_eq!(
+        (s, &h["location"]),
+        (StatusCode::SEE_OTHER, &PAGE.parse().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn sign_in_elsewhere_never_replaces_a_live_sign_up() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &token, "s").await;
+    let sealed = b.jar[AUTHZ].clone();
+    // A plain authorize for any client sends the browser back to its sign-up instead.
+    let q = query(&client, CB, "other", &[("prompt", "login")]);
+    let (s, _, h) = b.get(&format!("/r/shop/authorize?{q}")).await;
+    assert_eq!(
+        (s, &h["location"]),
+        (StatusCode::SEE_OTHER, &PAGE.parse().unwrap())
+    );
+    assert!(h.get("set-cookie").is_none());
+    assert_eq!(b.jar[AUTHZ], sealed);
+    page(&mut b).await;
 }
 
 #[tokio::test]

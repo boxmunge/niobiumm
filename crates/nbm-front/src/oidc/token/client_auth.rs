@@ -139,20 +139,21 @@ fn keys(realm: &RealmCtx, ip: &ClientIp, p: &Presented) -> Vec<(FailureBucket, R
     keys
 }
 
-/// Step 1: the failure buckets. The per-IP bucket comes first. The per-client bucket only
-/// refuses a request whose secret does not verify (the in-memory check, no store access), so
-/// failures caused by others never lock out a caller holding the right secret; it still bounds
-/// the failures, and so the store writes, counted against one client.
+/// Step 1: the failure buckets. They refuse only a request whose secret does not verify (the
+/// in-memory check, no store access): failures caused by others, whether they share the
+/// caller's address or name its client, never lock out a caller holding the right secret.
+/// A success writes nothing, so the buckets still bound the failures, and the store writes,
+/// counted against one address or one client.
 async fn check_buckets(
     realm: &RealmCtx,
     ip: &ClientIp,
     route: &'static str,
     p: &Presented,
 ) -> Result<(), Response> {
+    if check(realm, p).is_ok() {
+        return Ok(());
+    }
     for (bucket, key) in &keys(realm, ip, p) {
-        if *bucket == FailureBucket::ClientAuthClient && check(realm, p).is_ok() {
-            continue;
-        }
         match rate::check_failure(realm, *bucket, key).await {
             Ok(Decision::Allowed) => {}
             Ok(Decision::Throttled { retry_after }) => return Err(throttled(retry_after)),
@@ -163,8 +164,9 @@ async fn check_buckets(
 }
 
 /// Steps 1–2 at `/token` and `/revoke`, the cheap checks: the failure buckets, then a
-/// registered client's request volume (one count for both routes). The secret is only compared in memory, to exempt a caller that
-/// holds it from the per-client failure bucket.
+/// registered client's request volume (one count for both routes). The volume counts only
+/// requests whose secret verifies, so requests naming a client without its secret never use
+/// up what the client itself may send. The secret is only compared in memory here.
 ///
 /// # Errors
 /// `429` with `Retry-After`; `503` when the store fails.
@@ -176,7 +178,7 @@ pub async fn throttle(
     p: &Presented,
 ) -> Result<(), Response> {
     check_buckets(realm, ip, route, p).await?;
-    if !registered(realm, p) {
+    if check(realm, p).is_err() {
         return Ok(());
     }
     let key = RateKey::Client(p.client_id);

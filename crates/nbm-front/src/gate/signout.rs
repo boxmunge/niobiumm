@@ -76,6 +76,9 @@ pub async fn get(
         nonce: &nonce,
         rid,
     };
+    if cookies::gate_hidden(&headers) {
+        return gate::cookie_unreadable(&state, realm, &nonce);
+    }
     so.confirm(cookie::read(&headers)).await
 }
 
@@ -100,6 +103,9 @@ pub async fn post(
         nonce: &nonce,
         rid,
     };
+    if cookies::gate_hidden(&headers) {
+        return gate::cookie_unreadable(&state, realm, &nonce);
+    }
     let origin = Origin::new(realm, &ip, &so.rid);
     so.act(&headers, &body, origin).await
 }

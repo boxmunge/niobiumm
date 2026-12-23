@@ -177,6 +177,61 @@ fn create_then_delete() {
     assert!(look(&s, 9, SITE, T0 + 1, None).is_none());
 }
 
+fn rows_on(s: &nbm_store::Store, on: &str) -> i64 {
+    s.read_tx(|tx| {
+        Ok(tx
+            .query_row(
+                "SELECT COUNT(*) FROM gate_sessions WHERE host = ?1",
+                [on],
+                |r| r.get(0),
+            )
+            .unwrap())
+    })
+    .unwrap()
+}
+
+#[test]
+fn signing_in_to_a_host_again_replaces_older_rows() {
+    let (_d, mut s) = with_gate(1, SITE, T0);
+    for c in 2..=6u8 {
+        assert!(s
+            .write_tx(|tx| create(tx, &gate_row(c, SITE, T0 + i64::from(c))))
+            .unwrap());
+    }
+    assert!(s
+        .write_tx(|tx| create(tx, &gate_row(7, STAGING, T0)))
+        .unwrap());
+    assert_eq!(rows_on(&s, SITE), PER_HOST);
+    assert!(
+        look(&s, 6, SITE, T0 + 7, None).is_some(),
+        "the newest stays"
+    );
+    assert!(
+        look(&s, 5, SITE, T0 + 7, None).is_some(),
+        "and the one before it"
+    );
+    assert!(look(&s, 4, SITE, T0 + 7, None).is_none());
+    assert_eq!(rows_on(&s, STAGING), 1, "another host is untouched");
+}
+
+#[test]
+fn a_session_holds_a_bounded_number_of_gate_rows() {
+    let (_d, mut s) = store();
+    s.write_tx(|tx| {
+        tx.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {PER_SESSION}) \
+             INSERT INTO gate_sessions SELECT randomblob(32), 'h' || i || '.example.com', \
+             x'{}', {T0} FROM n;",
+            "01".repeat(32)
+        ))
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.write_tx(|tx| create(tx, &gate_row(9, SITE, T0))).unwrap());
+    assert_eq!(rows_on(&s, SITE), 0);
+}
+
 #[test]
 fn user_end_takes_every_gate_row() {
     let (_d, mut s) = with_gate(9, SITE, T0);

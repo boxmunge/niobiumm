@@ -361,6 +361,30 @@ async fn rename_validates_and_audits() {
 }
 
 #[tokio::test]
+async fn renames_are_limited_per_member_and_an_unchanged_name_writes_nothing() {
+    let (front, mut b, _) = member().await;
+    let row = session_row(&front);
+    let rename = |name: String| json!({"passkey": row, "name": name});
+    for n in 0..crate::rate::PASSKEY_RENAMES {
+        let (status, v) = post(&front, &mut b, "passkeys/rename", rename(format!("k{n}"))).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+    }
+    let (status, _) = post(&front, &mut b, "passkeys/rename", rename("over".into())).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let audited = count(&front, "audit WHERE event = 'credential.renamed'");
+    assert_eq!(audited, i64::from(crate::rate::PASSKEY_RENAMES));
+    // Once the window ends a rename to the same name answers as done and writes nothing.
+    front.clock.advance(600);
+    let last = format!("k{}", crate::rate::PASSKEY_RENAMES - 1);
+    let (status, v) = post(&front, &mut b, "passkeys/rename", rename(last)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        count(&front, "audit WHERE event = 'credential.renamed'"),
+        audited
+    );
+}
+
+#[tokio::test]
 async fn account_actions_need_origin_and_token() {
     let (front, b, user) = member().await;
     let c2 = add_row(&front, &user, "second");

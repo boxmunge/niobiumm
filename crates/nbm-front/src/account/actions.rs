@@ -8,7 +8,7 @@ use crate::cookies::FormPurpose;
 use crate::http::api_error::{ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
-use crate::rate::RateKey;
+use crate::rate::{Decision, RateKey, PASSKEY_RENAMES};
 use crate::realm_ctx::RealmCtx;
 use crate::session::{cookie, SessionCtx};
 use crate::stage::{staged_write_with, ClaimedActor, CredentialId, FrontEvent, Staged};
@@ -19,8 +19,9 @@ use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nbm_store::audit;
+use nbm_store::credentials::{self, Renamed};
 use nbm_store::sessions::{self, EndReason, EndScope, Ended};
-use nbm_store::{credentials, StoreError};
+use nbm_store::StoreError;
 use nbm_types::{text_rule, Ulid, UserId};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -150,6 +151,13 @@ pub(super) async fn rename(
             .into_response(StatusCode::BAD_REQUEST);
     };
     let (user, row) = (ctx.user_id, req.passkey);
+    let key = RateKey::User(user);
+    let now = realm.clock.now();
+    if let Decision::Throttled { retry_after } =
+        (state.volume().passkey_renames).allow(&realm.realm_id, &key, now, PASSKEY_RENAMES)
+    {
+        return api::throttled(retry_after);
+    }
     let origin = Origin::new(&realm, &ip, &rid);
     let entry = origin.entry(
         "credential.renamed",
@@ -159,16 +167,18 @@ pub(super) async fn rename(
     let renamed = realm
         .store
         .write(move |tx| {
-            let found = credentials::rename(tx, &user, row, &name)?;
-            if found {
+            let r = credentials::rename(tx, &user, row, &name)?;
+            if r == Renamed::Changed {
                 audit::append(tx, &entry)?;
             }
-            Ok(found)
+            Ok(r)
         })
         .await;
     match renamed {
-        Ok(true) => reply(&realm, &next(&realm, "account"), false),
-        Ok(false) => ApiError::of(PageCode::BadRequest).into_response(StatusCode::NOT_FOUND),
+        Ok(Renamed::Changed | Renamed::Unchanged) => reply(&realm, &next(&realm, "account"), false),
+        Ok(Renamed::NotYours) => {
+            ApiError::of(PageCode::BadRequest).into_response(StatusCode::NOT_FOUND)
+        }
         Err(e) => engine::unavailable(&realm, RENAME_ROUTE, &rid, &e),
     }
 }

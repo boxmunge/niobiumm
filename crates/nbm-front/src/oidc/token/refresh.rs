@@ -1,9 +1,10 @@
 //! `grant_type=refresh_token` (contract §4.4). The client's secret is checked
 //! before the token is looked at, so a wrong secret never burns one. Then one staged
 //! transaction runs the refusals in order, the scope check, the rotation and
-//! the session touch. Signing follows the commit; if it fails, a second transaction
-//! undoes the rotation so the client can retry with the same token, or, when that cannot
-//! apply, revokes the family `not_delivered`.
+//! the session touch. Signing follows the commit; if it fails, or the tokens can no longer
+//! be handed over (the request stopped waiting), a second transaction undoes the rotation so
+//! the client can retry with the same token, or, when that cannot apply, revokes the family
+//! `not_delivered`.
 use super::claims::{self, TOKEN_TTL};
 use super::client_auth::{self, Presented};
 use super::grant::{broken, new_refresh, refresh_hash};
@@ -119,22 +120,64 @@ async fn run(
         idle: idle_seconds(realm).map_err(down)?,
         origin,
     };
-    let g = match staged_write_with(realm, move |tx| decide(tx, &ask))
-        .await
-        .map_err(down)?
-    {
-        Ok(g) => g,
-        Err(Refusal::Grant) => return Err(invalid_grant()),
-        Err(Refusal::Scope) => {
-            return Err(oauth_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_scope",
-                BAD_SCOPE,
-            ))
+    let (old, new) = (ask.old, ask.new);
+    let (state2, realm2, cid) = (state.clone(), realm.clone(), client.client_id);
+    let work = async move { rotate_and_sign(&state2, &realm2, ask, cid, jti, now).await };
+    let late = realm.clone();
+    // The rotation, the signing and the hand-over run as one detached task, so a request that
+    // stops waiting at any point after this never leaves a committed rotation in place: its
+    // tokens are undone as if signing had failed, and the client's retry with the same token
+    // is not taken for reuse.
+    let out = mint::detached(work, move |out| async move {
+        if let Ok(Ok(d)) = out {
+            let e = mint::not_delivered();
+            let e = undo(&late, old, new, d.family_id, d.gid, now, e).await;
+            mint::undelivered(&late, &e);
         }
+    })
+    .await
+    .map_err(down)?;
+    match out.map_err(down)? {
+        Ok(d) => Ok(no_store_json(
+            StatusCode::OK,
+            &json!({
+                "access_token": d.minted.access_token, "token_type": "Bearer",
+                "expires_in": TOKEN_TTL, "id_token": d.minted.id_token, "refresh_token": token,
+                "scope": d.scope,
+            }),
+        )),
+        Err(Refusal::Grant) => Err(invalid_grant()),
+        Err(Refusal::Scope) => Err(oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            BAD_SCOPE,
+        )),
+    }
+}
+
+/// What a rotation that committed and signed hands back.
+struct Delivered {
+    family_id: Ulid,
+    gid: Ulid,
+    scope: String,
+    minted: Minted,
+}
+
+/// The rotation transaction, then signing; a signing failure undoes the rotation.
+async fn rotate_and_sign(
+    state: &AppState,
+    realm: &RealmCtx,
+    ask: Ask,
+    cid: ClientId,
+    jti: Ulid,
+    now: i64,
+) -> Result<Result<Delivered, Refusal>, NbmError> {
+    let (old, new) = (ask.old, ask.new);
+    let g = match staged_write_with(realm, move |tx| decide(tx, &ask)).await? {
+        Ok(g) => g,
+        Err(r) => return Ok(Err(r)),
     };
     let iss = &realm.config.realm.issuer;
-    let cid = client.client_id;
     let id = claims::id_token(
         iss,
         &g.user,
@@ -160,22 +203,14 @@ async fn run(
         &g.gid,
         sid,
     );
-    let (family_id, gid) = (g.family_id, g.gid);
-    let cleanup = move |realm: RealmCtx, e| async move {
-        undo(&realm, old, new, family_id, gid, now, e).await
-    };
-    match mint::sign_both_or_clean_up(state, realm, id, at, cleanup).await {
-        Ok(Minted {
-            id_token,
-            access_token,
-        }) => Ok(no_store_json(
-            StatusCode::OK,
-            &json!({
-                "access_token": access_token, "token_type": "Bearer", "expires_in": TOKEN_TTL,
-                "id_token": id_token, "refresh_token": token, "scope": g.scope,
-            }),
-        )),
-        Err(e) => Err(down(e)),
+    match mint::sign_both(state, realm, id, at).await {
+        Ok(minted) => Ok(Ok(Delivered {
+            family_id: g.family_id,
+            gid: g.gid,
+            scope: g.scope,
+            minted,
+        })),
+        Err(e) => Err(undo(realm, old, new, g.family_id, g.gid, now, e).await),
     }
 }
 

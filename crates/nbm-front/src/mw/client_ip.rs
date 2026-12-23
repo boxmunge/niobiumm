@@ -42,6 +42,21 @@ impl ClientIp {
     }
 }
 
+impl ClientIp {
+    /// The wider key some limits also count under: the `/48` prefix for IPv6, which one site
+    /// or customer usually holds whole; `None` for IPv4, whose rate key is one address.
+    #[must_use]
+    pub fn wide_rate_key(&self) -> Option<IpRateKey> {
+        match self.0 {
+            IpAddr::V4(_) => None,
+            IpAddr::V6(a) => {
+                let s = a.segments();
+                Some(IpRateKey(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])))
+            }
+        }
+    }
+}
+
 /// The single value of header `name`, or `None` if it is absent, repeated or not UTF-8.
 fn single<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut it = h.get_all(name).iter();

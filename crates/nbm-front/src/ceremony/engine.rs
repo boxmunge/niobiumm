@@ -2,7 +2,9 @@
 //!
 //! A start is volume-limited per address, then checked against the open-ceremony caps with
 //! reads alone and, if they allow it, inserted under them in one write. A start the caps refuse
-//! takes no write lock, and uses up its address's starts for the minute. A finish is failure-limited per address; in one transaction it consumes the ceremony
+//! takes no write lock, and uses up its address's starts for the minute. A finish is
+//! failure-limited per browser, and per address unless it names a live ceremony of the
+//! browser; in one transaction it consumes the ceremony
 //! row, takes a savepoint and runs the ceremony's own effects (verification included, on the
 //! blocking pool). A failure rolls back to the savepoint, so the row stays consumed while
 //! nothing else the effects did survives; the failure is then counted against the address.
@@ -80,6 +82,11 @@ pub fn ip_hash(realm: &RealmCtx, ip: &ClientIp) -> [u8; 32] {
     h.finalize().into()
 }
 
+/// Starts a minute one wider IPv6 prefix may make: a few addresses' worth.
+fn wide_starts(per_key: u32) -> u32 {
+    per_key.saturating_mul(4)
+}
+
 #[derive(Debug)]
 pub enum StartError {
     /// Over the start rate or an open-ceremony cap: `429` after this many seconds.
@@ -108,14 +115,20 @@ pub async fn start(
     let now = realm.clock.now();
     let key = RateKey::Ip(ip.rate_key());
     let eff = realm.config.realm.effective_limits();
-    if let Decision::Throttled { retry_after } = state.volume().ceremony_start.allow(
-        &realm.realm_id,
-        &key,
-        now,
-        eff.ceremony_starts_per_ip_per_min,
-    ) {
-        rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
-        return Err(StartError::Throttled(retry_after));
+    let starts = &state.volume().ceremony_start;
+    let per_min = eff.ceremony_starts_per_ip_per_min;
+    // An IPv6 source also counts under its wider prefix, so one allocation cannot present
+    // its many `/64` keys as many sources.
+    let wide = ip.wide_rate_key().map(RateKey::Ip);
+    let mut keys = vec![(&key, per_min)];
+    if let Some(w) = &wide {
+        keys.push((w, wide_starts(per_min)));
+    }
+    for (k, limit) in keys {
+        if let Decision::Throttled { retry_after } = starts.allow(&realm.realm_id, k, now, limit) {
+            rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
+            return Err(StartError::Throttled(retry_after));
+        }
     }
     if state_blob.len() > ceremonies::STATE_MAX {
         return Err(StartError::TooLarge);
@@ -135,7 +148,7 @@ pub async fn start(
     let inserted = realm
         .store
         .write_unless(
-            move |tx| ceremonies::check(tx, &cookie, &ip_key, now, &caps),
+            move |tx| ceremonies::check(tx, &cookie, &ip_key, kind, now, &caps),
             move |tx| ceremonies::insert(tx, &row, now, &caps),
         )
         .await;
@@ -147,15 +160,13 @@ pub async fn start(
     match inserted {
         Inserted::Ok => Ok(id),
         Inserted::Capped { retry_after, limit } => {
-            // A start the caps refuse uses up the address's starts for this minute, so its
-            // next attempts are refused here without reaching the store.
-            let window = state.volume().ceremony_start.use_up(
-                &realm.realm_id,
-                &key,
-                now,
-                eff.ceremony_starts_per_ip_per_min,
-            );
             rate::throttled_by(realm, Some(limit));
+            if limit != "ceremonies_per_ip" {
+                return Err(StartError::Throttled(retry_after));
+            }
+            // A start its own address's cap refuses uses up the address's starts for this
+            // minute, so its next attempts are refused here without reaching the store.
+            let window = starts.use_up(&realm.realm_id, &key, now, per_min);
             Err(StartError::Throttled(retry_after.max(window)))
         }
     }
@@ -345,12 +356,17 @@ pub async fn finish<T: Send + 'static>(
         ip: (FailureBucket::CeremonyFinishIp, &ip_key),
         browser: &browser_key,
     };
-    match rate::check_levels(realm, &levels).await {
+    let hash = ceremony_hash(ceremony);
+    // The address's failures refuse only a finish that names no live ceremony of this
+    // browser: one that does was bounded when it started, so others failing behind the same
+    // address never lock it out.
+    let now = realm.clock.now();
+    let live = move |tx: &Transaction| ceremonies::is_live(tx, &hash, &bound_hash, kind, now);
+    match rate::check_levels_unless(realm, &levels, live).await {
         Ok(Decision::Allowed) => {}
         Ok(Decision::Throttled { retry_after }) => return Err(api::throttled(retry_after)),
         Err(e) => return Err(unavailable(realm, route, rid, &e)),
     }
-    let hash = ceremony_hash(ceremony);
     let (now, epoch) = (realm.clock.now(), realm.restore_epoch);
     let origin = Origin::new(realm, ip, rid);
     let (logger, salt) = (realm.logger.clone(), realm.rate_salt);

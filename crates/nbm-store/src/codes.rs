@@ -40,11 +40,22 @@ pub struct CodeRow {
     pub enrolment: Option<Outcome>,
 }
 
-/// Stores a code; it expires at `now + CODE_TTL`.
+/// Codes one realm session holds at most: issuing another first drops its oldest.
+pub const PER_SESSION: i64 = 32;
+
+/// Stores a code; it expires at `now + CODE_TTL`. The session's oldest codes beyond
+/// [`PER_SESSION`] are dropped first, so however often a session asks, its codes stay bounded.
 ///
 /// # Errors
 /// `Sqlite` on failure (a duplicate hash included).
 pub fn insert(tx: &Transaction, c: &NewCode) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM codes WHERE session_hash = ?1 AND rowid NOT IN \
+         (SELECT rowid FROM codes WHERE session_hash = ?1 \
+          ORDER BY expires_at DESC, rowid DESC LIMIT ?2)",
+        params![c.session_hash.as_slice(), PER_SESSION.saturating_sub(1)],
+    )
+    .map_err(|e| sql(tx, e))?;
     tx.execute(
         "INSERT INTO codes (code_hash, client_id, redirect_uri, challenge, nonce, scope, \
          session_hash, user_id, auth_time, amr, expires_at, enrolment) \

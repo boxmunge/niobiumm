@@ -251,54 +251,95 @@ fn success_never_counted() {
     assert_ne!(before, after, "a recorded failure is the one write");
 }
 
+/// Fills `rate_buckets` with `n` rows of window `start`.
+fn fill(e: &Env, ctx: &RealmCtx, n: u32, start: i64) {
+    e.pool_rt
+        .block_on(ctx.store.write(move |tx| {
+            let mut s = tx
+                .prepare(
+                    "INSERT INTO rate_buckets (key_hash, window_start, count) VALUES (?1, ?2, 1)",
+                )
+                .unwrap();
+            for i in 0..n {
+                s.execute(params![i.to_be_bytes().repeat(8), start])
+                    .unwrap();
+            }
+            Ok(())
+        }))
+        .unwrap();
+}
+
+fn rows(e: &Env, c: &RealmCtx) -> i64 {
+    e.pool_rt
+        .block_on(c.store.read(|tx| {
+            Ok(tx
+                .query_row("SELECT COUNT(*) FROM rate_buckets", [], |r| r.get(0))
+                .unwrap())
+        }))
+        .unwrap()
+}
+
 #[test]
-fn full_bucket_table_fails_open_loudly() {
+fn full_bucket_table_drops_ended_windows_to_count_a_new_key() {
+    let e = env();
+    let ctx = e.ctx(REALM_A, "shop");
+    fill(&e, &ctx, MAX_BUCKET_ROWS, T0 - 600);
+    let b = FailureBucket::ClientAuthIp;
+    let key = ip("198.51.100.1");
+    e.pool_rt.block_on(record_failure(&ctx, b, &key)).unwrap();
+    assert_eq!(rows(&e, &ctx), 1, "only the new key's row is left");
+    for _ in 0..18 {
+        e.pool_rt.block_on(record_failure(&ctx, b, &key)).unwrap();
+    }
+    assert!(matches!(
+        e.pool_rt.block_on(check_failure(&ctx, b, &key)).unwrap(),
+        Decision::Allowed
+    ));
+    e.pool_rt.block_on(record_failure(&ctx, b, &key)).unwrap();
+    assert!(matches!(
+        e.pool_rt.block_on(check_failure(&ctx, b, &key)).unwrap(),
+        Decision::Throttled { .. }
+    ));
+}
+
+#[test]
+fn full_bucket_table_still_counts_every_key_loudly() {
     let e = env();
     let (ctx, cap) = e.ctx_logged(REALM_A, "shop");
     let key = ip("203.0.113.9");
     let b = FailureBucket::CeremonyFinishIp;
     e.pool_rt.block_on(record_failure(&ctx, b, &key)).unwrap();
+    fill(&e, &ctx, ADDRESS_ROWS - 1, T0);
+    assert_eq!(rows(&e, &ctx), i64::from(ADDRESS_ROWS));
+    // A new address key is counted in memory: it throttles at its limit like any other.
+    let fresh = ip("198.51.100.1");
+    let ca = FailureBucket::ClientAuthIp;
+    for _ in 0..19 {
+        assert_eq!(
+            e.pool_rt
+                .block_on(record_failure(&ctx, ca, &fresh))
+                .unwrap(),
+            Decision::Allowed
+        );
+    }
+    assert!(matches!(
+        e.pool_rt
+            .block_on(record_failure(&ctx, ca, &fresh))
+            .unwrap(),
+        Decision::Throttled { .. }
+    ));
+    assert!(matches!(
+        e.pool_rt.block_on(check_failure(&ctx, ca, &fresh)).unwrap(),
+        Decision::Throttled { .. }
+    ));
+    assert_eq!(rows(&e, &ctx), i64::from(ADDRESS_ROWS));
+    // A registered client's key still gets its row in the room kept for it.
+    let client = RateKey::Client(ClientId::parse("cl_01jf0000000000000000000001").unwrap());
+    let cb = FailureBucket::ClientAuthClient;
     e.pool_rt
-        .block_on(ctx.store.write(|tx| {
-            let mut s = tx
-                .prepare(
-                    "INSERT INTO rate_buckets (key_hash, window_start, count) VALUES (?1, 0, 1)",
-                )
-                .unwrap();
-            for i in 0..(MAX_BUCKET_ROWS - 1) {
-                s.execute([i.to_be_bytes().repeat(8)]).unwrap();
-            }
-            Ok(())
-        }))
+        .block_on(record_failure(&ctx, cb, &client))
         .unwrap();
-    let rows = |c: &RealmCtx| -> i64 {
-        e.pool_rt
-            .block_on(c.store.read(|tx| {
-                Ok(tx
-                    .query_row("SELECT COUNT(*) FROM rate_buckets", [], |r| r.get(0))
-                    .unwrap())
-            }))
-            .unwrap()
-    };
-    assert_eq!(rows(&ctx), 50_000);
-    // A new key is neither refused nor counted, and the table stays at its bound.
-    assert_eq!(
-        e.pool_rt
-            .block_on(record_failure(&ctx, b, &ip("198.51.100.1")))
-            .unwrap(),
-        Decision::Allowed
-    );
-    assert_eq!(rows(&ctx), 50_000);
-    assert_eq!(
-        e.pool_rt
-            .block_on(check_failure(
-                &ctx,
-                FailureBucket::ClientAuthIp,
-                &ip("198.51.100.2")
-            ))
-            .unwrap(),
-        Decision::Allowed
-    );
+    assert_eq!(rows(&e, &ctx), i64::from(ADDRESS_ROWS) + 1);
     // An existing row still counts up, and still throttles at its limit.
     for _ in 0..298 {
         assert_eq!(
@@ -310,7 +351,6 @@ fn full_bucket_table_fails_open_loudly() {
         e.pool_rt.block_on(record_failure(&ctx, b, &key)).unwrap(),
         Decision::Throttled { .. }
     ));
-    assert_eq!(rows(&ctx), 50_000);
     assert!(
         cap.lines().iter().any(|l| l["event"] == "rate_table_full"),
         "the table-full condition is logged"

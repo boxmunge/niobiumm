@@ -610,5 +610,8 @@ fn internal(what: &str) -> StoreError {
 }
 
 #[cfg(test)]
+#[path = "stage_grant_tests.rs"]
+mod grant_tests;
+#[cfg(test)]
 #[path = "stage_tests.rs"]
 mod tests;

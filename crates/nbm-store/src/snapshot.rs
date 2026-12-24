@@ -2,6 +2,7 @@
 use crate::error::StoreError;
 use crate::meta::{self, Head};
 use crate::open::{refuse_leftover_sidecars, sidecar, verify, Store};
+use nbm_types::{ErrorCode, NbmError};
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
@@ -57,37 +58,74 @@ pub fn write_snapshot(
     built
 }
 
-/// How many times its allocated size a file may read as. A file whose length runs past it is
-/// mostly holes, which a store never is; the allowance leaves room for a filesystem that
-/// compresses what it stores.
-const ALLOCATED_ALLOWANCE: u64 = 4;
+/// How many times the data it holds a file may read as. A file whose length runs past it is
+/// mostly holes, which a store never is.
+const DATA_ALLOWANCE: u64 = 4;
 
-/// The bytes a file can really hold: its length, but no more than `ALLOCATED_ALLOWANCE`
-/// times the disk space allocated to it, so a file extended with holes counts as what it holds.
-fn held_bytes(m: &fs::Metadata) -> u64 {
-    use std::os::unix::fs::MetadataExt;
-    m.len().min(
-        m.blocks()
-            .saturating_mul(512)
-            .saturating_mul(ALLOCATED_ALLOWANCE),
-    )
+/// The bytes of the file at `path` that are not holes, measured with `SEEK_DATA` and
+/// `SEEK_HOLE`, so a filesystem that compresses what it stores, or counts its allocation
+/// late, measures a store by what it holds. A filesystem that stores an all-zero block as a
+/// hole counts that block as none. `0` for a file that doesn't exist.
+///
+/// # Errors
+/// `Io` when the file can't be opened or measured.
+pub fn data_bytes(path: &Path) -> Result<u64, StoreError> {
+    use rustix::fs::{Mode, OFlags, SeekFrom};
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(0),
+        Err(e) => return Err(StoreError::io(path, e.into())),
+    };
+    let len = rustix::fs::fstat(&fd)
+        .map_err(|e| StoreError::io(path, e.into()))
+        .map(|st| u64::try_from(st.st_size).unwrap_or(0))?;
+    let (mut at, mut data) = (0u64, 0u64);
+    while at < len {
+        let start = match rustix::fs::seek(&fd, SeekFrom::Data(at)) {
+            Ok(s) => s,
+            // No data past `at`: the rest is a hole.
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(e) => return Err(StoreError::io(path, e.into())),
+        };
+        let end = rustix::fs::seek(&fd, SeekFrom::Hole(start))
+            .map_err(|e| StoreError::io(path, e.into()))?
+            .min(len);
+        data = data.saturating_add(end.saturating_sub(start));
+        if end <= at {
+            break;
+        }
+        at = end;
+    }
+    Ok(data)
 }
 
-/// The most pages the store's main file and `-wal` together can hold, counted from the disk
-/// space they take, not their length alone. A store that says it has more is refused before
-/// anything is copied.
+/// The bytes a file can really hold: its length, but no more than `DATA_ALLOWANCE` times the
+/// data it holds, so a file extended with holes counts as what it holds.
+fn held_bytes(path: &Path) -> Result<u64, StoreError> {
+    let len = match fs::symlink_metadata(path) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(StoreError::io(path, e)),
+    };
+    Ok(len.min(data_bytes(path)?.saturating_mul(DATA_ALLOWANCE)))
+}
+
+/// The most pages the store's main file and `-wal` together can hold, counted from the data
+/// they hold, not their length alone. A store that says it has more is refused before
+/// anything is copied, with a refusal that can be retried: it reads like a store's files
+/// changing under the count, or a filesystem that reports its data unusually, not like a
+/// store that failed its checks.
 fn most_pages(src: &Store) -> Result<u64, StoreError> {
     let conn = src.conn();
     let path = conn
         .path()
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
-    let len = |p: &Path| match fs::symlink_metadata(p) {
-        Ok(m) => Ok(held_bytes(&m)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
-        Err(e) => Err(StoreError::io(p, e)),
-    };
-    let bytes = len(&path)?.saturating_add(len(&sidecar(&path, "-wal"))?);
+    let bytes = held_bytes(&path)?.saturating_add(held_bytes(&sidecar(&path, "-wal"))?);
     let (pages, size): (i64, i64) = src.read_tx(|tx| {
         let q = |sql: &str| {
             tx.query_row(sql, [], |r| r.get::<_, i64>(0))
@@ -101,9 +139,14 @@ fn most_pages(src: &Store) -> Result<u64, StoreError> {
         .ok_or_else(|| StoreError::Tampered(format!("{}: page size {size}", path.display())))?;
     let most = bytes.checked_div(size).unwrap_or(0).saturating_add(1);
     if u64::try_from(pages).map_or(true, |p| p > most) {
-        return Err(StoreError::Tampered(format!(
-            "{}: the store says it has {pages} pages, more than its files hold ({most})",
-            path.display()
+        return Err(StoreError::Refused(NbmError::new(
+            ErrorCode::Conflict,
+            Some("/args/realm".into()),
+            format!(
+                "{}: the store says it has {pages} pages of {size} bytes, more than the {bytes} bytes of data its files hold, so it was not copied.",
+                path.display()
+            ),
+            "Retry export.snapshot in a minute. If it keeps happening, check the data filesystem: the store's files read as mostly holes.",
         )));
     }
     Ok(most)
@@ -191,3 +234,7 @@ fn build(
         .map_err(|e| StoreError::io(dest, e))?;
     Ok(SnapshotCopy { store_schema })
 }
+
+#[cfg(test)]
+#[path = "snapshot_tests.rs"]
+mod tests;

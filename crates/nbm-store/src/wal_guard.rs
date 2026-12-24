@@ -100,11 +100,9 @@ pub const MAIN_FILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// How long an unreadable main file is read again before the failure is returned.
 pub const MAIN_FILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// One read of the main file: the generation, or (inner `Err`) why its schema check failed.
-fn read_main_generation(
-    path: &Path,
-    realm_id: &RealmId,
-) -> Result<Result<[u8; 32], String>, StoreError> {
+/// A connection that reads the main file alone (`immutable=1`: no lock, no `-wal`), with
+/// admin's connection settings.
+pub(crate) fn open_main_file(path: &Path) -> Result<Connection, StoreError> {
     let mut uri = String::from("file:");
     for c in path.to_string_lossy().chars() {
         match c {
@@ -124,6 +122,15 @@ fn read_main_generation(
         source: e,
     })?;
     configure_admin_conn_with(&mut conn, MAIN_FILE_LIMIT)?;
+    Ok(conn)
+}
+
+/// One read of the main file: the generation, or (inner `Err`) why its schema check failed.
+fn read_main_generation(
+    path: &Path,
+    realm_id: &RealmId,
+) -> Result<Result<[u8; 32], String>, StoreError> {
+    let conn = open_main_file(path)?;
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;

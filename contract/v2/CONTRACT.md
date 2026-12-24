@@ -1394,3 +1394,4 @@ Contract 2.6 adds to 2.5 and removes no field or shape. The store schema and the
 ## Changes in 2.7
 
 - §6.5: corrects the 2.6 sentence on in-memory rate counts. A request with a new key gets `429` only when the process's in-memory rate counts have no room for it (`front` logs `rate_memory_full`). When one realm's count for a limiter is full and every key it holds is at its limit, those keys stay refused until their window ends, and a request with a new key is let through uncounted; `front` logs `rate_table_capped`, naming the realm and the limiter, at most once a minute.
+- §3.3, §7: the admin pages of every realm together hold at most 1.5 MiB of answer bytes, reserved or waiting to be written; a further admin page load gets `503` with `Retry-After: 1` and `front` logs `admin_answers_full`. The last 512 KiB of the 2 MiB is only ever taken by requests that reserve nothing, so admin pages never cause `503` for sign-in, token, JWKS or gate requests.

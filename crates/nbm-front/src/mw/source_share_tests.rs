@@ -29,6 +29,7 @@ const LIMITS: ShareLimits = ShareLimits {
     source_bytes: 90,
     wide_bytes: 100,
     realm_bytes: 1_000,
+    admin_bytes: 1_000,
     max_response: 1_000,
 };
 

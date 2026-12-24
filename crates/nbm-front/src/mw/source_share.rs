@@ -37,8 +37,10 @@
 //! over one it gets `503` before its handler runs. A handler about to build one of the largest
 //! answers (the admin pages, once the member is known to be a realm admin) reserves
 //! `MAX_RESPONSE` first ([`ShareTicket::reserve_largest_answer`]), so a burst of them is held
-//! to the budget before any is built, and one realm's reserved and unwritten largest answers
-//! never pass [`REALM_RESPONSE_BYTES`], so no realm can take the whole budget. Bytes are only
+//! to the budget before any is built. One realm's reserved and unwritten largest answers never
+//! pass [`REALM_RESPONSE_BYTES`], and every realm's together never pass
+//! [`ADMIN_RESPONSE_BYTES`], so the rest of the budget is only ever taken by requests that
+//! reserve nothing, and no realm can take the others' room. Bytes are only
 //! ever counted against a request that holds its place, and given back when that hold goes,
 //! whichever way the request ends. An answer the handler has built is always sent, and
 //! counted, even when it takes the bytes past the budget: it may record a change already
@@ -71,10 +73,10 @@ use keys::{is_back_channel, key_for, Key, Source};
 #[cfg(test)]
 use keys::{is_light, Places};
 pub use keys::{
-    BODY_QUEUE, BODY_SHARE, CLIENT_QUEUE, CLIENT_SHARE, LIGHT_QUEUE, LIGHT_SHARE,
-    REALM_RESPONSE_BYTES, SOURCE_QUEUE, SOURCE_RESPONSE_BYTES, SOURCE_SHARE, SOURCE_WAIT,
-    WIDE_BODY_QUEUE, WIDE_BODY_SHARE, WIDE_LIGHT_QUEUE, WIDE_LIGHT_SHARE, WIDE_RESPONSE_BYTES,
-    WIDE_SOURCE_QUEUE, WIDE_SOURCE_SHARE,
+    ADMIN_RESPONSE_BYTES, BODY_QUEUE, BODY_SHARE, CLIENT_QUEUE, CLIENT_SHARE, LIGHT_QUEUE,
+    LIGHT_SHARE, REALM_RESPONSE_BYTES, SOURCE_QUEUE, SOURCE_RESPONSE_BYTES, SOURCE_SHARE,
+    SOURCE_WAIT, WIDE_BODY_QUEUE, WIDE_BODY_SHARE, WIDE_LIGHT_QUEUE, WIDE_LIGHT_SHARE,
+    WIDE_RESPONSE_BYTES, WIDE_SOURCE_QUEUE, WIDE_SOURCE_SHARE,
 };
 
 /// The largest piece of an answer handed to the connection at a time.
@@ -93,12 +95,14 @@ struct Entry {
     bytes: usize,
 }
 
-/// Every share with a request in front, the answer bytes of all of them, and the bytes each
-/// realm's largest answers hold. A share is listed only while one of its requests is here,
-/// and a realm only while it holds bytes, so the maps never outgrow the open connections.
+/// Every share with a request in front, the answer bytes of all of them, the bytes each
+/// realm's largest answers hold, and those of every realm together. A share is listed only
+/// while one of its requests is here, and a realm only while it holds bytes, so the maps never
+/// outgrow the open connections.
 struct Table {
     entries: HashMap<Key, Entry>,
     realms: HashMap<RealmId, usize>,
+    reserved: usize,
     bytes: usize,
 }
 
@@ -120,6 +124,7 @@ impl Table {
             }
         }
         if let Some(realm) = realm {
+            self.reserved = shift(self.reserved);
             let now = shift(self.realms.get(realm).copied().unwrap_or(0));
             if now == 0 {
                 self.realms.remove(realm);
@@ -421,6 +426,13 @@ impl ShareTicket {
         let other_realm = held.realm.is_some_and(|r| r != realm);
         let realm_now = table.realms.get(&realm).copied().unwrap_or(0);
         let realm_fits = realm_now.saturating_add(n) <= self.shares.limits.realm_bytes;
+        // What this hold counts now leaves the realms' total below, so it is not counted twice.
+        let others =
+            table
+                .reserved
+                .saturating_sub(if held.realm.is_some() { held.bytes } else { 0 });
+        let admin_fits =
+            others.saturating_add(held.bytes).saturating_add(n) <= self.shares.limits.admin_bytes;
         if !realm_fits {
             self.shares.log.emit_coalesced(
                 "realm_answers_full",
@@ -431,7 +443,21 @@ impl ShareTicket {
                 ),
             );
         }
-        if other_realm || !realm_fits || !self.shares.bytes_allow(&table, held.keys()) {
+        if realm_fits && !admin_fits {
+            self.shares.log.emit_coalesced(
+                "admin_answers_full",
+                Line::new(
+                    Level::Warn,
+                    "admin_answers_full",
+                    "the admin pages of all realms hold their share of the bytes for answers waiting to be written; answering new admin page loads 503",
+                ),
+            );
+        }
+        if other_realm
+            || !realm_fits
+            || !admin_fits
+            || !self.shares.bytes_allow(&table, held.keys())
+        {
             drop(table);
             // Its hold gives back what it counted; the slot lock is held, the table's is not.
             *slot = None;
@@ -482,6 +508,7 @@ pub(crate) fn layer_with(
         table: Mutex::new(Table {
             entries: HashMap::new(),
             realms: HashMap::new(),
+            reserved: 0,
             bytes: 0,
         }),
         limits,

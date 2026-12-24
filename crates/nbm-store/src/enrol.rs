@@ -65,7 +65,10 @@ pub fn live_invite(
     .transpose()
 }
 
-/// Consumes the invite if it is still live; `None` if it was consumed, voided or expired.
+/// Consumes the invite if it is still live; `None` if it was consumed, voided or expired, or
+/// was made on the admin page by a member who is no longer an active realm admin. The maker
+/// is checked here, in the consuming transaction, because `now` may come from before the
+/// transaction began: an invite lasts only as long as its maker could still make it.
 ///
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if the row is malformed.
@@ -78,8 +81,10 @@ pub fn consume(
     tx.query_row(
         "UPDATE invites SET consumed_at = ?3, consumed_by_user = ?2 \
          WHERE invite_id = ?1 AND consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?3 \
-         AND client_id IS NULL RETURNING invite_id, for_user_id, name_hint, roles, realm_admin, \
-         created_at",
+         AND client_id IS NULL AND (substr(created_by, 1, 11) != 'admin_page:' OR EXISTS \
+         (SELECT 1 FROM users WHERE 'admin_page:' || users.user_id = invites.created_by \
+         AND users.state = 'active' AND users.realm_admin = 1)) \
+         RETURNING invite_id, for_user_id, name_hint, roles, realm_admin, created_at",
         params![invite_id.to_string(), by.to_string(), now],
         raw,
     )

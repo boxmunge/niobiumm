@@ -142,19 +142,21 @@ fn has_frames(store: &Path) -> bool {
 /// `front`'s writes between checkpoints leave.
 pub const WAL_CEILING: u64 = 256 << 20;
 
-/// Refuses, for now, a `-wal` larger than [`WAL_CEILING`] and twice the data the main file
-/// holds (its bytes that are not holes, so compression doesn't shrink it). Opening a store
-/// reads every frame of its `-wal` in one step that no deadline reaches, so the size is
-/// checked first; a `-wal` that big only lasts while something keeps
-/// it from being checkpointed.
+/// Refuses, for now, a `-wal` larger than [`WAL_CEILING`] and twice the main file's length,
+/// counting at most `nbm_store::snapshot::STORE_CAP_BYTES` of it (a length extended with holes
+/// lifts the bound no further). Opening a store reads every frame of its `-wal` in one step
+/// that no deadline reaches, so the size is checked first; a `-wal` that big only lasts while
+/// something keeps it from being checkpointed. Both sizes come from the file names alone:
+/// no descriptor of a store's file is opened (and closed) outside SQLite.
 fn refuse_oversized_wal(store: &Path) -> Result<(), StoreError> {
     let Ok(wal) = std::fs::symlink_metadata(wal_of(store)) else {
         return Ok(());
     };
-    // Measured so a main file of many holes reads as no more than it holds.
-    let main =
-        nbm_store::snapshot::data_bytes(store, nbm_store::snapshot::Rest::NoData).unwrap_or(0);
-    let most = WAL_CEILING.max(main.saturating_mul(2));
+    let main = std::fs::symlink_metadata(store).map_or(0, |m| m.len());
+    let most = WAL_CEILING.max(
+        main.min(nbm_store::snapshot::STORE_CAP_BYTES)
+            .saturating_mul(2),
+    );
     if wal.len() > most {
         return Err(unsettled(
             store,
@@ -321,7 +323,7 @@ pub(crate) fn open_resuming_finalise(
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 
     /// Only this module opens a realm's store in nbm-admin's own code.
     #[test]
@@ -353,33 +355,28 @@ mod tests {
         );
     }
 
-    /// A main file of many small data runs, extended with a hole, measures as the data it holds,
-    /// so the `-wal` beside it is held to the fixed bound.
+    /// A main file extended with a hole lifts the `-wal` bound no further than twice the
+    /// largest store, and the bound is measured without opening either file.
     #[test]
-    fn a_main_file_extended_with_a_hole_does_not_lift_the_wal_bound() {
-        use std::os::unix::fs::FileExt;
+    fn a_main_file_extended_with_a_hole_lifts_the_wal_bound_only_to_the_cap() {
         let d = tempfile::tempdir().unwrap();
-        let probe = d.path().join("probe");
-        let f = std::fs::File::create(&probe).unwrap();
-        f.write_all_at(&[7u8; 4096], 0).unwrap();
-        f.set_len(8 << 20).unwrap();
-        let rest = nbm_store::snapshot::Rest::Data;
-        if nbm_store::snapshot::data_bytes(&probe, rest).unwrap() >= 8 << 20 {
-            // This filesystem reports no holes: there is nothing to measure past.
-            return;
-        }
-        // More data runs than the measure walks, 1 MiB apart so every filesystem with holes
-        // keeps them apart, then a long hole; and a `-wal` past twice the data they hold.
         let store = d.path().join("s.sqlite");
-        let f = std::fs::File::create(&store).unwrap();
-        for i in 0..8_200u64 {
-            f.write_all_at(&[7u8; 4096], i << 20).unwrap();
-        }
-        f.set_len(32 << 30).unwrap();
-        std::fs::File::create(super::wal_of(&store))
+        std::fs::File::create(&store)
             .unwrap()
-            .set_len(4 << 30)
+            .set_len(64 << 30)
             .unwrap();
+        let wal = std::fs::File::create(super::wal_of(&store)).unwrap();
+        let cap = nbm_store::snapshot::STORE_CAP_BYTES;
+        wal.set_len(2 * cap).unwrap();
+        super::refuse_oversized_wal(&store).unwrap();
+        wal.set_len(2 * cap + 1).unwrap();
+        assert!(super::refuse_oversized_wal(&store).is_err());
+        // A small store keeps the fixed bound.
+        std::fs::File::create(&store)
+            .unwrap()
+            .set_len(4096)
+            .unwrap();
+        wal.set_len(super::WAL_CEILING + 1).unwrap();
         assert!(super::refuse_oversized_wal(&store).is_err());
     }
 }

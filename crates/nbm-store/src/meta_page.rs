@@ -1,16 +1,59 @@
 //! The `meta` row read straight from page 2 of a store's main file, without SQLite: for a
 //! main file a checkpoint cut short left unreadable as a whole. `meta` is the first table the
-//! first schema creates, so its root is page 2, and its one small row keeps that page a leaf.
+//! first schema creates, so its root is page 2 (every open checks it), and its one small row
+//! keeps that page a leaf. Admin never makes a store with reserved bytes at the end of its
+//! pages, so a header that declares some is not read.
+use crate::error::StoreError;
 use std::io::Read;
 use std::path::Path;
 
 /// The largest page SQLite writes.
 const MAX_PAGE: usize = 65_536;
 
-/// `(realm_id, data_generation, restore_epoch)` from the one cell of page 2, or `None` when
-/// the page isn't a table leaf holding exactly one whole `meta` row, or `path` is not a
-/// regular file (nothing is read from it then).
-pub(crate) fn read(path: &Path) -> Option<(String, Vec<u8>, Option<i64>)> {
+/// `(realm_id, data_generation, restore_epoch)`.
+pub(crate) type Row = (String, Vec<u8>, Option<i64>);
+
+/// The row from the one cell of page 2, or `None` when the page isn't a table leaf holding
+/// exactly one whole `meta` row, the header declares reserved bytes, or `path` is not a
+/// regular file (nothing is read from it then). The file is opened outside SQLite, so only
+/// while no connection on it is open in this process (`open_conns`).
+///
+/// # Errors
+/// `Io` while a connection on `path` is open (read again on the next check).
+pub(crate) fn read(path: &Path) -> Result<Option<Row>, StoreError> {
+    crate::open_conns::without_connections(path, || read_file(path)).ok_or_else(|| {
+        StoreError::io(
+            path,
+            std::io::Error::other(
+                "a connection on the store is open in admin, so its main file is not read outside SQLite now; it is read again on the next check",
+            ),
+        )
+    })
+}
+
+/// `meta` is rooted at page 2, where every store keeps it (it is the first table the first
+/// schema creates, and nothing rebuilds a store). The schema hash leaves root pages out, and
+/// [`read`] relies on it. Part of every store check (`open::verify`).
+pub(crate) fn on_page_two(conn: &rusqlite::Connection) -> Result<(), StoreError> {
+    use rusqlite::OptionalExtension;
+    let root: Option<i64> = conn
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE type = 'table' AND name = 'meta'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| StoreError::sqlite(conn, e))?;
+    if root == Some(2) {
+        return Ok(());
+    }
+    Err(StoreError::Tampered(format!(
+        "meta is rooted at page {}, not page 2",
+        root.map_or_else(|| "none".to_owned(), |r| r.to_string())
+    )))
+}
+
+fn read_file(path: &Path) -> Option<Row> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
         path,
@@ -28,16 +71,15 @@ pub(crate) fn read(path: &Path) -> Option<(String, Vec<u8>, Option<i64>)> {
         1 => MAX_PAGE,
         n => usize::from(n),
     };
-    if !(512..=MAX_PAGE).contains(&size) || !size.is_power_of_two() {
+    if !(512..=MAX_PAGE).contains(&size) || !size.is_power_of_two() || *header.get(20)? != 0 {
         return None;
     }
-    let usable = size.checked_sub(usize::from(*header.get(20)?))?;
     // The rest of page 1, then page 2.
     let mut skip = vec![0u8; size.checked_sub(100)?];
     f.read_exact(&mut skip).ok()?;
     let mut page = vec![0u8; size];
     f.read_exact(&mut page).ok()?;
-    row(&page, usable)
+    row(&page, size)
 }
 
 fn be16(b: &[u8], at: usize) -> Option<usize> {
@@ -48,7 +90,7 @@ fn be16(b: &[u8], at: usize) -> Option<usize> {
 }
 
 /// The one cell of a table leaf page (flag 13), its payload whole on the page.
-fn row(page: &[u8], usable: usize) -> Option<(String, Vec<u8>, Option<i64>)> {
+fn row(page: &[u8], usable: usize) -> Option<Row> {
     if *page.first()? != 13 || be16(page, 3)? != 1 {
         return None;
     }
@@ -65,7 +107,7 @@ fn row(page: &[u8], usable: usize) -> Option<(String, Vec<u8>, Option<i64>)> {
 
 /// Columns 1 (realm_id, text), 2 (data_generation, blob) and 7 (restore_epoch, integer or
 /// null) of a `meta` record.
-fn record(rec: &[u8]) -> Option<(String, Vec<u8>, Option<i64>)> {
+fn record(rec: &[u8]) -> Option<Row> {
     let mut at = 0;
     let header = usize::try_from(varint(rec, &mut at)?).ok()?;
     let mut types = Vec::new();
@@ -151,7 +193,7 @@ mod tests {
         let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
         let path = std::fs::canonicalize(d.path()).unwrap().join("s.sqlite");
         crate::create_store(&path, &id, [7; 32]).unwrap();
-        let (rid, gen, epoch) = read(&path).unwrap();
+        let (rid, gen, epoch) = read(&path).unwrap().unwrap();
         assert_eq!((rid, gen, epoch), (id.to_string(), vec![7; 32], None));
     }
 
@@ -165,7 +207,31 @@ mod tests {
             .unwrap()
             .success());
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(read(&fifo).is_none()).unwrap());
+        std::thread::spawn(move || tx.send(read(&fifo).unwrap().is_none()).unwrap());
         assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+    }
+
+    #[test]
+    fn the_main_file_is_not_read_while_a_connection_on_it_is_open() {
+        let d = tempfile::tempdir().unwrap();
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let path = std::fs::canonicalize(d.path()).unwrap().join("s.sqlite");
+        crate::create_store(&path, &id, [7; 32]).unwrap();
+        let store = crate::open_store(&path, &id, crate::OpenMode::Admin).unwrap();
+        assert!(matches!(read(&path), Err(StoreError::Io { .. })));
+        drop(store);
+        assert!(read(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_header_that_declares_reserved_bytes_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let path = std::fs::canonicalize(d.path()).unwrap().join("s.sqlite");
+        crate::create_store(&path, &id, [7; 32]).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.get_mut(20).unwrap() = 32;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read(&path).unwrap(), None);
     }
 }

@@ -189,8 +189,15 @@ fn claim_pages(wal: &std::path::Path, pages: u32) {
     std::fs::write(wal, w).unwrap();
 }
 
+fn is_settling(r: &Result<nbm_store::snapshot::SnapshotCopy, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::StoreSettling
+        && e.field.as_deref() == Some("/args/realm"))
+}
+
+/// A store whose `-wal` says it has more pages than a store is copied up to is refused,
+/// as one to retry, before anything is copied.
 #[test]
-fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
+fn a_store_claiming_more_pages_than_the_cap_is_refused_before_copying() {
     let (d, live) = fresh();
     let path = d.path().join("copy.sqlite");
     let side = |p: &std::path::Path, s: &str| {
@@ -206,57 +213,79 @@ fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
         std::fs::copy(&live, &path).unwrap();
         std::fs::copy(side(&live, "-wal"), side(&path, "-wal")).unwrap();
     }
-    claim_pages(&side(&path, "-wal"), 20_000);
+    let cap_pages = u32::try_from(nbm_store::snapshot::STORE_CAP_BYTES / 4096).unwrap();
+    claim_pages(&side(&path, "-wal"), cap_pages + 1);
     let mut main = std::fs::read(&path).unwrap();
     main[28..32].fill(0);
     std::fs::write(&path, main).unwrap();
     let src = admin(&path);
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
-    // A refusal to retry, not a store that failed its checks.
-    assert!(
-        matches!(&r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::StoreSettling
-            && e.field.as_deref() == Some("/args/realm")),
-        "{r:?}"
-    );
+    assert!(is_settling(&r), "{r:?}");
     assert!(!dest.exists());
 }
 
-/// The same claim backed by a main file extended with holes to the claimed size: the bound
-/// counts the data the files hold, so the store is still refused before any copy.
+/// A main file extended past the cap, after more separate runs of data than a measure of
+/// its data would walk: its page count alone decides, so it is refused before any copy.
 #[test]
-fn snapshot_bound_counts_allocated_space_not_length() {
-    let (d, live) = fresh();
-    let path = d.path().join("copy.sqlite");
-    let side = |p: &std::path::Path, s: &str| {
-        let mut o = p.as_os_str().to_owned();
-        o.push(s);
-        std::path::PathBuf::from(o)
-    };
-    {
-        let c = rusqlite::Connection::open(&live).unwrap();
-        c.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE meta SET journal_head_seq = 1;")
-            .unwrap();
-        std::fs::copy(&live, &path).unwrap();
-        std::fs::copy(side(&live, "-wal"), side(&path, "-wal")).unwrap();
+fn a_main_file_extended_past_the_cap_is_refused_before_copying() {
+    use std::os::unix::fs::FileExt;
+    let (d, path) = fresh();
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let start = f.metadata().unwrap().len().next_multiple_of(1 << 20) + (1 << 20);
+    for i in 0..4_200u64 {
+        f.write_all_at(&[7u8; 4096], start + (i << 20)).unwrap();
     }
-    claim_pages(&side(&path, "-wal"), 20_000);
-    let mut main = std::fs::read(&path).unwrap();
-    main[28..32].fill(0);
-    std::fs::write(&path, main).unwrap();
-    // Holes past the -wal's frames: they read as zeros and take no disk space.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&path)
-        .unwrap()
-        .set_len(20_001 * 4096)
+    f.set_len(nbm_store::snapshot::STORE_CAP_BYTES + (1 << 20))
         .unwrap();
+    // Header bytes 28..32 zero: SQLite takes the page count from the file's length.
+    f.write_all_at(&[0; 4], 28).unwrap();
+    drop(f);
     let src = admin(&path);
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
-    assert!(
-        matches!(&r, Err(StoreError::Refused(e)) if e.message.contains("bytes of data its files hold")),
-        "{r:?}"
-    );
+    assert!(is_settling(&r), "{r:?}");
     assert!(!dest.exists());
+}
+
+/// Admin's lock on a store holds across a copy: another process that opens and closes the
+/// store afterwards is not its last connection, so it leaves the `-wal` admin's connection
+/// uses where it is.
+#[test]
+fn admins_lock_holds_across_a_copy() {
+    if let Some(path) = std::env::var_os("NBM_SECOND_PROCESS_STORE") {
+        // The second process: open the store as front does, read, close.
+        let c = rusqlite::Connection::open(std::path::PathBuf::from(path)).unwrap();
+        let _: i64 = c
+            .query_row("SELECT count(rowid) FROM users", [], |r| r.get(0))
+            .unwrap();
+        drop(c);
+        return;
+    }
+    let (d, path) = fresh();
+    let mut src = admin(&path);
+    seed(&mut src);
+    let wal = {
+        let mut o = path.as_os_str().to_owned();
+        o.push("-wal");
+        std::path::PathBuf::from(o)
+    };
+    assert!(wal.exists());
+    write_snapshot(&src, &d.path().join("snap.sqlite"), NEW_G, None).unwrap();
+    let ok = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "admins_lock_holds_across_a_copy",
+            "--exact",
+            "--test-threads",
+            "1",
+        ])
+        .env("NBM_SECOND_PROCESS_STORE", &path)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    assert!(
+        wal.exists(),
+        "the other process took the store for its last connection"
+    );
+    src.read_tx(meta::get).unwrap();
 }

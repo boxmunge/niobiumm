@@ -813,10 +813,12 @@ Recovery discards an intent that stopped before step 6: it calls `realm.drop` an
 
 **Snapshots** (`export.snapshot`, contract §6.17). `admin` holds the realm's op lock, and one journal file handle (`flock`) across both commits (steps 1 and 4). `generation_sha256` is the SHA-256 of the 32 raw bytes of `G`, not of their text form:
 1. Flush (a journal commit). The journal's head is now `H`.
-2. Copy the store with SQLite's backup API.
+2. Copy the store with SQLite's backup API, from one read transaction of the store and 256 pages at a time, with `admin`'s connection settings on the copy. A store over 4 GiB (pages times page size) is refused before the copy, and a copy not finished 20 seconds after the request arrived is stopped; both answer `store_settling` and keep nothing. Steps 1 and 2 run within those 20 seconds.
 3. In the copy, overwrite `data_generation` with a fresh random `G` that is never written to any witness, and set `attested_head` to `H`.
 4. Run a journal commit that appends `snapshot.taken {generation_sha256: sha256(G), head: H}`, with `details.content` = `{v: 1, sha256}` of the copy's member rows (users' id, user handle, state and admin flag; passkeys' owner, credential id and key; role assignments), read in key order. Finalise places a store at the entry only while the store gives the same digest, and otherwise refuses with `snapshot_changed`, which `accept_journal_gap` doesn't waive.
 5. Return `journal_head` = `H`.
+
+Before step 4 the closed copy is checked again as `admin` reads a store's main file: it passes the store checks, its `meta` row carries `G`, and page 2, read without SQLite, holds the same row.
 
 Events `front` stages between steps 1 and 2 are in the copy's data but are journaled after `H`, so replay applies them again; every replay effect is idempotent.
 

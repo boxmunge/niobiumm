@@ -16,7 +16,7 @@ const PARTIAL: &str = ".partial-";
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// A file being written: `tmp` is where the bytes go, `name` is what it is published as.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Staged {
     pub tmp: PathBuf,
     pub name: String,
@@ -124,11 +124,15 @@ pub(crate) fn discard(s: &Staged) {
     }
 }
 
-/// Streamed SHA-256 and size of a file.
+/// Streamed SHA-256 and size of a file; `None` when `go_on` answers `false` between two
+/// reads, which stops it there.
 ///
 /// # Errors
 /// `internal` naming the path when it can't be read.
-pub(crate) fn digest(path: &Path) -> Result<([u8; 32], u64), NbmError> {
+pub(crate) fn digest(
+    path: &Path,
+    go_on: &dyn Fn() -> bool,
+) -> Result<Option<([u8; 32], u64)>, NbmError> {
     let mut f = std::fs::File::open(path).map_err(|e| io_err("cannot open", path, &e))?;
     let (mut h, mut size, mut buf) = (Sha256::new(), 0u64, vec![0u8; 64 * 1024]);
     loop {
@@ -146,12 +150,15 @@ pub(crate) fn digest(path: &Path) -> Result<([u8; 32], u64), NbmError> {
             )
         })?;
         h.update(chunk);
+        if !go_on() {
+            return Ok(None);
+        }
         size = u64::try_from(n)
             .ok()
             .and_then(|n| size.checked_add(n))
             .ok_or_else(|| io_err("cannot size", path, &std::io::Error::other("size overflow")))?;
     }
-    Ok((h.finalize().into(), size))
+    Ok(Some((h.finalize().into(), size)))
 }
 
 /// Whether `name` is `<name>.partial-<pid>-<n>`, the shape [`stage`] produces.
@@ -251,8 +258,9 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("f");
         std::fs::write(&p, b"abc").unwrap();
-        let (h, n) = digest(&p).unwrap();
+        let (h, n) = digest(&p, &|| true).unwrap().unwrap();
         assert_eq!(n, 3);
         assert_eq!(h, <[u8; 32]>::from(Sha256::digest(b"abc")));
+        assert!(digest(&p, &|| false).unwrap().is_none());
     }
 }

@@ -243,7 +243,10 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
     if commuting {
         return commit_commuting(&mut ctx, &mut store, op).map(drop);
     }
-    if commit_while(&mut ctx, &mut store, op, &mut || ahead)?.stopped {
+    // Asked again before each batch ahead of the op's lines: rows staged since the drain
+    // above follow the same space rule.
+    let mut go_on = || ahead && crate::space::op_drain_may_go_on(c.paths);
+    if commit_while(&mut ctx, &mut store, op, &mut go_on)?.stopped {
         return Err(NbmError::new(
             ErrorCode::Conflict,
             None,

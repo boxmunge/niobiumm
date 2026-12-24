@@ -31,6 +31,9 @@ pub enum ErrorCode {
     /// `export.snapshot`: the store is larger than a store is copied up to; retrying does not
     /// help.
     StoreTooLarge,
+    /// `export.snapshot`: the copy, or the steps after it, did not finish within the op's
+    /// deadline at the rate the disk reached; retrying in the same run does not help.
+    ExportTooSlow,
 }
 
 impl ErrorCode {
@@ -55,6 +58,7 @@ impl ErrorCode {
             Self::SnapshotChanged => "snapshot_changed",
             Self::StoreSettling => "store_settling",
             Self::StoreTooLarge => "store_too_large",
+            Self::ExportTooSlow => "export_too_slow",
         }
     }
 }

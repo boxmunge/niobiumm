@@ -95,6 +95,62 @@ fn a_copy_past_its_budget_is_refused_to_retry() {
     assert!(!dest.exists());
 }
 
+/// Rows written once the copy's store is fixed are not in the copy, and the copy reports its
+/// size.
+#[test]
+fn rows_written_after_the_copy_is_fixed_are_not_copied() {
+    let (_d, path) = store_of(50);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let count = |p: &Path| -> i64 {
+        Connection::open(p)
+            .unwrap()
+            .query_row("SELECT count(*) FROM users", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = count(&path);
+    let writer = path.clone();
+    let mut fixed = move || {
+        Connection::open(&writer)
+            .unwrap()
+            .execute(
+                "INSERT INTO users VALUES ('late', x'ffffffffffffffffffffffffffffffff', 'n', 'active', 0, 1, 1)",
+                [],
+            )
+            .unwrap();
+    };
+    let mut hooks = CopyHooks {
+        on_fixed: Some(&mut fixed),
+        ..CopyHooks::default()
+    };
+    let dest = path.with_file_name("snap.sqlite");
+    let made = write_snapshot_with(&store, &dest, [2; 32], None, &mut hooks).unwrap();
+    assert_eq!(count(&path), before + 1);
+    assert_eq!(count(&dest), before);
+    assert_eq!(made.bytes, hooks.progress.bytes());
+    assert_eq!(hooks.progress.copied, hooks.progress.pages);
+    assert!(made.bytes > 0);
+}
+
+/// A copy its caller stops is refused as one to retry, with nothing kept.
+#[test]
+fn a_copy_its_caller_stops_keeps_nothing() {
+    let (_d, path) = store_of(2_000);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let stop = || true;
+    let mut hooks = CopyHooks {
+        stop: Some(&stop),
+        ..CopyHooks::default()
+    };
+    let dest = path.with_file_name("snap.sqlite");
+    let made = write_snapshot_with(&store, &dest, [2; 32], None, &mut hooks);
+    assert!(
+        matches!(&made, Err(StoreError::Refused(e)) if e.code == ErrorCode::StoreSettling),
+        "{made:?}"
+    );
+    assert!(hooks.progress.copied < hooks.progress.pages);
+    assert!(!dest.exists());
+}
+
 /// The copy's connection has admin's settings: a `meta` value past admin's length limit is
 /// refused, not read whole.
 #[test]
@@ -126,7 +182,7 @@ fn a_copy_whose_meta_page_holds_another_row_is_refused() {
         .create_new(true)
         .open(&dest)
         .unwrap();
-    build(&store, &dest, [2; 32], None).unwrap();
+    build(&store, &dest, [2; 32], None, &mut CopyHooks::default()).unwrap();
     check_copy(&dest, ID, &[], [2; 32]).unwrap();
     assert!(matches!(
         check_copy(&dest, ID, &[], [3; 32]),

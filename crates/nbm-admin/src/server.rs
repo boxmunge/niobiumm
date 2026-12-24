@@ -239,6 +239,7 @@ impl Server {
             pool: Pool::new(),
             starting: crate::startup::Starting::default(),
             parked: crate::recover::Parked::default(),
+            exports: crate::export_watch::Exports::default(),
         });
         let swept = crate::export_file::sweep_partials(&ctx.paths.export_dir())?;
         if swept > 0 {
@@ -347,6 +348,8 @@ impl Server {
                     if on {
                         self.ctx.starting.stop(&self.ctx.paths);
                     }
+                    // Running exports stop at their next step and remove their partial files.
+                    self.ctx.exports.stop();
                     break on;
                 }
                 () = self.ctx.starting.wait_done(), if background.is_empty() => {
@@ -375,6 +378,17 @@ impl Server {
             work.abort();
             let _ = work.await;
             crate::startup::wind_down(&self.ctx).await;
+        }
+        if !self
+            .ctx
+            .exports
+            .wait_idle(crate::export_watch::STOP_WAIT)
+            .await
+        {
+            eprintln!(
+                "admin: an export.snapshot still runs after {} s; start-up removes its partial file",
+                crate::export_watch::STOP_WAIT.as_secs()
+            );
         }
         eprintln!("admin: shutting down; flushing staged events");
         #[cfg(feature = "test-hooks")]

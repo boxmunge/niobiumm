@@ -316,6 +316,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         if let Some(why) = ctx.parked.why(id) {
             parked_text(&mut warnings, &why);
         }
+        warnings.extend(ctx.exports.warning(id));
         warnings.extend(
             aside
                 .get(id)

@@ -110,7 +110,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         Some(Flush::NotReady(state)) => Err(refuse_state(state)),
         Some(Flush::Refused) => Err(integrity(slug)),
         Some(Flush::IntentOpen) => Err(intent_conflict(slug)),
-        Some(Flush::Done) => Err(NbmError::new(
+        Some(Flush::Done | Flush::SetAside) => Err(NbmError::new(
             ErrorCode::Internal,
             None,
             "The flush check reported a flush it does not run.",

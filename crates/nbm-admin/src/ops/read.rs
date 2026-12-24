@@ -62,7 +62,7 @@ pub async fn realm_list(ctx: &Ctx) -> Result<Value, NbmError> {
             "realm": entry.slug,
             "auth_host": entry.auth_host,
             "display_name": found.config.as_ref().map(|c| c.realm.display_name.clone()),
-            "state": crate::startup::shown_state(starting, found.state),
+            "state": crate::startup::shown(&ctx.starting, &id, starting, found.state),
             "revision": found.config.as_ref().map(|c| c.realm.revision),
             "clients": found.config.as_ref()
                 .map(|c| c.clients.iter().filter(|c| c.kind == nbm_store::ClientKind::App).count()),

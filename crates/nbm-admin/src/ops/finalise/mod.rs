@@ -140,7 +140,16 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     };
     // An open finalise intent bypasses the state check and is resumed; another op's intent
     // on a realm awaiting finalise is taken over (see `supersede`).
-    match pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await? {
+    let mut open = pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await?;
+    // A finalise whose work ended admin at start-up is not resumed: this call starts afresh.
+    if let Some(step) = ctx.starting.set_aside(&id) {
+        if open.as_ref().is_some_and(|r| r.op == "restore.finalise") {
+            eprintln!("admin: restore.finalise of {slug}: the interrupted finalise that ended admin's start-up ({step}) is ended; this call starts from the checks");
+            pool(ctx, move |p| remove_rec(p, &id)).await?;
+            open = None;
+        }
+    }
+    match open {
         Some(rec) if rec.op == "restore.finalise" => {
             return resume::resume_call(ctx, id, &slug, &a, who, rec).await
         }

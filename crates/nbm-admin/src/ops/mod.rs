@@ -53,6 +53,32 @@ async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     if !report && ctx.starting.is_on() {
         return Err(crate::startup::refusal());
     }
+    // A realm set aside at start-up takes only the ops that replace or remove it.
+    let aside = aside_realm(ctx, req);
+    if let Some((id, slug, step)) = &aside {
+        if !report && !matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone) {
+            return Err(crate::startup::aside_refusal(slug, step));
+        }
+        let done = run_op(ctx, req).await;
+        if done.is_ok() && matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone) {
+            ctx.starting.release(id);
+        }
+        return done;
+    }
+    run_op(ctx, req).await
+}
+
+/// The realm the request's `realm` argument names, with its step, when it was set aside at
+/// start-up.
+fn aside_realm(ctx: &Ctx, req: &Request) -> Option<(nbm_types::RealmId, String, String)> {
+    let slug = req.args.get("realm").and_then(Value::as_str)?;
+    let (realms, _) = ctx.realms.all();
+    let (id, _) = realms.iter().find(|(_, e)| e.slug.as_str() == slug)?;
+    let step = ctx.starting.set_aside(id)?;
+    Some((*id, slug.to_owned(), step))
+}
+
+async fn run_op(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     match req.op {
         Op::Ping => {
             envelope::parse_args::<NoArgs>(&req.args)?;

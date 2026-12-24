@@ -158,3 +158,64 @@ async fn failed_start_up_work_is_retried_and_realms_stay_starting() {
     let s = admin.call("realm.status", json!({"realm": "shop"})).await;
     assert_eq!(s["result"]["state"], "ready");
 }
+
+/// A start that ended during one realm's start-up step sets that realm aside: it reports
+/// `start_up_failed` with a warning naming the step, its ops are refused except those that
+/// replace or remove it, and the other realms come up and take their ops.
+#[tokio::test]
+async fn a_realm_whose_start_up_step_ended_admin_is_set_aside() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    env.make_realm(&mut signer, BLOG, "blog", RealmOpts::default())
+        .await;
+    std::fs::create_dir_all(note(&env).parent().unwrap()).unwrap();
+    std::fs::write(note(&env), format!("doing recovery {SHOP}\n")).unwrap();
+    let admin = env.start_admin(LONG).await;
+    wait_gone(&note(&env)).await;
+
+    let state = |v: &Value| v["result"]["state"].as_str().unwrap().to_owned();
+    let shop = admin.call("realm.status", json!({"realm": "shop"})).await;
+    let blog = admin.call("realm.status", json!({"realm": "blog"})).await;
+    assert_eq!(
+        (state(&shop), state(&blog)),
+        ("start_up_failed".into(), "ready".into())
+    );
+    let h = admin.call("health", json!({})).await;
+    assert!(
+        !warning_codes(&h).contains(&"admin_starting".to_owned()),
+        "{h}"
+    );
+    let realm = |slug: &str| {
+        h["result"]["realms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["realm"] == slug)
+            .unwrap()
+            .clone()
+    };
+    let codes = |r: &Value| -> Vec<String> {
+        r["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w["code"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert!(codes(&realm("shop")).contains(&"realm_start_up_failed".to_owned()));
+    assert!(!codes(&realm("blog")).contains(&"realm_start_up_failed".to_owned()));
+    assert_eq!(realm("shop")["state"], "start_up_failed");
+
+    let refused = admin.call("member.list", json!({"realm": "shop"})).await;
+    assert_error_envelope(&refused);
+    assert_eq!(refused["error"]["code"], "realm_not_ready", "{refused}");
+    let served = admin.call("member.list", json!({"realm": "blog"})).await;
+    assert_success_envelope("member.list", &served);
+    // restore.finalise passes the gate: shop's store is live, so it isn't waiting for one.
+    let f = admin
+        .call("restore.finalise", json!({"realm": "shop"}))
+        .await;
+    assert_eq!(f["error"]["code"], "conflict", "{f}");
+}

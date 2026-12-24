@@ -104,7 +104,7 @@ pub async fn realm_status(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     );
     let mut out = json!({
         "realm_id": id, "realm": entry.slug, "issuer": issuer, "auth_host": entry.auth_host,
-        "state": crate::startup::shown_state(starting, f.state),
+        "state": crate::startup::shown(&ctx.starting, &id, starting, f.state),
         "display_name": null, "revision": null, "session": null, "brand": null,
         "brand_assets_missing": null, "roles": null, "clients": null, "keys": null,
         "created_at": null,

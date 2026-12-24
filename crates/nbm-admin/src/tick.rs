@@ -75,6 +75,9 @@ fn fail<T>(
 }
 
 async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
+    if ctx.starting.set_aside(&id).is_some() {
+        return;
+    }
     match recover_realm(ctx, id).await {
         Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
         Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {

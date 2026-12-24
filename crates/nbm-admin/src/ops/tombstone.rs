@@ -3,7 +3,7 @@
 //! recovery repeats if admin stops part-way. The realm journal is kept.
 use super::apply::Requester;
 use super::commit_op::{write_open_intent, OpenIntent};
-use super::realm_op::{hold_config, no_open_intent};
+use super::realm_op::{hold_config_retiring, no_open_intent};
 use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
 use crate::fault_point;
@@ -37,7 +37,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             "Repeat the realm name in `confirm` to tombstone it; this can't be undone.",
         ));
     }
-    let held = hold_config(ctx, &a.realm).await?;
+    let held = hold_config_retiring(ctx, &a.realm).await?;
     let (id, paths) = (held.id, ctx.paths.clone());
     let who = Requester {
         actor: req.actor.clone(),

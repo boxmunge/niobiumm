@@ -1,5 +1,5 @@
 //! `realm.status` (contract §6.6).
-use super::read::{inspect_realm, resolve};
+use super::read::{report_realm, resolve};
 use crate::ctx::Ctx;
 use crate::envelope::parse_args;
 use crate::keys::key_info;
@@ -96,7 +96,7 @@ pub async fn realm_status(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     let (id, entry, too_new) = resolve(ctx, &realm)?;
     // Taken before the read: a read made while start-up work runs may predate it.
     let starting = ctx.starting.is_on();
-    let f = inspect_realm(ctx, id, too_new).await;
+    let f = report_realm(ctx, id, too_new, starting).await;
     let now = ctx.clock.now();
     let issuer = f.config.as_ref().map_or_else(
         || format!("https://{}/r/{}", entry.auth_host, entry.slug),

@@ -28,18 +28,23 @@ pub(crate) struct Held<'a> {
 /// is too new to change anything.
 pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>, NbmError> {
     let (id, _, too_new) = resolve(ctx, slug)?;
-    held(ctx, None, id, too_new, slug.as_str()).await
+    held(ctx, None, id, too_new, slug.as_str(), false).await
 }
 
-/// [`hold`] for an op that changes the realm set: the configuration lock first, then the
-/// realm's lock (the order every such op uses).
+/// [`hold`] for `realm.tombstone`, which changes the realm set: the configuration lock first,
+/// then the realm's lock (the order every such op uses). On a realm set aside at start-up,
+/// whose unfinished operation nothing retries, that operation's record is dropped (logged)
+/// under the locks, since the realm is being retired.
 ///
 /// # Errors
-/// As [`hold`].
-pub(crate) async fn hold_config<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>, NbmError> {
+/// As [`hold`]; `internal` when the record can't be removed.
+pub(crate) async fn hold_config_retiring<'a>(
+    ctx: &'a Ctx,
+    slug: &RealmSlug,
+) -> Result<Held<'a>, NbmError> {
     let config = ctx.config_lock.lock().await;
     let (id, _, too_new) = resolve(ctx, slug)?;
-    held(ctx, Some(config), id, too_new, slug.as_str()).await
+    held(ctx, Some(config), id, too_new, slug.as_str(), true).await
 }
 
 /// [`hold`] for a caller that already knows the realm id (the maintenance tick).
@@ -48,7 +53,7 @@ pub(crate) async fn hold_config<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<He
 /// `realm_not_ready` when the instance journal is too new; `conflict` while an intent is open.
 pub(crate) async fn hold_id(ctx: &Ctx, id: RealmId) -> Result<Held<'_>, NbmError> {
     let too_new = ctx.realms.all().1;
-    held(ctx, None, id, too_new, &id.to_string()).await
+    held(ctx, None, id, too_new, &id.to_string(), false).await
 }
 
 async fn held<'a>(
@@ -57,6 +62,7 @@ async fn held<'a>(
     id: RealmId,
     too_new: bool,
     name: &str,
+    retiring: bool,
 ) -> Result<Held<'a>, NbmError> {
     if too_new {
         return Err(not_ready("journal_too_new"));
@@ -71,6 +77,9 @@ async fn held<'a>(
             format!("The realm `{name}` was retired while this operation waited."),
             "Nothing was changed; the realm no longer exists.",
         ));
+    }
+    if retiring && ctx.starting.set_aside(&id).is_some() {
+        drop_intent(&ctx.paths, &id)?;
     }
     no_open_intent(&ctx.paths, &id, name)?;
     Ok(Held {
@@ -107,6 +116,22 @@ pub(crate) fn no_open_intent(paths: &Paths, id: &RealmId, realm: &str) -> Result
         return Err(intent_conflict(realm));
     }
     Ok(())
+}
+
+/// Removes the realm's open intent record, if it has one, naming its op in the log.
+fn drop_intent(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
+    let witness = paths.witness_dir();
+    let op = match nbm_journal::read_intent(&witness, id) {
+        Ok(None) => return Ok(()),
+        Ok(Some(rec)) => rec.op,
+        Err(e) => format!("operation whose record can't be read ({e})"),
+    };
+    eprintln!(
+        "admin: realm.tombstone of {id}, set aside at start-up: its unfinished {op} is dropped"
+    );
+    nbm_journal::remove_intent(&witness, id).map_err(|e| {
+        crate::server::io_fail("cannot remove", &witness_intent_path(&witness, id), &e)
+    })
 }
 
 /// The `conflict` [`no_open_intent`] refuses with.

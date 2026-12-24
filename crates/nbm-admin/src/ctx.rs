@@ -355,4 +355,6 @@ pub struct Ctx {
     pub pool: Pool,
     /// On while start-up work on the stores runs with the socket bound (see `startup`).
     pub starting: crate::startup::Starting,
+    /// Interrupted operations that wait for an explicit call (see `recover::Parked`).
+    pub parked: crate::recover::Parked,
 }

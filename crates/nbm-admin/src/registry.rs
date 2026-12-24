@@ -9,13 +9,20 @@ use nbm_types::{ErrorCode, Host, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
 
 /// The registry for the known realms: configured realms take the state
-/// [`crate::state::registry_state`] derives, the others their pending state.
+/// [`crate::state::registry_state`] derives, the others their pending state. A realm set
+/// aside at start-up (`crate::set_aside`) reads `awaiting_finalise`, so front serves its
+/// maintenance page and stages nothing for it.
 fn derive(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<Registry, NbmError> {
     let (configs, pending) = known(paths, realms, None)?;
     let mut reg = Registry::build(&configs, &pending)?;
+    let aside = crate::set_aside::load(paths)?;
     for c in &configs {
         let id = c.realm.realm_id;
-        let state = crate::state::registry_state(paths, &id);
+        let state = if aside.contains_key(&id) {
+            RegistryState::AwaitingFinalise
+        } else {
+            crate::state::registry_state(paths, &id)
+        };
         if state != RegistryState::Ready {
             reg.set_state(&id, state);
         }

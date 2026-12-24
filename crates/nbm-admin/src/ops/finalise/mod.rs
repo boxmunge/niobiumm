@@ -4,6 +4,7 @@ mod arrivals;
 mod checks;
 mod hosts;
 mod instance_head;
+mod members;
 mod own_frames;
 mod rebuild;
 mod replay;
@@ -133,6 +134,8 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         pool(ctx, move |p| instance_head::check(p, &h)).await?;
     }
     let _realm = ctx.locks.lock(&id).await;
+    // An explicit call is what a parked finalise waits for; it parks again if still held.
+    ctx.parked.unpark(&id);
     let who = Requester {
         actor: req.actor.clone(),
         request_id: req.id.clone(),
@@ -141,10 +144,18 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     // An open finalise intent bypasses the state check and is resumed; another op's intent
     // on a realm awaiting finalise is taken over (see `supersede`).
     let mut open = pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await?;
-    // A finalise whose work ended admin at start-up is not resumed: this call starts afresh.
-    if let Some(step) = ctx.starting.set_aside(&id) {
-        if open.as_ref().is_some_and(|r| r.op == "restore.finalise") {
-            eprintln!("admin: restore.finalise of {slug}: the interrupted finalise that ended admin's start-up ({step}) is ended; this call starts from the checks");
+    // On a realm set aside at start-up nothing retries an open intent. With a snapshot put
+    // back, an interrupted finalise is ended and this call starts from the checks, and
+    // another op's intent is taken over as usual; otherwise the record is kept and
+    // realm.retry_start_up is the way on. The state is read before anything is removed.
+    if let (Some(step), Some(rec)) = (ctx.starting.set_aside(&id), open.as_ref()) {
+        let awaiting = inspect_realm(ctx, id, false).await.state == RealmState::AwaitingFinalise;
+        let fresh = rec.op == "restore.finalise";
+        if !awaiting || !(fresh || supersede::takes_over(&rec.op)) {
+            return Err(crate::set_aside::intent_refusal(&slug, &step, &rec.op));
+        }
+        if fresh {
+            eprintln!("admin: restore.finalise of {slug}: the interrupted finalise of the realm set aside at start-up ({step}) is ended; this call starts from the checks");
             pool(ctx, move |p| remove_rec(p, &id)).await?;
             open = None;
         }
@@ -241,8 +252,10 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     };
     stamp_state(&mut rec, &st, Step::Checked)?;
     let (r, s, name) = (rec.clone(), slug.clone(), anchor.and_then(|a| a.superseded));
+    let checked = coverage.members;
     pool(ctx, move |p| {
         name_free(p, name.as_deref(), &s)?;
+        members::record_checked(p, &id, &checked)?;
         write_rec(p, &id, &r)
     })
     .await?;
@@ -398,7 +411,19 @@ fn write_rec(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<(), NbmError
 }
 
 fn remove_rec(p: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    remove_intent(&p.witness_dir(), id).map_err(|e| intent_io(p, id, &e))
+    remove_intent(&p.witness_dir(), id).map_err(|e| intent_io(p, id, &e))?;
+    members::remove(p, id)
+}
+
+/// The refusal of a finalise whose store no longer holds the member rows it last left or
+/// checked: the rows changed while it ran. It ends the finalise.
+fn members_changed(slug: &str) -> NbmError {
+    refuse(
+        ErrorCode::SnapshotChanged,
+        "/args/realm",
+        format!("The restored store of {slug} no longer holds the members, passkeys and roles restore.finalise checked and replayed: it was changed while finalise ran, so that finalise was ended before sealing."),
+        "Put the export.snapshot file back as it was exported (contract §9.2 step 3), then run restore.finalise again; it starts from the checks.",
+    )
 }
 
 fn stamp_state(rec: &mut IntentRecord, st: &FinaliseState, step: Step) -> Result<(), NbmError> {

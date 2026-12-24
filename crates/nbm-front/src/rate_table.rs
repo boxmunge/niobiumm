@@ -251,6 +251,17 @@ enum NoRoom {
     AllCapped,
 }
 
+/// Where [`CountTable::add_all`] found room for a request's keys.
+struct Placed<'k, K> {
+    /// Keys not held before, now held at count 0.
+    added: Vec<&'k K>,
+    /// Keys with no room: the realm's keys that may be dropped are all the request's own.
+    missing: Vec<&'k K>,
+    full: bool,
+    /// Room for a key was made by dropping keys counted in the window.
+    dropped: bool,
+}
+
 pub(crate) struct CountTable<K> {
     window: i64,
     budget: Arc<KeyBudget>,
@@ -287,10 +298,14 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
 
     /// Adds one to each of `keys` (each with its cap) in the window holding `now`, all or
     /// nothing: a key already at its cap refuses the request before any key is counted, and a
-    /// request refused for want of room counts none of its keys. With `shared` (a slot below
-    /// [`SHARED_SLOTS`], taken modulo it, and a cap), a new key the realm's table has no room
-    /// for (its keys all at the cap floor) is admitted against that shared count of the realm's
-    /// table, once a request, up to the cap a window.
+    /// request refused for want of room counts none of its keys. Room is made for every new key
+    /// of the request before any is counted, and never by dropping another key of the same
+    /// request. With `shared` (a slot below [`SHARED_SLOTS`], taken modulo it, and a cap), a new
+    /// key the realm's table has no room for (its keys all at the cap floor, or only the
+    /// request's own keys below it) is admitted against that shared count of the realm's table,
+    /// once a request, up to the cap a window; so is a request whose new key took room by
+    /// dropping keys counted in the window, so that dropping is never a way around the shared
+    /// counts.
     pub(crate) fn add_all(
         &self,
         realm: &RealmId,
@@ -308,81 +323,136 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         let at_cap = |(k, cap): &(K, u32)| {
             held.and_then(|h| h.get(k))
                 .is_some_and(|(w, n)| *w == start && n >= cap)
+                || *cap == 0
         };
         if keys.iter().any(at_cap) {
             return AddedAll::AtCap;
         }
-        let mut counted: Vec<&K> = Vec::with_capacity(keys.len());
-        let mut outcome = AddedAll::Counted;
-        for (key, cap) in keys {
-            let refused = match self.add_locked(&mut realms, realm, key, start, Some(*cap)) {
-                Added::Counted(_) => {
-                    counted.push(key);
-                    None
+        let mine: Vec<&K> = keys.iter().map(|(k, _)| k).collect();
+        // A request its shared count would refuse drops nobody's keys.
+        let may_drop = shared.is_none_or(|(slot, max)| {
+            realms
+                .get(realm)
+                .and_then(|c| c.shared.get(slot))
+                .is_none_or(|n| *n < max)
+        });
+        let room = match self.room_for_all(&mut realms, realm, start, &mine, may_drop) {
+            Ok(room) => room,
+            Err(()) => return AddedAll::Untracked,
+        };
+        if !Self::all_held(&realms, realm, &mine, &room) {
+            // Room for one key is never made from another key of the same request.
+            debug_assert!(
+                false,
+                "a key of the request was dropped to make room for another"
+            );
+            self.forget(&mut realms, realm, &room.added);
+            self.budget.logger.emit(Line::new(
+                Level::Error,
+                "rate_table_bug",
+                format!("realm {realm}: a request's key was dropped to make room for another; counting the request in its shared count"),
+            ));
+            return match shared {
+                None => AddedAll::Uncounted,
+                Some((slot, max)) if spend_shared(&mut realms, realm, slot, max) => {
+                    AddedAll::Shared
                 }
-                Added::Full => match shared {
-                    None => {
-                        outcome = AddedAll::Uncounted;
-                        None
-                    }
-                    Some(_) if outcome == AddedAll::Shared => None,
-                    Some((slot, max)) => {
-                        let count = realms.get_mut(realm).and_then(|c| {
-                            if c.shared.is_empty() {
-                                c.shared.resize(SHARED_SLOTS, 0);
-                            }
-                            c.shared.get_mut(slot)
-                        });
-                        match count.filter(|n| **n < max) {
-                            Some(n) => {
-                                *n = n.saturating_add(1);
-                                outcome = AddedAll::Shared;
-                                None
-                            }
-                            None => Some(AddedAll::SharedFull),
-                        }
-                    }
-                },
-                Added::AtCap(_) => Some(AddedAll::AtCap),
-                Added::Untracked => Some(AddedAll::Untracked),
+                Some(_) => AddedAll::SharedFull,
             };
-            if let Some(refusal) = refused {
-                let spent = shared.filter(|_| outcome == AddedAll::Shared);
-                self.undo(&mut realms, realm, &counted, spent.map(|(slot, _)| slot));
-                return refusal;
+        }
+        let mut outcome = AddedAll::Counted;
+        if room.full || room.dropped {
+            if let Some((slot, max)) = shared {
+                if !spend_shared(&mut realms, realm, slot, max) {
+                    self.forget(&mut realms, realm, &room.added);
+                    return AddedAll::SharedFull;
+                }
+                outcome = AddedAll::Shared;
+            } else if room.full {
+                outcome = AddedAll::Uncounted;
+            }
+        }
+        let Some(counts) = realms.get_mut(realm) else {
+            return outcome;
+        };
+        for (key, _) in keys {
+            if let Some(entry) = counts.keys.get_mut(key) {
+                if entry.0 != start {
+                    *entry = (start, 0);
+                }
+                entry.1 = entry.1.saturating_add(1);
             }
         }
         outcome
     }
 
-    /// Takes back one count from each of `keys` (removing a key counted only by this request)
-    /// and, with `shared`, from that shared count of the realm.
-    fn undo(
+    /// Makes room for every key of `mine` the realm's table does not hold, inserting each at
+    /// count 0 and never dropping a key of `mine` for another, nor any key unless `may_drop`.
+    /// `Err` when the budget is full (nothing is left inserted).
+    fn room_for_all<'k>(
         &self,
         realms: &mut HashMap<RealmId, Counts<K>>,
         realm: &RealmId,
-        keys: &[&K],
-        shared: Option<usize>,
-    ) {
+        start: i64,
+        mine: &[&'k K],
+        may_drop: bool,
+    ) -> Result<Placed<'k, K>, ()> {
+        let mut room = Placed {
+            added: Vec::new(),
+            missing: Vec::new(),
+            full: false,
+            dropped: false,
+        };
+        for key in mine {
+            if realms.get(realm).is_some_and(|c| c.keys.contains_key(*key)) {
+                continue;
+            }
+            match self.make_room(realms, realm, start, mine, may_drop) {
+                Ok(dropped) => {
+                    room.dropped |= dropped;
+                    realms
+                        .entry(*realm)
+                        .or_insert_with(|| Counts::new(start))
+                        .keys
+                        .insert((*key).clone(), (start, 0));
+                    room.added.push(*key);
+                }
+                Err(NoRoom::AllCapped) => {
+                    room.full = true;
+                    room.missing.push(*key);
+                }
+                Err(NoRoom::Budget) => {
+                    self.budget.full();
+                    self.forget(realms, realm, &room.added);
+                    return Err(());
+                }
+            }
+        }
+        Ok(room)
+    }
+
+    /// Whether every key of `mine` that found room is still held.
+    fn all_held(
+        realms: &HashMap<RealmId, Counts<K>>,
+        realm: &RealmId,
+        mine: &[&K],
+        room: &Placed<'_, K>,
+    ) -> bool {
+        let placed = |k: &&&K| !room.missing.contains(*k);
+        let held = |k: &&K| realms.get(realm).is_some_and(|c| c.keys.contains_key(*k));
+        mine.iter().filter(placed).all(held)
+    }
+
+    /// Removes `keys`, inserted at count 0 by this request, and gives their room back.
+    fn forget(&self, realms: &mut HashMap<RealmId, Counts<K>>, realm: &RealmId, keys: &[&K]) {
         let Some(counts) = realms.get_mut(realm) else {
             return;
         };
-        if let Some(n) = shared.and_then(|slot| counts.shared.get_mut(slot)) {
-            *n = n.saturating_sub(1);
-        }
+        let before = counts.keys.len();
         for key in keys {
-            // A key a later key's room was made from is gone already, its room given back.
-            let Some(entry) = counts.keys.get_mut(*key) else {
-                continue;
-            };
-            if entry.1 > 1 {
-                entry.1 = entry.1.saturating_sub(1);
-            } else {
-                let before = counts.keys.len();
-                counts.keys.remove(*key);
-                self.budget.give(before, counts.keys.len());
-            }
+            counts.keys.remove(*key);
         }
+        self.budget.give(before, counts.keys.len());
     }
 
     /// Makes sure `realm` has counts for the window starting at `start`, its ended windows
@@ -414,8 +484,8 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     ) -> Added {
         let held = realms.get(realm).is_some_and(|c| c.keys.contains_key(key));
         if !held {
-            match self.make_room(realms, realm, start) {
-                Ok(()) => {}
+            match self.make_room(realms, realm, start, &[], true) {
+                Ok(_) => {}
                 Err(NoRoom::Budget) => {
                     self.budget.full();
                     return Added::Untracked;
@@ -438,39 +508,48 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     /// Takes room for one more key of `realm`, whose ended windows are already dropped. A full
     /// budget first drops this table's ended windows elsewhere; a table at its share of the
     /// realm, or a budget still full, drops the realm's lowest counts here, unless they are at
-    /// the realm's cap floor. False when nothing could be taken or dropped.
+    /// the realm's cap floor, and never a key of `keep`; without `may_drop`, a table that would
+    /// have to drop keys has no room (`AllCapped`). `Ok(true)` when keys counted in the window
+    /// were dropped for the room.
     fn make_room(
         &self,
         realms: &mut HashMap<RealmId, Counts<K>>,
         realm: &RealmId,
         start: i64,
-    ) -> Result<(), NoRoom> {
+        keep: &[&K],
+        may_drop: bool,
+    ) -> Result<bool, NoRoom> {
         let held =
             |realms: &HashMap<RealmId, Counts<K>>| realms.get(realm).map_or(0, |c| c.keys.len());
-        match self.budget.take(held(realms)) {
-            Room::Taken => return Ok(()),
-            Room::TableFull => {}
+        let table_full = match self.budget.take(held(realms)) {
+            Room::Taken => return Ok(false),
+            Room::TableFull => true,
             Room::BudgetFull => {
                 self.drop_all_ended(realms, start);
                 if self.budget.take(held(realms)) == Room::Taken {
-                    return Ok(());
+                    return Ok(false);
                 }
+                false
             }
-        }
+        };
         let Some(counts) = realms.get_mut(realm) else {
             return Err(NoRoom::Budget);
         };
-        let (before, after) = drop_lowest(counts);
+        if !may_drop && counts.keys.keys().any(|k| !keep.contains(&k)) {
+            return Err(NoRoom::AllCapped);
+        }
+        let (before, after) = drop_lowest(counts, keep);
         self.budget.give(before, after);
         if before == after {
-            return Err(if counts.keys.is_empty() {
+            let only_kept = counts.keys.keys().all(|k| keep.contains(&k));
+            return Err(if only_kept && !table_full {
                 NoRoom::Budget
             } else {
                 NoRoom::AllCapped
             });
         }
         if self.budget.take(after) == Room::Taken {
-            Ok(())
+            Ok(true)
         } else {
             Err(NoRoom::Budget)
         }
@@ -519,6 +598,29 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     }
 }
 
+/// Admits one request against shared count `slot` of `realm`'s table, unless it has reached
+/// `max` in the window.
+fn spend_shared<K>(
+    realms: &mut HashMap<RealmId, Counts<K>>,
+    realm: &RealmId,
+    slot: usize,
+    max: u32,
+) -> bool {
+    let count = realms.get_mut(realm).and_then(|c| {
+        if c.shared.is_empty() {
+            c.shared.resize(SHARED_SLOTS, 0);
+        }
+        c.shared.get_mut(slot)
+    });
+    match count.filter(|n| **n < max) {
+        Some(n) => {
+            *n = n.saturating_add(1);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Removes the keys of windows before `start` and frees the table's spare room. Returns the
 /// keys held before and after.
 fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize) {
@@ -537,12 +639,16 @@ fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize
 }
 
 /// Removes every key at the lowest count held, all in the current window, unless that count
-/// has reached the realm's cap floor. Returns the keys held before and after.
-fn drop_lowest<K: Eq + Hash>(counts: &mut Counts<K>) -> (usize, usize) {
+/// has reached the realm's cap floor; keys of `keep` are neither counted nor removed. Returns
+/// the keys held before and after.
+fn drop_lowest<K: Eq + Hash>(counts: &mut Counts<K>, keep: &[&K]) -> (usize, usize) {
     let before = counts.keys.len();
-    let lowest = counts.keys.values().map(|(_, n)| *n).min();
+    let others = counts.keys.iter().filter(|(k, _)| !keep.contains(k));
+    let lowest = others.map(|(_, (_, n))| *n).min();
     if let Some(lowest) = lowest.filter(|l| counts.floor.is_none_or(|f| *l < f)) {
-        counts.keys.retain(|_, (_, n)| *n > lowest);
+        counts
+            .keys
+            .retain(|k, (_, n)| *n > lowest || keep.contains(&k));
     }
     (before, counts.keys.len())
 }
@@ -566,3 +672,7 @@ pub fn spawn_sweeper(state: crate::http::state::AppState) -> tokio::task::JoinHa
 #[cfg(test)]
 #[path = "rate_table_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "rate_table_room_tests.rs"]
+mod room_tests;

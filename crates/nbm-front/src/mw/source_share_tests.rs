@@ -461,3 +461,32 @@ mod holds;
 #[cfg(test)]
 #[path = "source_share_wide_tests.rs"]
 mod wide;
+
+#[tokio::test]
+async fn a_request_runs_as_its_store_queue_source() {
+    let (log, _) = Logger::capture();
+    let app = Router::new()
+        .route(
+            "/who",
+            get(|| async { format!("{:?}", QueueSource::current()) }),
+        )
+        .layer(layer_with(log, LIMITS));
+    let ask = |ip: &'static str| {
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(from("/who", ip)).await.unwrap();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 10).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    let of = |ip: &str| format!("{:?}", Some(QueueSource::of(ip.parse().unwrap())));
+    assert_eq!(ask("192.0.2.1").await, of("192.0.2.1"));
+    assert_ne!(ask("192.0.2.1").await, ask("192.0.2.2").await);
+    // The `/56`s of one `/48` are one source in a realm's store queue.
+    assert_eq!(
+        ask("2001:db8:7:100::1").await,
+        ask("2001:db8:7:200::1").await
+    );
+    assert_ne!(ask("2001:db8:7::1").await, ask("2001:db8:8::1").await);
+    assert_eq!(QueueSource::current(), None);
+}

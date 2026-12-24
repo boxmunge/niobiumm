@@ -6,8 +6,9 @@
 //! async lock, taken before a pool permit is: requests queued on one busy realm hold no pool
 //! thread, so they cannot stall other realms. Every SQLite call, and every connection open or
 //! close, runs on the pool with that lock held. The queue on that lock is bounded
-//! ([`MAX_WAITERS`]): a realm with a full queue answers busy at once, so requests piling up on
-//! one realm cannot take the memory every realm shares.
+//! ([`MAX_WAITERS`]) and shared out between sources (`store_queue`): a request that finds no
+//! place answers busy at once, so requests piling up on one realm cannot take the memory every
+//! realm shares, nor one source a realm's whole queue while others wait.
 //!
 //! A check that failed because reading failed (out of descriptors, an I/O error) says nothing
 //! about the files, so it is never reused: the request answers `503` and the next one checks
@@ -29,19 +30,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
+pub use store_queue::MAX_WAITERS;
+use store_queue::{Full, Place, Queue};
+use tokio::sync::OwnedMutexGuard;
 use tokio::task::JoinHandle;
-
-/// The most requests that may hold or wait for one realm's connection at once. Half of
-/// front's in-flight cap, so one realm can never hold every request slot.
-pub const MAX_WAITERS: usize = crate::http::serve::MAX_IN_FLIGHT / 2;
 
 type Conn = Option<Store>;
 
 /// The connection lock, with the queue place that was taken to wait for it.
 struct ConnGuard {
     conn: OwnedMutexGuard<Conn>,
-    _place: OwnedSemaphorePermit,
+    _place: Place,
 }
 
 impl std::ops::Deref for ConnGuard {
@@ -77,8 +76,8 @@ struct Checked {
 
 struct Slot {
     conn: Arc<tokio::sync::Mutex<Conn>>,
-    /// Places in the queue for `conn`: [`MAX_WAITERS`].
-    places: Arc<Semaphore>,
+    /// Places in the queue for `conn`: [`MAX_WAITERS`], shared out between sources.
+    places: Queue,
     last_used: Mutex<Instant>,
     checked: Mutex<Checked>,
 }
@@ -87,7 +86,7 @@ impl Slot {
     fn new() -> Self {
         Self {
             conn: Arc::new(tokio::sync::Mutex::new(None)),
-            places: Arc::new(Semaphore::new(MAX_WAITERS)),
+            places: Queue::new(),
             last_used: Mutex::new(Instant::now()),
             checked: Mutex::new(Checked::default()),
         }
@@ -104,13 +103,22 @@ impl Slot {
     /// Waits for the connection lock without holding a pool thread.
     ///
     /// # Errors
-    /// `internal` (answered `503`) when [`MAX_WAITERS`] requests already hold or wait for it.
+    /// `internal` (answered `503`) when [`MAX_WAITERS`] requests already hold or wait for it,
+    /// or the request's source holds its share of the queue while others need the rest.
     async fn conn(&self, id: &RealmId) -> Result<ConnGuard, NbmError> {
-        let place = Arc::clone(&self.places).try_acquire_owned().map_err(|_| {
+        let source = crate::mw::source_share::QueueSource::current();
+        let place = self.places.take(source).map_err(|full| {
+            let what = match full {
+                Full::Realm => format!("{MAX_WAITERS} requests already wait for its store"),
+                Full::Source => {
+                    "requests from one client address hold their share of its store queue"
+                        .to_owned()
+                }
+            };
             NbmError::new(
                 ErrorCode::Internal,
                 None,
-                format!("realm {id} is busy: {MAX_WAITERS} requests already wait for its store"),
+                format!("realm {id} is busy: {what}"),
                 "Retry shortly. If this persists, check what sends this realm so many requests.",
             )
         })?;
@@ -524,6 +532,8 @@ impl RealmStores {
 
 #[path = "store_access.rs"]
 mod access;
+#[path = "store_queue.rs"]
+mod store_queue;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

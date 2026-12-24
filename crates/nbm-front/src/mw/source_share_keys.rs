@@ -45,14 +45,49 @@ pub const SOURCE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 4;
 /// requests are refused.
 pub const WIDE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
 /// The bytes one realm's largest answers (its admin pages) may hold, reserved or waiting to be
-/// written, all sources together. A page that would take them past this is refused.
-pub const REALM_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
+/// written, all sources together: one largest answer, so a realm's page is reserved only once
+/// its earlier ones are written, and two realms always leave room for a third's. A page that
+/// would take them past this is refused.
+pub const REALM_RESPONSE_BYTES: usize = MAX_RESPONSE;
 /// The bytes the largest answers of every realm together may hold, reserved or waiting to be
 /// written: three quarters of [`RESPONSE_BYTES`], so the rest is only ever taken by requests
-/// that reserve nothing, and one realm's cap leaves room for the others' pages.
+/// that reserve nothing, and two realms' caps leave room for a third realm's page.
 pub const ADMIN_RESPONSE_BYTES: usize = RESPONSE_BYTES / 4 * 3;
-const _: () =
-    assert!(REALM_RESPONSE_BYTES < ADMIN_RESPONSE_BYTES && ADMIN_RESPONSE_BYTES < RESPONSE_BYTES);
+const _: () = assert!(
+    3 * REALM_RESPONSE_BYTES <= ADMIN_RESPONSE_BYTES && ADMIN_RESPONSE_BYTES < RESPONSE_BYTES
+);
+
+/// Who a request comes from, for its share of a realm's store queue: its IPv4 address or its
+/// IPv6 `/48` (one allocation is one source there). Set by the source-share layer around the
+/// rest of the request; work outside a request has none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct QueueSource(u64);
+
+tokio::task_local! {
+    static QUEUE_SOURCE: QueueSource;
+}
+
+impl QueueSource {
+    #[must_use]
+    pub fn of(ip: IpAddr) -> Self {
+        match ip {
+            // Tagged by the top bit, which a `/48` (48 bits) never has.
+            IpAddr::V4(a) => Self(u64::from(u32::from(a)) | (1 << 63)),
+            IpAddr::V6(a) => Self(u64::try_from(u128::from(a) >> 80).unwrap_or(0)),
+        }
+    }
+
+    /// Runs `f` as a request from this source.
+    pub async fn scope<F: std::future::Future>(self, f: F) -> F::Output {
+        QUEUE_SOURCE.scope(self, f).await
+    }
+
+    /// The current request's source; `None` outside a request.
+    #[must_use]
+    pub fn current() -> Option<Self> {
+        QUEUE_SOURCE.try_with(|s| *s).ok()
+    }
+}
 
 /// A source: an IPv4 address or an IPv6 `/56` prefix; or, for the limits that add up every
 /// source of one allocation, an IPv6 `/48` prefix.

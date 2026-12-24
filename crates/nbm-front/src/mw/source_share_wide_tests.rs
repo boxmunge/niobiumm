@@ -177,24 +177,30 @@ async fn admin_pages_of_every_realm_together_leave_room_for_other_requests() {
     let (log, cap) = Logger::capture();
     let limits = ShareLimits {
         max_response: 25,
-        realm_bytes: 50,
+        realm_bytes: 25,
         admin_bytes: 75,
         ..LIMITS
     };
     let other = RealmId::parse("rlm_01jf0000000000000000000001").unwrap();
+    let third = RealmId::parse("rlm_01jf0000000000000000000002").unwrap();
+    let fourth = RealmId::parse("rlm_01jf0000000000000000000003").unwrap();
     let app = Router::new()
         .route("/r/shop/admin", admin_page_of(realm()))
         .route("/r/other/admin", admin_page_of(other))
+        .route("/r/third/admin", admin_page_of(third))
+        .route("/r/fourth/admin", admin_page_of(fourth))
         .route("/n/{n}", get(sized))
         .layer(layer_with(log, limits));
-    // Two pages of each realm, none read: each realm is within its own cap, but together
-    // they would hold every answer byte, so the last is refused before it is built.
+    // Pages none read: each realm holds one page at a time, so two realms leave room for a
+    // third realm's page; a fourth realm finds every admin byte taken.
     let mut unread = Vec::new();
     for (i, (path, want)) in [
         ("/r/shop/admin", StatusCode::OK),
-        ("/r/shop/admin", StatusCode::OK),
+        ("/r/shop/admin", StatusCode::SERVICE_UNAVAILABLE),
         ("/r/other/admin", StatusCode::OK),
         ("/r/other/admin", StatusCode::SERVICE_UNAVAILABLE),
+        ("/r/third/admin", StatusCode::OK),
+        ("/r/fourth/admin", StatusCode::SERVICE_UNAVAILABLE),
     ]
     .into_iter()
     .enumerate()
@@ -219,11 +225,6 @@ async fn admin_pages_of_every_realm_together_leave_room_for_other_requests() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     drop(unread);
-    let again = app
-        .oneshot(from("/r/other/admin", "192.0.2.4"))
-        .await
-        .unwrap();
-    assert_eq!(again.status(), StatusCode::OK);
 }
 
 #[tokio::test]

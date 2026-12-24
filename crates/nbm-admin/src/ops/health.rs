@@ -194,8 +194,10 @@ fn quota_warning(bytes: u64, quota: u64) -> Option<Value> {
 
 /// `store_near_export_limit` from three quarters of the size `export.snapshot` copies up to.
 fn export_limit_warning(bytes: u64) -> Option<Value> {
-    let cap = nbm_store::snapshot::STORE_CAP_BYTES;
-    (bytes >= cap / 4 * 3).then(|| warning(
+    const CAP: u64 = nbm_store::snapshot::STORE_CAP_BYTES;
+    const NEAR: u64 = CAP / 4 * 3;
+    let cap = CAP;
+    (bytes >= NEAR).then(|| warning(
         "store_near_export_limit",
         format!("The realm's store holds {bytes} bytes; export.snapshot copies a store of at most {cap} bytes and refuses a larger one with store_too_large. The audit history is what grows: plan a backup of the data volume as a whole for this realm."),
     ))

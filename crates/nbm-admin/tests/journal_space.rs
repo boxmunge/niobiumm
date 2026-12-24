@@ -100,7 +100,10 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     let r = call(&ctx, "export.snapshot", shop.clone()).await;
     assert_eq!(r["error"]["code"], "conflict", "{r}");
     assert_eq!(pending(&env, SHOP), 1);
-    assert!(reserve.exists(), "a copy's flush never releases the reserve");
+    assert!(
+        reserve.exists(),
+        "a copy's flush never releases the reserve"
+    );
     std::fs::write(&free, stop.to_string()).unwrap();
     let r = call(&ctx, "export.snapshot", shop).await;
     assert!(r["error"].is_null(), "{r}");

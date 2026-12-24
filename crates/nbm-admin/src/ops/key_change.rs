@@ -14,7 +14,7 @@ use nbm_journal::{read_intent, remove_intent, Event, JournalFile};
 use nbm_jws::PublicJwk;
 use nbm_proto::SignerRequest;
 use nbm_store::RealmConfig;
-use nbm_types::{Clock, ErrorCode, NbmError, RealmId};
+use nbm_types::{Clock, NbmError, RealmId};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -70,9 +70,7 @@ pub(crate) async fn run(
             no_open_intent(&p, &id, &id.to_string())?;
             let (current, found) = ready(&p, &id, now_i)?;
             let head = found.journal.map(|j| j.head).ok_or_else(|| {
-                NbmError::new(
-                    ErrorCode::Internal,
-                    None,
+                NbmError::internal(
                     "The realm journal could not be read.",
                     "Check the realm with health; restore it if its journal is damaged.",
                 )

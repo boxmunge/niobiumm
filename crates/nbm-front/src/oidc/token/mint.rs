@@ -5,7 +5,7 @@ use crate::log::{Level, Line};
 use crate::mw::source_share::QueueSource;
 use crate::realm_ctx::RealmCtx;
 use nbm_proto::{SignerClient, SignerRequest, TokenKind};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use serde_json::Value;
 use std::future::Future;
 
@@ -31,9 +31,7 @@ async fn sign(
         .await?;
     match out.get("token").and_then(Value::as_str) {
         Some(t) => Ok(t.to_owned()),
-        None => Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        None => Err(NbmError::internal(
             "the signer answered sign without a token",
             "check that the signer and front images are the same release",
         )),
@@ -62,9 +60,7 @@ pub async fn sign_both(
     // Both calls together end by the request's deadline, not one call timeout each.
     let left = crate::deadline::bounded(crate::http::state::SIGNER_CALL_TIMEOUT.saturating_mul(2));
     tokio::time::timeout(left, both).await.unwrap_or_else(|_| {
-        Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        Err(NbmError::internal(
             "the signer did not sign within the request's time",
             "the signer is slow to answer; check its health and load",
         ))
@@ -115,9 +111,7 @@ where
 /// The error a cleanup is given for tokens signed but never handed to the client.
 #[must_use]
 pub fn not_delivered() -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         "the request stopped waiting before its tokens were handed over",
         "Nothing to do: the grant was undone, and the client may retry.",
     )
@@ -170,9 +164,7 @@ where
 }
 
 fn ended(why: &str) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("the grant task ended without an answer: {why}"),
         "Report this as a bug.",
     )

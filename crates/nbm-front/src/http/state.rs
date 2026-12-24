@@ -14,7 +14,7 @@ use crate::FrontConfig;
 use nbm_proto::{SignerClient, SIGNER_FRONT_CONNECTIONS};
 use nbm_store::Pool;
 use nbm_types::paths::Paths;
-use nbm_types::{Clock, ErrorCode, NbmError};
+use nbm_types::{Clock, NbmError};
 use std::path::PathBuf;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,9 +84,7 @@ impl SignerLink {
         let slot = match tokio::time::timeout(window, SIGNER_SLOT.acquire()).await {
             Ok(Ok(p)) => p,
             Ok(Err(_)) | Err(_) => {
-                return Err(NbmError::new(
-                    ErrorCode::Internal,
-                    None,
+                return Err(NbmError::internal(
                     format!(
                         "all {SIGNER_SLOTS} signer connections stayed busy for {}s",
                         SIGNER_CONNECT_WINDOW.as_secs()
@@ -145,9 +143,7 @@ impl AppState {
     /// names the path), the OS gives no randomness, or the idle-close time is zero.
     pub fn new(cfg: &FrontConfig, logger: Logger) -> Result<AppState, NbmError> {
         let root = std::fs::canonicalize(&cfg.root).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("cannot resolve --root {}: {e}", cfg.root.display()),
                 "Pass an existing directory as --root.",
             )

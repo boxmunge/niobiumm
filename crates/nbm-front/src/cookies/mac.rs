@@ -1,7 +1,7 @@
 //! The in-memory MAC key (spec §2.3): 256 bits from the OS CSPRNG at start-up, never written
 //! anywhere and never leaving the process. A restart drops every value it protected.
 use hmac::{Hmac, KeyInit, Mac};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -28,9 +28,7 @@ impl MacKey {
     pub fn generate() -> Result<MacKey, NbmError> {
         let mut bytes = Zeroizing::new([0u8; 32]);
         getrandom::fill(bytes.as_mut_slice()).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("cannot draw the in-memory MAC key from the OS random source: {e}"),
                 "check that the OS random source is available, then restart front",
             )

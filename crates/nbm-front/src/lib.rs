@@ -41,7 +41,7 @@ pub mod stamp;
 use http::state::AppState;
 use log::{Level, Line, Logger};
 use nbm_proto::{SignerClient, STOP_GRACE};
-use nbm_types::{Clock, ErrorCode, NbmError, SystemClock};
+use nbm_types::{Clock, NbmError, SystemClock};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,7 +101,7 @@ pub fn clock_from_env() -> Result<Arc<dyn Clock + Send + Sync>, NbmError> {
 }
 
 fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 /// Front, started: connected to the signer and bound, not yet serving.

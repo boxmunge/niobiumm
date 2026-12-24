@@ -3,7 +3,7 @@
 use crate::ctx::Ctx;
 use nbm_jws::PublicJwk;
 use nbm_proto::SignerRequest;
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use tokio::sync::{mpsc, oneshot};
 
 /// Makes one new key for the realm.
@@ -19,9 +19,7 @@ pub(crate) async fn generate_key(ctx: &Ctx, realm_id: RealmId) -> Result<PublicJ
         .cloned()
         .and_then(|v| serde_json::from_value(v).ok())
         .ok_or_else(|| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 "The signer's key.generate reply has no valid public_jwk.",
                 "Check the signer and admin are the same version.",
             )
@@ -46,9 +44,7 @@ pub(crate) async fn key_list(
                 .collect()
         })
         .ok_or_else(|| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 "The signer's key.list reply is malformed.",
                 "Check the signer and admin are the same version.",
             )
@@ -67,9 +63,7 @@ impl Bridge {
     /// The signer's refusal, or `internal` when the async side has gone.
     pub(crate) fn run(&self, reqs: Vec<SignerRequest>) -> Result<(), NbmError> {
         let gone = || {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 "The signer step could not be run: admin's request task has ended.",
                 "Restart admin to finish the operation.",
             )

@@ -1,5 +1,5 @@
 //! RFC 3339 UTC, second precision, `Z` suffix (contract §1 `time`).
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 /// 9999-12-31T23:59:59Z: the last second the contract's four-digit year can print.
 const MAX_SECS: i64 = 253_402_300_799;
@@ -9,9 +9,7 @@ const MAX_SECS: i64 = 253_402_300_799;
 #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)] // bounded by MAX_SECS
 pub fn rfc3339(secs: i64) -> Result<String, NbmError> {
     if !(0..=MAX_SECS).contains(&secs) {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        return Err(NbmError::internal(
             format!("A stored time ({secs}) is outside the years 1970 to 9999."),
             "Restore the realm from a snapshot; its data is damaged.",
         ));

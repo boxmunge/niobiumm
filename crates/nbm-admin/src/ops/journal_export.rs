@@ -145,9 +145,7 @@ pub async fn journal_export(ctx: &Ctx, req: &Request) -> Result<Value, NbmError>
     }
     // A realm in the realm table whose journal file is missing.
     for (id, flush) in flushed {
-        let e = NbmError::new(
-            ErrorCode::Internal,
-            None,
+        let e = NbmError::internal(
             format!("Realm {id} has no journal file."),
             "Restore the realm's journal from the newest off-box copy.",
         );
@@ -161,9 +159,7 @@ pub async fn journal_export(ctx: &Ctx, req: &Request) -> Result<Value, NbmError>
 fn realm_journals(ctx: &Ctx) -> Result<Vec<RealmId>, NbmError> {
     let dir = ctx.paths.journal_dir();
     let fail = |e: std::io::Error| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("cannot list {}: {e}", dir.display()),
             "Check the journal directory's permissions, then retry.",
         )

@@ -8,7 +8,7 @@ use crate::realm_ctx::RealmCtx;
 use axum::http::StatusCode;
 use axum::response::Response;
 use nbm_store::RealmSettings;
-use nbm_types::{ErrorCode, NbmError, RealmSlug};
+use nbm_types::{NbmError, RealmSlug};
 use webauthn_rs::prelude::{CreationChallengeResponse, Url, WebauthnError};
 use webauthn_rs::{Webauthn, WebauthnBuilder};
 use webauthn_rs_proto::ResidentKeyRequirement;
@@ -17,12 +17,7 @@ use webauthn_rs_proto::ResidentKeyRequirement;
 const CEREMONY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 pub(crate) fn internal(message: String) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        message,
-        "check the realm's auth host and display name",
-    )
+    NbmError::internal(message, "check the realm's auth host and display name")
 }
 
 /// A stored value that doesn't parse.

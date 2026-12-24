@@ -3,7 +3,7 @@ use super::css::brand_css;
 use super::ctx::PageCtx;
 use super::msg::Msg;
 use super::tpl::{render_template, template, Fragment, Slot, Template};
-use nbm_types::{Brand, ErrorCode, NbmError};
+use nbm_types::{Brand, NbmError};
 
 const MARK_LOGO: Template = template!("mark_logo");
 const MARK_NAME: Template = template!("mark_name");
@@ -92,10 +92,5 @@ pub(super) fn has_images(brand: &Brand) -> bool {
 }
 
 pub(super) fn internal(message: String) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        message,
-        "fix the page or the context it was given",
-    )
+    NbmError::internal(message, "fix the page or the context it was given")
 }

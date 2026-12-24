@@ -6,7 +6,7 @@
 //! operation. Recovery lists only `*.intent`, so the record is never read while aside.
 use crate::paths::Paths;
 use nbm_journal::{witness_intent_path, RealmEntry};
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -16,9 +16,7 @@ pub(crate) fn path(paths: &Paths, id: &RealmId) -> PathBuf {
 }
 
 fn fail(from: &Path, to: &Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{} -> {}: {e}", from.display(), to.display()),
         "Check the witness directory permissions; nothing was tombstoned.",
     )
@@ -44,9 +42,7 @@ pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
         // as recovery would undo it, and a record it set aside stays aside for this one.
         let open = witness_intent_path(&paths.witness_dir(), id);
         nbm_journal::remove_intent(&paths.witness_dir(), id).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("{}: {e}", open.display()),
                 "Check the witness directory permissions; nothing was tombstoned.",
             )

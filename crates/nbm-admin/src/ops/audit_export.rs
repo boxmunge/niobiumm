@@ -41,9 +41,7 @@ fn line(r: &StoredAudit) -> Result<Value, NbmError> {
 }
 
 fn io(path: &std::path::Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("cannot write {}: {e}", path.display()),
         "Check the export directory is mounted and writable by admin.",
     )

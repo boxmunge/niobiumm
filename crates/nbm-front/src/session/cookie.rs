@@ -5,7 +5,7 @@ use crate::cookies;
 use axum::http::{HeaderMap, HeaderValue};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use nbm_types::{ErrorCode, NbmError, RealmSlug};
+use nbm_types::{NbmError, RealmSlug};
 use sha2::{Digest, Sha256};
 
 /// The pre-auth cookie every invite and sign-in ceremony binds to.
@@ -30,9 +30,7 @@ pub fn session_name(slug: &RealmSlug) -> String {
 pub fn new_secret() -> Result<String, NbmError> {
     let mut b = [0u8; 32];
     getrandom::fill(&mut b).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("the OS gave no randomness: {e}"),
             "Check the host's random source.",
         )

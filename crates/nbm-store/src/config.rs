@@ -180,9 +180,7 @@ impl RealmConfig {
             }
         }
         serde_json::from_value(v).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("the journal's configuration doesn't parse: {e}"),
                 "Report this as a bug.",
             )
@@ -192,9 +190,7 @@ impl RealmConfig {
 
 fn canonical_value<T: Serialize>(t: &T) -> Result<Value, NbmError> {
     serde_json::to_value(t).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("The configuration could not be serialised: {e}"),
             "Report this as a bug.",
         )

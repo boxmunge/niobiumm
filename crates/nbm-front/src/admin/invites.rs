@@ -20,7 +20,7 @@ use nbm_store::member_admin;
 use nbm_store::member_pages::{self, ADMIN_PAGE_CREATOR};
 use nbm_store::members::{insert_invite, NewInvite};
 use nbm_store::StoreError;
-use nbm_types::{text_rule, ErrorCode, InviteId, NbmError, RoleName};
+use nbm_types::{text_rule, InviteId, NbmError, RoleName};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -92,9 +92,7 @@ impl Form for RevokeReq {
 }
 
 fn out_of_range(secs: i64) -> StoreError {
-    StoreError::Refused(NbmError::new(
-        ErrorCode::Internal,
-        None,
+    StoreError::Refused(NbmError::internal(
         format!("An invite's expiry ({secs}) is outside the years 1970 to 9999."),
         "Correct the system clock, then retry.",
     ))

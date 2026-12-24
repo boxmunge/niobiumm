@@ -1,7 +1,7 @@
 //! Key facts read from a realm configuration (spec §2.6: keys rotate once the active key is
 //! 90 days old).
 use nbm_store::{KeyState, RealmConfig};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 pub const ROTATE_AFTER_SECS: u64 = 90 * 86_400;
 /// A next key is published this long before it may become active, and a retiring key stays
@@ -26,9 +26,7 @@ pub struct KeyInfo {
 }
 
 fn damaged(what: &str) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("The realm configuration has {what}."),
         "Restore the realm from a snapshot; its configuration is damaged.",
     )

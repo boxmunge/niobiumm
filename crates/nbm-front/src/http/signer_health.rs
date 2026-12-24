@@ -4,7 +4,7 @@
 use crate::http::state::{AppState, SignerLink};
 use crate::log::{Level, Line, Logger};
 use nbm_proto::{SignerClient, SignerRequest};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,9 +69,7 @@ impl SignerHealth {
     /// The time since start does not fit the counter; the verdict is left as it was.
     fn mark_up(&self) -> Result<(), NbmError> {
         let ms = u64::try_from(self.0.base.elapsed().as_millis()).map_err(|_| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 "the time since start exceeds the signer-health counter",
                 "restart front",
             )

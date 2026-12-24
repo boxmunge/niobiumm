@@ -10,7 +10,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use nbm_types::{ClientId, ErrorCode, Host, NbmError, RouteId};
+use nbm_types::{ClientId, Host, NbmError, RouteId};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -94,7 +94,7 @@ pub fn return_path(raw: Option<&str>) -> String {
 }
 
 fn internal(message: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 /// Seals a fresh gate transaction for `host` and answers `302` to the realm's `/authorize`

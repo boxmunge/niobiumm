@@ -15,7 +15,7 @@ pub use crate::rate_volume::{
 use crate::realm_ctx::RealmCtx;
 use nbm_store::limits::Effective;
 use nbm_store::StoreError;
-use nbm_types::{ClientId, ErrorCode, NbmError, UserId};
+use nbm_types::{ClientId, NbmError, UserId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -144,9 +144,7 @@ pub fn throttled_by(realm: &RealmCtx, setting: Option<&'static str>) {
 }
 
 fn wrong_key(bucket: FailureBucket) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!(
             "failure bucket {} was given the wrong kind of key",
             bucket.label()

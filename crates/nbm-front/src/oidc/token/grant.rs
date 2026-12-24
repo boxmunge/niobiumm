@@ -20,7 +20,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nbm_store::families::{self, NewFamily};
 use nbm_store::{codes, members, sessions, StoreError};
-use nbm_types::{ClientId, ErrorCode, NbmError, RoleName, Ulid};
+use nbm_types::{ClientId, NbmError, RoleName, Ulid};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -36,7 +36,7 @@ fn invalid_grant() -> Response {
 }
 
 pub(super) fn broken(message: String) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 fn b64url(b: u8) -> bool {

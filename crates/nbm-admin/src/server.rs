@@ -62,9 +62,7 @@ fn clear_socket_path(path: &std::path::Path) -> Result<(), NbmError> {
         Ok(m) if m.file_type().is_socket() => {
             std::fs::remove_file(path).map_err(|e| io_fail("cannot remove stale socket", path, &e))
         }
-        Ok(_) => Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        Ok(_) => Err(NbmError::internal(
             format!("{} exists and is not a socket", path.display()),
             "Remove or move that file; admin will not overwrite it.",
         )),
@@ -85,10 +83,7 @@ fn check_marker_dir(dir: &std::path::Path, m: &std::fs::Metadata) -> Result<(), 
     if mode == 0o2770 && group_ok {
         return Ok(());
     }
-    Err(NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!(
+    Err(NbmError::internal(format!(
             "{} has mode {mode:o} and group {}; it must be mode 2770 in group {SHARED_GID}",
             dir.display(),
             m.gid()
@@ -111,9 +106,7 @@ fn ensure_outbox_pending(paths: &Paths) -> Result<(), NbmError> {
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() => return check_marker_dir(&dir, &m),
         Ok(_) => {
-            return Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
+            return Err(NbmError::internal(
                 format!("{} exists and is not a directory", dir.display()),
                 "Remove or move that file; admin creates the marker directory there.",
             ))
@@ -143,10 +136,7 @@ fn ensure_stores_dir(paths: &Paths) -> Result<(), NbmError> {
                 .map_err(|e| io_fail("cannot chmod", &dir, &e))?,
             Ok(None) => create_shared_dir(&dir, 0o3770)?,
             Err(e) => {
-                return Err(NbmError::new(
-                    ErrorCode::Internal,
-                    None,
-                    format!("{e}"),
+                return Err(NbmError::internal(format!("{e}"),
                     "Give that path back to admin as a directory (owner 64103, group 64100, mode 3770), then start admin again.",
                 ))
             }
@@ -196,9 +186,7 @@ impl Server {
         Self::bind_unless(cfg, std::future::pending())
             .await?
             .ok_or_else(|| {
-                NbmError::new(
-                    ErrorCode::Internal,
-                    None,
+                NbmError::internal(
                     "admin start-up stopped with no stop requested",
                     "report this as a bug",
                 )
@@ -403,9 +391,7 @@ impl Server {
     async fn accept_loop(&self) -> Result<(), NbmError> {
         loop {
             let (stream, _) = self.listener.accept().await.map_err(|e| {
-                NbmError::new(
-                    ErrorCode::Internal,
-                    None,
+                NbmError::internal(
                     format!("accepting on the admin socket failed: {e}"),
                     "Restart admin.",
                 )
@@ -422,10 +408,7 @@ async fn final_flush(ctx: &Ctx) -> Result<(), NbmError> {
         return Ok(());
     }
     let names: Vec<String> = missed.iter().map(|(id, _)| id.to_string()).collect();
-    Err(NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!(
+    Err(NbmError::internal(format!(
             "The final journal flush did not complete for {}; their staged events may be unjournaled.",
             names.join(", ")
         ),
@@ -503,9 +486,7 @@ async fn connection(ctx: Arc<Ctx>, stream: UnixStream, idle: Duration) {
         })
         .await;
         let body = reply.unwrap_or_else(|e| {
-            let err = NbmError::new(
-                ErrorCode::Internal,
-                None,
+            let err = NbmError::internal(
                 format!("The operation failed unexpectedly ({e}); nothing was changed."),
                 "Report this as a bug.",
             );

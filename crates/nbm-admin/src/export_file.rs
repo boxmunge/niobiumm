@@ -34,9 +34,7 @@ pub(crate) fn stage(dir: &Path, name: &str) -> Staged {
 }
 
 fn io_err(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{what} {}: {e}", path.display()),
         "Check the export directory is mounted and writable by admin.",
     )

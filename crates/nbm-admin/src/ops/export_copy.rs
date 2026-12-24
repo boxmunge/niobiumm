@@ -43,7 +43,7 @@ pub(super) struct Made {
 }
 
 fn internal(what: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, what, "")
+    NbmError::internal(what, "")
 }
 
 #[cfg(feature = "test-hooks")]

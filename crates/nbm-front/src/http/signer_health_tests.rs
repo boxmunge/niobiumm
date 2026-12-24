@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 use super::*;
 use crate::log::Logger;
+use nbm_types::ErrorCode;
 use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

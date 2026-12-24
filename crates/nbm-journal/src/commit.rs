@@ -92,7 +92,7 @@ pub type EffectLines<'a> =
     dyn Fn(&Transaction) -> Result<Vec<(Event, Value, Value)>, StoreError> + 'a;
 
 fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 fn io_failed(path: &Path, e: &std::io::Error) -> NbmError {

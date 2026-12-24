@@ -8,7 +8,7 @@ use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
 use nbm_jws::PublicJwk;
 use nbm_store::{KeyEntry, KeyState, RealmConfig};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -128,12 +128,7 @@ pub async fn keys_rotate(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     let done = key_change::run(ctx, held.id, &who, &req.args, change)
         .await?
         .ok_or_else(|| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
-                "The rotation was not carried out.",
-                "Report this as a bug.",
-            )
+            NbmError::internal("The rotation was not carried out.", "Report this as a bug.")
         })?;
     Ok(json!({
         "active_kid": done.new_active,

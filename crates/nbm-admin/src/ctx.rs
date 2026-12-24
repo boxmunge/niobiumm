@@ -141,9 +141,7 @@ fn refuse_unless_pristine(paths: &Paths) -> Result<(), NbmError> {
     ];
     for (dir, ext) in checks {
         if let Some(found) = first_entry(&dir, ext)? {
-            return Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
+            return Err(NbmError::internal(
                 format!(
                     "{} is missing, but realm state exists ({}).",
                     paths.instance_journal().display(),
@@ -162,9 +160,7 @@ fn first_entry(
     ext: Option<&str>,
 ) -> Result<Option<std::path::PathBuf>, NbmError> {
     let fail = |e: std::io::Error| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("cannot read {}: {e}", dir.display()),
             "Check the directory's permissions, then start admin again.",
         )

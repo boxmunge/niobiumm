@@ -37,14 +37,7 @@ pub(crate) fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
 }
 
 pub(crate) fn cstring(s: String) -> Result<CString, NbmError> {
-    CString::new(s).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
-            e.to_string(),
-            "report this as a bug",
-        )
-    })
+    CString::new(s).map_err(|e| NbmError::internal(e.to_string(), "report this as a bug"))
 }
 
 /// Whether `name` is a private work directory, or a conversion copy an earlier version left
@@ -286,9 +279,7 @@ pub(crate) fn check_fresh(f: &File, copy: &Path) -> Result<(u64, u64), NbmError>
     let me = rustix::process::geteuid().as_raw();
     let mode = m.mode() & 0o7777;
     if !m.file_type().is_file() || m.uid() != me || mode != 0o600 || m.nlink() != 1 {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        return Err(NbmError::internal(
             format!(
                 "{} is not the new file admin created (owner {}, mode {mode:o}, links {})",
                 copy.display(),
@@ -308,9 +299,7 @@ pub(crate) fn prepare_copy(f: &File, copy: &Path, gid: u32) -> Result<(), NbmErr
     let mut header = [0u8; 20];
     f.read_exact_at(&mut header, 0).map_err(fail)?;
     if header.get(18..20) != Some(&[2u8, 2][..]) {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        return Err(NbmError::internal(
             format!("{} is not in WAL mode after the switch", copy.display()),
             "Run restore.finalise again; if it repeats, report it.",
         ));

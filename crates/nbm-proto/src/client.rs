@@ -2,7 +2,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
@@ -83,7 +83,7 @@ fn io(e: std::io::Error) -> NbmError {
 }
 
 fn proto_err(message: impl Into<String>, fix: impl Into<String>) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 /// Writes one request line. Only a first write that fails is `Undelivered`: it took no byte

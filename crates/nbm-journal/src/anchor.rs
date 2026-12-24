@@ -7,7 +7,7 @@ use crate::file::{JournalFile, JOURNAL_MODE};
 use crate::history::{is_superseded_name, superseded_name};
 use crate::line::{hex_sha, Event, JournalLine, Origin, ZERO_HASH};
 use nbm_store::Head;
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -36,7 +36,7 @@ impl Anchor {
         at: i64,
         actor: Value,
     ) -> Result<Anchor, NbmError> {
-        let fail = |m: &str| NbmError::new(ErrorCode::Internal, None, m, "Report this as a bug.");
+        let fail = |m: &str| NbmError::internal(m, "Report this as a bug.");
         let superseded = old.map(|_| superseded_name(realm_id, stamp));
         if superseded
             .as_ref()

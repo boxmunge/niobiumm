@@ -143,7 +143,7 @@ struct Callback<'a> {
 }
 
 fn internal(message: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 impl Callback<'_> {

@@ -7,7 +7,7 @@ use base64::Engine;
 use nbm_journal::{Event, History, JournalLine, Origin};
 use nbm_store::restore::{self, Effect};
 use nbm_store::Head;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,7 +46,7 @@ pub(crate) struct Replayed {
 
 fn bad(seq: u64, what: &str) -> NbmError {
     let m = format!("journal entry {seq} can't be replayed: {what}");
-    NbmError::new(ErrorCode::Internal, None, m, "Report this as a bug.")
+    NbmError::internal(m, "Report this as a bug.")
 }
 
 /// The `key` of each entry of `config[list]` of this `kind` (any when `None`); none when

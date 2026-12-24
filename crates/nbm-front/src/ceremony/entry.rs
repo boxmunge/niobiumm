@@ -9,7 +9,7 @@ use crate::session::cookie;
 use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 /// The cookie value and tokens a ceremony page embeds.
 pub struct Entry {
@@ -54,9 +54,7 @@ impl Entry {
             ))
         });
         let (Ok(pre), Some((start, finish))) = (pre, tokens) else {
-            let e = NbmError::new(
-                ErrorCode::Internal,
-                None,
+            let e = NbmError::internal(
                 "the page could not mint its cookie or tokens",
                 "Check the host's random source.",
             );

@@ -194,10 +194,7 @@ pub(crate) fn rebuild(
 
 fn write(paths: &Paths, reg: &Registry) -> Result<(), NbmError> {
     nbm_store::write_registry(&paths.config_dir(), reg).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
-            format!("{}/registry.json: {e}", paths.config_dir().display()),
+        NbmError::internal(format!("{}/registry.json: {e}", paths.config_dir().display()),
             "Check the config directory permissions and disk space; admin rebuilds the registry on its next apply.",
         )
     })

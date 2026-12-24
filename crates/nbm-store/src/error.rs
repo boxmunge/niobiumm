@@ -86,9 +86,7 @@ impl From<StoreError> for NbmError {
     fn from(e: StoreError) -> Self {
         let msg = e.to_string();
         if crate::heap::is_nomem(&e) {
-            return NbmError::new(
-                ErrorCode::Internal,
-                None,
+            return NbmError::internal(
                 format!("{msg}: the store reached its memory limit"),
                 "Retry; if it repeats, report it with the operation that failed.",
             );
@@ -112,22 +110,16 @@ impl From<StoreError> for NbmError {
                 msg,
                 "Upgrade the identity service, or restore a snapshot taken by this version.",
             ),
-            StoreError::SymlinkedPath(_) => NbmError::new(
-                ErrorCode::Internal,
-                None,
+            StoreError::SymlinkedPath(_) => NbmError::internal(
                 msg,
                 "Pass a canonical --root (resolve symbolic links once at start-up).",
             ),
-            StoreError::Migration(_) => NbmError::new(
-                ErrorCode::Internal,
-                None,
+            StoreError::Migration(_) => NbmError::internal(
                 msg,
                 "Report this: the store stays at its previous schema; check the health warning.",
             ),
             StoreError::Witness(w) => w.into(),
-            StoreError::Io { .. } | StoreError::Sqlite { .. } => NbmError::new(
-                ErrorCode::Internal,
-                None,
+            StoreError::Io { .. } | StoreError::Sqlite { .. } => NbmError::internal(
                 msg,
                 "Check the data directory permissions and disk space, then retry.",
             ),

@@ -5,7 +5,7 @@
 use crate::paths::Paths;
 use crate::to_wal::{stores_dir, WorkDir};
 use nbm_store::{create_store, StoreError};
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use std::ffi::CString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -26,14 +26,8 @@ fn io_fail(what: &str, path: &Path, e: &std::io::Error) -> NbmError {
 pub fn create(paths: &Paths, id: &RealmId, data_generation: [u8; 32]) -> Result<(), NbmError> {
     let store = paths.store(id);
     let stores = stores_dir(paths, &|e: StoreError| e.into())?;
-    let name = CString::new(format!("{id}.sqlite")).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
-            e.to_string(),
-            "report this as a bug",
-        )
-    })?;
+    let name = CString::new(format!("{id}.sqlite"))
+        .map_err(|e| NbmError::internal(e.to_string(), "report this as a bug"))?;
     if stores
         .contains(&name)
         .map_err(|e| io_fail("cannot read", stores.path(), &e))?

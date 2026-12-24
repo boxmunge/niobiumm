@@ -11,7 +11,7 @@ use crate::session::cookie;
 use axum::http::header::SET_COOKIE;
 use axum::http::HeaderMap;
 use axum::response::Response;
-use nbm_types::{ClientId, ErrorCode, NbmError, RedirectUri};
+use nbm_types::{ClientId, NbmError, RedirectUri};
 
 use super::ROUTE;
 
@@ -45,7 +45,7 @@ fn origin_of(uri: &RedirectUri) -> Result<Origin, NbmError> {
 }
 
 fn internal(message: String) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 /// The confirmation page. A browser with no session cookie gets its pre cookie (reused or

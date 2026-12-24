@@ -20,7 +20,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::Router;
 use nbm_store::members;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 const ROUTE: &str = "/r/{realm}/enrolment";
 const CANCEL_ROUTE: &str = "/r/{realm}/enrolment/cancel";
@@ -137,7 +137,7 @@ async fn signed_in(
 }
 
 fn internal(message: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 /// The transaction id a cancel form posts (`txn=`), urlencoded; `None` unless exactly one.

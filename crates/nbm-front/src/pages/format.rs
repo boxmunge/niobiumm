@@ -1,7 +1,7 @@
 //! Locale formatting for page text: dates and counts, built from catalogue messages.
 use super::msg::Msg;
 use crate::log::civil;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 const MONTHS: [Msg; 12] = [
     Msg::FormatMonth01,
@@ -25,9 +25,7 @@ const MONTHS: [Msg; 12] = [
 /// `internal` when `secs` is outside the years 1970 to 9999.
 pub fn date(secs: i64) -> Result<String, NbmError> {
     let out_of_range = || {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("{secs} is outside the years 1970 to 9999"),
             "report this as a bug",
         )

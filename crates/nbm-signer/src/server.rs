@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use nbm_jws::sign_compact;
 use nbm_proto::{SignerCode, SignerRequest, SignerResponse, IDLE_CLOSE, STOP_GRACE};
-use nbm_types::{canonical_json, Clock, ErrorCode, NbmError};
+use nbm_types::{canonical_json, Clock, NbmError};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -83,9 +83,7 @@ fn clear_socket_path(path: &Path) -> Result<(), NbmError> {
         Ok(m) if m.file_type().is_socket() => {
             fs::remove_file(path).map_err(|e| io_fail("cannot remove stale socket", path, &e))
         }
-        Ok(_) => Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        Ok(_) => Err(NbmError::internal(
             format!("{} exists and is not a socket", path.display()),
             "remove or move that file; the signer will not overwrite it",
         )),
@@ -145,10 +143,7 @@ impl Server {
                 clock.now(),
             )
             .map_err(|e| {
-                NbmError::new(
-                    ErrorCode::Internal,
-                    None,
-                    format!("cannot open the signer audit: {e}"),
+                NbmError::internal(format!("cannot open the signer audit: {e}"),
                     "Check that this path is a regular file the signer can read and write, on the keys volume, then start the signer again.",
                 )
             })?,

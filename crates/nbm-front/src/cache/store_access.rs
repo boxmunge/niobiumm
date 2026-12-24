@@ -69,9 +69,7 @@ impl RealmStore {
                 let opened = inner.refresh(&id, &slot, &mut conn)?;
                 match (opened, conn.as_mut()) {
                     (Opened::Ready { .. }, Some(s)) => Ok(op(s)),
-                    (Opened::Ready { .. }, None) => Err(NbmError::new(
-                        ErrorCode::Internal,
-                        None,
+                    (Opened::Ready { .. }, None) => Err(NbmError::internal(
                         format!("realm {id} is ready but its store connection is missing"),
                         "Report this as a bug.",
                     )),

@@ -140,9 +140,7 @@ struct Update {
 /// Admin's clock as unsigned seconds; a clock before 1970 is refused, never guessed.
 pub(crate) fn unsigned_now(now: i64) -> Result<u64, NbmError> {
     u64::try_from(now).map_err(|_| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("Admin's clock reads {now}, before 1970; nothing was changed."),
             "Fix the host clock, then retry.",
         )

@@ -4,7 +4,7 @@
 //! cannot drift apart.
 use crate::meta::Head;
 use nbm_types::fsutil::atomic_write;
-use nbm_types::{canonical_json, ErrorCode, NbmError, RealmId};
+use nbm_types::{canonical_json, NbmError, RealmId};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,7 +48,7 @@ impl From<WitnessError> for NbmError {
                 "The witness file is malformed; restore the realm and run restore.finalise."
             }
         };
-        NbmError::new(ErrorCode::Internal, None, msg, fix)
+        NbmError::internal(msg, fix)
     }
 }
 

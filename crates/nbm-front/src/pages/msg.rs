@@ -2,7 +2,7 @@
 //!
 //! Every string here is PLAIN TEXT, never HTML; escaping happens exactly once, in `tpl`, where
 //! text is inserted into a page.
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
@@ -68,7 +68,7 @@ impl Msg {
     }
 
     fn error(self, message: String) -> NbmError {
-        NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+        NbmError::internal(message, "report this as a bug")
     }
 }
 

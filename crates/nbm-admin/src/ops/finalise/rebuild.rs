@@ -3,7 +3,7 @@
 use crate::ops::apply::plan::{gate_callbacks, skeleton_for};
 use nbm_journal::RealmEntry;
 use nbm_store::{ClientKind, RealmConfig};
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use serde_json::Value;
 
 /// The last `realm.applied` view with every app secret invalidated and the gate callbacks
@@ -18,7 +18,7 @@ pub(crate) fn rebuild(
     realm_id: RealmId,
     revision: u64,
 ) -> Result<RealmConfig, NbmError> {
-    let bad = |m: String| NbmError::new(ErrorCode::Internal, None, m, "Report this as a bug.");
+    let bad = |m: String| NbmError::internal(m, "Report this as a bug.");
     let mut cfg = match final_config {
         None => {
             let created = u64::try_from(entry.created_at)

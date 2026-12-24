@@ -446,9 +446,7 @@ pub async fn staged_write<T: Send + 'static>(
     events: Vec<Staged>,
 ) -> Result<T, NbmError> {
     if events.is_empty() {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        return Err(NbmError::internal(
             "staged_write was called with no events",
             "use RealmStore::write for a change that journals nothing",
         ));
@@ -601,12 +599,7 @@ where
 }
 
 fn internal(what: &str) -> StoreError {
-    StoreError::Refused(NbmError::new(
-        ErrorCode::Internal,
-        None,
-        what.to_owned(),
-        "report this as a bug",
-    ))
+    StoreError::Refused(NbmError::internal(what.to_owned(), "report this as a bug"))
 }
 
 #[cfg(test)]

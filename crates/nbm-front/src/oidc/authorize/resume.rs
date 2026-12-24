@@ -22,7 +22,7 @@ use axum::response::Response;
 use axum::routing::get;
 use axum::Router;
 use nbm_store::enrolments;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 const ROUTE: &str = "/r/{realm}/authorize/continue";
 
@@ -142,7 +142,7 @@ pub(crate) fn clearing(realm: &RealmCtx, mut resp: Response) -> Response {
 }
 
 fn internal(message: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 /// The route's path is `crate::ceremony::AUTHZ_CONTINUE` under the realm.

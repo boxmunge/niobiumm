@@ -91,10 +91,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                 "admin: the tombstone line of {id} was written but not synced ({}); restart admin to settle it",
                 e.message
             );
-            return Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
-                format!(
+            return Err(NbmError::internal(format!(
                     "The tombstone of the realm was written to the instance journal, but the write could not be synced: {}",
                     e.message
                 ),
@@ -132,10 +129,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         .call(SignerRequest::RealmDrop { realm_id: id })
         .await
         .map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
-                format!(
+            NbmError::internal(format!(
                     "The realm was tombstoned and is no longer served, but the signer could not drop its keys: {}",
                     e.message
                 ),
@@ -152,9 +146,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         .run(move || remove_intent(&p.witness_dir(), &id))
         .await
         .map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!(
                     "The realm was tombstoned, but its intent record could not be removed: {e}"
                 ),
@@ -233,9 +225,7 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
         note(e);
     }
     first_error.map_or(Ok(()), |e| {
-        Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        Err(NbmError::internal(
             format!(
                 "The realm was tombstoned, but its clean-up was incomplete: {}",
                 e.message
@@ -246,9 +236,7 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
 }
 
 fn failed(path: &std::path::Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{}: {e}", path.display()),
         "Check the directory permissions.",
     )

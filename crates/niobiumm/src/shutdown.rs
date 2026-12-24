@@ -1,5 +1,5 @@
 //! The one stop signal every role serves until: SIGTERM (`docker stop`) or SIGINT.
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use std::future::Future;
 use tokio::signal::unix::{signal, SignalKind};
 
@@ -11,9 +11,7 @@ use tokio::signal::unix::{signal, SignalKind};
 pub fn on_signal(role: &str) -> Result<impl Future<Output = ()> + Send + 'static, NbmError> {
     let hook = |kind| {
         signal(kind).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("cannot listen for shutdown signals: {e}"),
                 format!("Restart {role}."),
             )

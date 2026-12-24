@@ -3,7 +3,7 @@
 //! under the limit SQLite fails that statement with `SQLITE_NOMEM`, which maps to a clean
 //! `internal` error, instead of the container being killed at its memory limit.
 use crate::StoreError;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use rusqlite::Connection;
 
 /// Sets SQLite's hard heap limit for this whole process to `bytes`. The limit can only be
@@ -29,9 +29,7 @@ pub fn cap_heap(bytes: u64) -> Result<(), NbmError> {
 }
 
 fn refused(bytes: u64, why: &str) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("cannot set the SQLite heap limit to {bytes} bytes: {why}"),
         "Report this as a bug.",
     )

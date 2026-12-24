@@ -20,7 +20,7 @@ use axum::Router;
 use nbm_store::ceremonies;
 use nbm_store::enrolments::{self, LiveEnrolment};
 use nbm_store::{ClientKind, RealmConfig, RoleState};
-use nbm_types::{ClientId, ErrorCode, InviteId, NbmError, RedirectUri, RoleName};
+use nbm_types::{ClientId, InviteId, NbmError, RedirectUri, RoleName};
 use sha2::{Digest, Sha256};
 
 /// The enrolment page's path under `/r/{realm}/`.
@@ -181,9 +181,7 @@ pub fn bound(
         return Ok(None);
     };
     let pending = Pending::from_data(&open.data).ok_or_else(|| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             "a sealed authorization transaction does not parse",
             "report this as a bug",
         )

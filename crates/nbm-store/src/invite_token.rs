@@ -3,7 +3,7 @@
 //! ids. Only a token's SHA-256 is stored.
 //! Shared by the admin socket and `front`'s admin pages.
 use base64::Engine;
-use nbm_types::{Drawn, ErrorCode, InviteId, NbmError};
+use nbm_types::{Drawn, InviteId, NbmError};
 use sha2::{Digest, Sha256};
 
 /// An invite's lifetime when the request names none, in seconds (3 days).
@@ -20,9 +20,7 @@ pub const INVITE_TTL_MAX: i64 = 1_209_600;
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], NbmError> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!(
                 "The operating system could not provide random bytes ({e}); nothing was changed."
             ),

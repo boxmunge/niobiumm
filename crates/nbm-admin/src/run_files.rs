@@ -8,7 +8,7 @@
 //! else is refused with an error naming it, which callers treat as a file that can't be read
 //! or written: the start-up work runs on, charging no realm.
 use crate::server::io_fail;
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use rustix::fs::{self as rfs, Mode, OFlags};
 use rustix::io::Errno;
 use std::io::{Read, Write};
@@ -21,10 +21,7 @@ const MAX_LEN: u64 = 1 << 20;
 const OWNER_RW: Mode = Mode::RUSR.union(Mode::WUSR);
 
 fn refused(path: &Path, why: &str) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!("{} {why}, so admin does not use it", path.display()),
+    NbmError::internal(format!("{} {why}, so admin does not use it", path.display()),
         "Remove it; admin's run directory and the files in it belong to admin's user (64103 in the deployment), with the directory 0700.",
     )
 }

@@ -11,7 +11,7 @@ use crate::timefmt::rfc3339;
 use nbm_store::audit::append;
 use nbm_store::members::{insert_invite, NewInvite};
 use nbm_store::{RealmConfig, RoleState};
-use nbm_types::{pointer_push, text_rule, ErrorCode, NbmError, RealmSlug, RoleName};
+use nbm_types::{pointer_push, text_rule, NbmError, RealmSlug, RoleName};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -85,9 +85,7 @@ pub async fn invite_create(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> 
             let (token, token_hash) = InviteToken::generate()?;
             let invite_id = new_invite_id()?;
             let expires_at = now.checked_add(ttl).ok_or_else(|| {
-                NbmError::new(
-                    ErrorCode::Internal,
-                    None,
+                NbmError::internal(
                     "The invite's expiry time overflows.",
                     "Correct the system clock, then retry.",
                 )

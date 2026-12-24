@@ -24,7 +24,7 @@ use base64::Engine as _;
 use nbm_store::audit::{self, AuditEntry};
 use nbm_store::ceremonies::{self, Caps, CeremonyKind, Inserted, NewCeremony, Taken, TakenRow};
 use nbm_store::{credentials, StoreError};
-use nbm_types::{ErrorCode, InviteId, NbmError, Ulid, UserId};
+use nbm_types::{InviteId, NbmError, Ulid, UserId};
 use rusqlite::Transaction;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -36,9 +36,7 @@ use sha2::{Digest, Sha256};
 pub fn random_bytes<const N: usize>() -> Result<[u8; N], NbmError> {
     let mut b = [0u8; N];
     getrandom::fill(&mut b).map_err(|e| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             format!("the OS gave no randomness: {e}"),
             "Check the host's random source.",
         )

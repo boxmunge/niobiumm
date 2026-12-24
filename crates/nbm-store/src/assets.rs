@@ -151,9 +151,7 @@ pub fn remove_all(dir: &Path, realm_id: &RealmId) -> Result<(), NbmError> {
 }
 
 fn io_err(p: &Path, e: &io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{}: {e}", p.display()),
         "Check the config directory permissions and disk space, then retry.",
     )
@@ -202,9 +200,7 @@ pub fn put(dir: &Path, realm_id: &RealmId, bytes: &[u8]) -> Result<PutOutcome, N
     match fs::symlink_metadata(&file) {
         Ok(m) if m.is_file() => return Ok(outcome(false)),
         Ok(_) => {
-            return Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
+            return Err(NbmError::internal(
                 format!("{} exists but is not a regular file", file.display()),
                 "Remove it, then put the image again.",
             ))
@@ -319,9 +315,7 @@ pub fn gc(dir: &Path, realm_id: &RealmId, keep: &BTreeSet<Sha256Hex>) -> GcOutco
         }
     }
     if !problems.is_empty() {
-        out.error = Some(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        out.error = Some(NbmError::internal(
             format!(
                 "{}: {} (removed {} unreferenced image(s) anyway)",
                 rdir.display(),

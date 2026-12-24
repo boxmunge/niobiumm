@@ -218,10 +218,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     // The keys are replaced later, so a signer that is down refuses now, unchanged.
     if let Err(e) = ctx.signer.call(SignerRequest::Ping {}).await {
         eprintln!("admin: restore.finalise of {slug}: the signer: {e}");
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
-            "The signer is not reachable, so restore.finalise can't replace the realm's keys; nothing was changed.",
+        return Err(NbmError::internal("The signer is not reachable, so restore.finalise can't replace the realm's keys; nothing was changed.",
             "Start the signer, then run restore.finalise again.",
         ));
     }

@@ -14,7 +14,7 @@ use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use nbm_store::{credentials, sessions};
-use nbm_types::{ClientId, ErrorCode, NbmError, UserId};
+use nbm_types::{ClientId, NbmError, UserId};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -134,14 +134,7 @@ async fn sign_in(
     let hash = cookie::hash(&value);
     let public_sid = crate::ceremony::engine::random_ulid()?;
     let secs = |v: u64| {
-        i64::try_from(v).map_err(|_| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
-                "a session lifetime overflows",
-                "",
-            )
-        })
+        i64::try_from(v).map_err(|_| NbmError::internal("a session lifetime overflows", ""))
     };
     let (idle, absolute) = (
         secs(realm.config.realm.idle_seconds)?,
@@ -169,9 +162,7 @@ async fn sign_in(
         })
         .await?
         .ok_or_else(|| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 "the autologin user has no passkey row",
                 "seed the user with a credential",
             )

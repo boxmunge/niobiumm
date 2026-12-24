@@ -8,7 +8,7 @@
 //! a gap the operator must accept, rather than reporting a complete journal.
 use crate::paths::Paths;
 use nbm_store::{Store, StoreError};
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use std::path::{Path, PathBuf};
 
 /// The record's path.
@@ -17,9 +17,7 @@ pub(crate) fn record(paths: &Paths, id: &RealmId) -> PathBuf {
 }
 
 fn io(path: &Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{}: {e}", path.display()),
         "Check the witness directory permissions and disk space; admin retries.",
     )

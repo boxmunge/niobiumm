@@ -54,9 +54,7 @@ struct NoteState {
 }
 
 fn stopping_refusal() -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         "admin is stopping; the start-up work ends here and the next start does it again",
         "None needed.",
     )
@@ -479,9 +477,7 @@ pub(crate) async fn test_hold(paths: &Paths, point: &str) {
 #[cfg(feature = "test-hooks")]
 fn test_fail(paths: &Paths) -> Result<(), NbmError> {
     if paths.admin_dir().join("test-fail-start-up").exists() {
-        return Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        return Err(NbmError::internal(
             "test-hooks: start-up work fails while test-fail-start-up exists",
             "Remove test-fail-start-up.",
         ));

@@ -123,12 +123,7 @@ impl Job {
     pub fn within<T>(&self, f: impl FnOnce() -> Result<T, NbmError>) -> Result<T, NbmError> {
         let left = self.left();
         if left.is_zero() {
-            return Err(NbmError::new(
-                ErrorCode::Internal,
-                None,
-                "no time was left",
-                "",
-            ));
+            return Err(NbmError::internal("no time was left", ""));
         }
         nbm_store::within(left, f)
     }
@@ -288,9 +283,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         Some(Flush::NotReady(state)) => Err(refuse_state(state)),
         Some(Flush::Refused) => Err(integrity(slug)),
         Some(Flush::IntentOpen) => Err(intent_conflict(slug)),
-        Some(Flush::Done | Flush::SpaceLow | Flush::SetAside) => Err(NbmError::new(
-            ErrorCode::Internal,
-            None,
+        Some(Flush::Done | Flush::SpaceLow | Flush::SetAside) => Err(NbmError::internal(
             "The flush check reported a flush it does not run.",
             "Report this; nothing was exported.",
         )),

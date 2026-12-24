@@ -164,7 +164,7 @@ impl From<nbm_store::StoreError> for Fail {
 }
 
 pub(crate) fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 /// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is

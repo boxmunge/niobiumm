@@ -4,7 +4,7 @@
 use crate::cookies;
 use crate::session::cookie::well_formed;
 use axum::http::{HeaderMap, HeaderValue};
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 
 /// The gate session cookie.
 pub const GATE: &str = "__Host-bm-gate";
@@ -24,7 +24,7 @@ const CLEAR_TXN: HeaderValue = HeaderValue::from_static(
 );
 
 fn internal(message: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, "report this as a bug")
+    NbmError::internal(message, "report this as a bug")
 }
 
 /// The gate cookie's value: sent exactly once by its exact name, and 43 base64url characters.

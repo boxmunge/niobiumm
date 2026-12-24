@@ -76,9 +76,7 @@ impl Budget {
     fn push(&mut self, out: &mut Vec<Value>, v: Value) -> Result<bool, NbmError> {
         let mut c = Counter(0);
         serde_json::to_writer(&mut c, &v).map_err(|e| {
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("A member.list entry couldn't be encoded ({e})."),
                 "Report this as a bug.",
             )

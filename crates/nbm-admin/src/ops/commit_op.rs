@@ -42,7 +42,7 @@ impl Requester {
 }
 
 pub(crate) fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 /// `config_copy` mirrors the configuration for a person inspecting a snapshot (spec §2.2).

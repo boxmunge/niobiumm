@@ -117,9 +117,7 @@ impl Slot {
                         .to_owned()
                 }
             };
-            NbmError::new(
-                ErrorCode::Internal,
-                None,
+            NbmError::internal(
                 format!("realm {id} is busy: {what}"),
                 "Retry shortly. If this persists, check what sends this realm so many requests.",
             )
@@ -325,9 +323,7 @@ impl Inner {
             &format!("store_read_failed {id}"),
             Line::new(Level::Error, "store_read_failed", msg.clone()),
         );
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             msg,
             "Check the data volume and front's file-descriptor limit if this persists.",
         )

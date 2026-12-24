@@ -16,7 +16,7 @@ use nbm_journal::{witness_gen_path, write_gen, Actor, Event, JournalFile, RealmE
 use nbm_jws::PublicJwk;
 use nbm_proto::SignerRequest;
 use nbm_store::{write_config, Head, KeyEntry, KeyState, RealmConfig};
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -33,9 +33,7 @@ fn at_step(step: &str, e: NbmError) -> NbmError {
 }
 
 fn io(path: &std::path::Path, e: &std::io::Error) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
+    NbmError::internal(
         format!("{}: {e}", path.display()),
         "Check the directory permissions and disk space, then retry.",
     )
@@ -111,9 +109,7 @@ async fn make_keys(
         jwks.push(jwk);
     }
     let [active, next] = <[PublicJwk; 2]>::try_from(jwks).map_err(|_| {
-        NbmError::new(
-            ErrorCode::Internal,
-            None,
+        NbmError::internal(
             "The signer made the wrong number of keys.",
             "Report this as a bug.",
         )
@@ -299,10 +295,7 @@ fn unsynced(id: &RealmId, e: &NbmError) -> NbmError {
         "admin: the creation line of {id} was written but not synced ({}); restart admin to settle it",
         e.message
     );
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        format!(
+    NbmError::internal(format!(
             "The creation of the realm was written to the instance journal, but the write could not be synced: {}",
             e.message
         ),

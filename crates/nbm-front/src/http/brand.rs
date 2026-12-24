@@ -12,7 +12,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nbm_store::assets::{self, MAX_IMAGE_BYTES};
-use nbm_types::{ErrorCode, NbmError, Sha256Hex};
+use nbm_types::{NbmError, Sha256Hex};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -30,12 +30,7 @@ fn fail(state: &AppState, page: &PageCtx, status: StatusCode) -> Response {
 }
 
 fn internal(message: String) -> NbmError {
-    NbmError::new(
-        ErrorCode::Internal,
-        None,
-        message,
-        "Put the image again with asset.put.",
-    )
+    NbmError::internal(message, "Put the image again with asset.put.")
 }
 
 /// The image's bytes, or `None` when the file is absent. A symbolic link, a non-file or an

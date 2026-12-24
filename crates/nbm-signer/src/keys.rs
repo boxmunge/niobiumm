@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use nbm_jws::{PublicJwk, SigningKey};
 use nbm_proto::SignerCode;
 use nbm_types::fsutil::atomic_write;
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use rand_core::CryptoRng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -47,7 +47,7 @@ pub struct KeyStore {
 }
 
 fn startup(message: String, fix: &str) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 fn io_err(what: &str, path: &Path, e: &io::Error) -> SignerError {

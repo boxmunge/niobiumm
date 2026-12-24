@@ -4,7 +4,7 @@
 use super::mac::MacKey;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use nbm_types::{canonical_json, ErrorCode, Host, NbmError, RealmId, RealmSlug};
+use nbm_types::{canonical_json, Host, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -124,7 +124,7 @@ pub struct TxnExpect<'a> {
 }
 
 fn internal(message: impl Into<String>, fix: impl Into<String>) -> NbmError {
-    NbmError::new(ErrorCode::Internal, None, message, fix)
+    NbmError::internal(message, fix)
 }
 
 fn id_ok(id: &str) -> bool {
@@ -235,6 +235,7 @@ impl MacKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nbm_types::ErrorCode;
 
     fn realm(n: u8) -> RealmId {
         RealmId::parse(&format!("rlm_01jf00000000000000000000{n:02}")).unwrap()

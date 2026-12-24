@@ -107,16 +107,22 @@ pub(crate) fn require_placeholder(path: &Path) -> Result<(), StoreError> {
 
 /// Makes `<store>-journal` admin's placeholder unless it already is: an empty file is made
 /// under a fresh name in the store's directory and renamed over the name, which replaces
-/// whatever else was there (a journal beside a WAL store is never the store's). Idempotent.
-/// The caller has checked that the directory is admin's (`check_store_place`).
+/// whatever else was there (a journal beside a WAL store is never the store's). A rename
+/// can't replace a directory, so an empty directory at the name is removed first and one
+/// with entries is refused. Idempotent. The caller has checked that the directory is
+/// admin's (`check_store_place`).
 ///
 /// # Errors
-/// `Io` when the file can't be made or moved.
+/// `Tampered` when a directory with entries is at the name; `Io` when the file can't be
+/// made or moved.
 pub(crate) fn ensure_placeholder(path: &Path) -> Result<(), StoreError> {
     let j = sidecar(path, "-journal");
     let found = journal_at(path)?;
     if matches!(found, Journal::Placeholder) {
         return Ok(());
+    }
+    if matches!(found, Journal::Other) {
+        remove_empty_dir(&j)?;
     }
     let dir = j.parent().unwrap_or_else(|| Path::new("."));
     let io = |p: &Path, e: std::io::Error| StoreError::io(p, e);
@@ -139,6 +145,10 @@ pub(crate) fn ensure_placeholder(path: &Path) -> Result<(), StoreError> {
     })();
     if let Err(e) = made {
         let _ = std::fs::remove_file(&tmp);
+        // A directory made at the name again after it was removed.
+        if is_dir(&j) {
+            return Err(dir_at_journal(&j));
+        }
         return Err(io(&j, e));
     }
     if matches!(found, Journal::Other) {
@@ -148,6 +158,35 @@ pub(crate) fn ensure_placeholder(path: &Path) -> Result<(), StoreError> {
         );
     }
     require_placeholder(path)
+}
+
+fn is_dir(j: &Path) -> bool {
+    std::fs::symlink_metadata(j).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn dir_at_journal(j: &Path) -> StoreError {
+    StoreError::Tampered(format!(
+        "{} is a directory with entries: a store never has a rollback journal, and admin's empty placeholder file can't replace it",
+        j.display()
+    ))
+}
+
+/// Removes an empty directory at the journal's name (admin owns the sticky store directory,
+/// so it may remove any entry there); refuses one that has entries.
+fn remove_empty_dir(j: &Path) -> Result<(), StoreError> {
+    use rustix::fs::{unlinkat, AtFlags, CWD};
+    if !is_dir(j) {
+        return Ok(());
+    }
+    match unlinkat(CWD, j, AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            eprintln!("store: {} was an empty directory; it was removed", j.display());
+            Ok(())
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(rustix::io::Errno::NOTEMPTY | rustix::io::Errno::EXIST) => Err(dir_at_journal(j)),
+        Err(e) => Err(StoreError::io(j, e.into())),
+    }
 }
 
 /// Whether the main file's header says WAL mode (bytes 18 and 19 are both 2). A file too
@@ -382,6 +421,25 @@ pub(crate) mod tests {
         ));
         ensure_placeholder(&path).unwrap();
         require_placeholder(&path).unwrap();
+    }
+
+    #[test]
+    fn an_empty_directory_at_the_journal_name_is_replaced_and_a_full_one_refused() {
+        let (_d, path, _) = setup();
+        let j = sidecar(&path, "-journal");
+        std::fs::create_dir(&j).unwrap();
+        ensure_placeholder(&path).unwrap();
+        require_placeholder(&path).unwrap();
+        std::fs::set_permissions(&j, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::fs::remove_file(&j).unwrap();
+        std::fs::create_dir(&j).unwrap();
+        std::fs::write(j.join("x"), b"").unwrap();
+        let r = ensure_placeholder(&path);
+        assert!(
+            matches!(&r, Err(StoreError::Tampered(m)) if m.contains("directory")),
+            "{r:?}"
+        );
+        assert!(j.join("x").exists());
     }
 
     #[test]

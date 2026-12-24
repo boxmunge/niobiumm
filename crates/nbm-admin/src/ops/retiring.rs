@@ -1,0 +1,75 @@
+//! `realm.tombstone` of a realm whose unfinished operation nothing retries (set aside at
+//! start-up, or a finalise parked on a host): the operation's record moves aside as
+//! `witness/<realm_id>.intent.retiring` before the tombstone writes its own, and goes only
+//! with the tombstone's clean-up. A tombstone refused before its commit point, or undone by
+//! recovery, puts the record back, so the realm keeps what recovery needs to finish the
+//! operation. Recovery lists only `*.intent`, so the record is never read while aside.
+use crate::paths::Paths;
+use nbm_journal::witness_intent_path;
+use nbm_types::{ErrorCode, NbmError, RealmId};
+use std::path::{Path, PathBuf};
+
+/// Where the record waits while the tombstone runs.
+pub(crate) fn path(paths: &Paths, id: &RealmId) -> PathBuf {
+    paths.witness_dir().join(format!("{id}.intent.retiring"))
+}
+
+fn fail(from: &Path, to: &Path, e: &std::io::Error) -> NbmError {
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!("{} -> {}: {e}", from.display(), to.display()),
+        "Check the witness directory permissions; nothing was tombstoned.",
+    )
+}
+
+fn rename(paths: &Paths, from: &Path, to: &Path) -> Result<(), NbmError> {
+    std::fs::rename(from, to).map_err(|e| fail(from, to, &e))?;
+    std::fs::File::open(paths.witness_dir())
+        .and_then(|d| d.sync_all())
+        .map_err(|e| fail(from, to, &e))
+}
+
+/// Moves the realm's open intent record aside, if it has one, naming its op in the log.
+pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
+    let op = match nbm_journal::read_intent(&paths.witness_dir(), id) {
+        Ok(None) => return Ok(()),
+        Ok(Some(rec)) => rec.op,
+        Err(e) => format!("operation whose record can't be read ({e})"),
+    };
+    let to = path(paths, id);
+    if to.symlink_metadata().is_ok() {
+        return Err(fail(
+            &witness_intent_path(&paths.witness_dir(), id),
+            &to,
+            &std::io::ErrorKind::AlreadyExists.into(),
+        ));
+    }
+    rename(paths, &witness_intent_path(&paths.witness_dir(), id), &to)?;
+    eprintln!(
+        "admin: realm.tombstone of {id}: its unfinished {op}, which nothing retries, is set aside until the tombstone commits"
+    );
+    Ok(())
+}
+
+/// Puts a record moved aside back as the realm's intent, unless another intent is there.
+/// Idempotent; a failure is logged, and the record stays aside under its name.
+pub(crate) fn put_back(paths: &Paths, id: &RealmId) {
+    let (from, to) = (
+        path(paths, id),
+        witness_intent_path(&paths.witness_dir(), id),
+    );
+    if from.symlink_metadata().is_err() || to.symlink_metadata().is_ok() {
+        return;
+    }
+    match rename(paths, &from, &to) {
+        Ok(()) => eprintln!(
+            "admin: {id} was not tombstoned: its unfinished operation's record is back in place"
+        ),
+        Err(e) => eprintln!(
+            "admin: {id}: the record set aside for a tombstone stays at {}: {}",
+            from.display(),
+            e.message
+        ),
+    }
+}

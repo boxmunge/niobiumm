@@ -19,6 +19,7 @@ mod prune;
 mod read;
 pub(crate) mod realm_op;
 mod reinvite;
+pub(crate) mod retiring;
 mod rotate;
 pub(crate) mod signer_ops;
 mod status;

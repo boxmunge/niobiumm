@@ -70,10 +70,8 @@ fn blog_spec(route_host: &str) -> Value {
     })
 }
 
-/// A journal older than the box (an off-box copy on a rebuilt box) names a gate host another
-/// realm took since: the configuration is not written and the finalise stays open.
-#[tokio::test]
-async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
+/// A finalise parked because its rebuilt configuration names a gate host blog took since.
+async fn parked_finalise() -> (Restored, String, Value) {
     let l = live().await;
     let id = shop(&l).await;
     ok(
@@ -119,6 +117,39 @@ async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
         .await
         .is_none());
     assert!(r.env.lib(&format!("witness/{id}.intent")).exists());
+    (r, id, gap)
+}
+
+/// A journal older than the box (an off-box copy on a rebuilt box) names a gate host another
+/// realm took since: the configuration is not written and the finalise stays open.
+#[tokio::test]
+async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
+    let (r, id, gap) = parked_finalise().await;
+    let realm = common::rid(&id);
+    // Reports and refusals say what it waits for, not that it is being retried.
+    let h = r.admin.call("health", json!({})).await;
+    let waits = h["result"]["realms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|x| x["warnings"].as_array().unwrap().clone())
+        .any(|w| {
+            w["code"] == "intent_open"
+                && w["message"].as_str().unwrap().contains("shop.example.com")
+        });
+    assert!(waits, "{h}");
+    let v = r
+        .admin
+        .call("invite.create", json!({"realm": "shop"}))
+        .await;
+    assert_eq!(v["error"]["code"], "conflict", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shop.example.com"),
+        "{v}"
+    );
     // Once blog lets the host go, calling again resumes it.
     ok(
         "realm.apply",
@@ -131,4 +162,23 @@ async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
     );
     ok("restore.finalise", &finalise(&r.admin, gap).await);
     assert!(!r.admin.ctx.parked.is_parked(&realm));
+}
+
+/// A parked finalise doesn't keep the owner from retiring the realm: realm.tombstone takes
+/// its record with the rest of the realm.
+#[tokio::test]
+async fn a_realm_with_a_parked_finalise_can_be_tombstoned() {
+    let (r, id, _) = parked_finalise().await;
+    ok(
+        "realm.tombstone",
+        &r.admin
+            .call(
+                "realm.tombstone",
+                json!({"realm": "shop", "confirm": "shop"}),
+            )
+            .await,
+    );
+    for f in ["intent", "intent.retiring", "finalise-members"] {
+        assert!(!r.env.lib(&format!("witness/{id}.{f}")).exists(), "{f}");
+    }
 }

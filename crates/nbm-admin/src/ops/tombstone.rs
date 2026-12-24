@@ -46,7 +46,8 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     };
     let now = ctx.clock.now();
     let (p, args) = (paths.clone(), req.args.clone());
-    ctx.pool
+    let intent = ctx
+        .pool
         .run(move || -> Result<(), NbmError> {
             no_open_intent(&p, &id, &id.to_string())?;
             // Placeholder: a tombstone commits no realm journal lines, so there is no
@@ -65,7 +66,14 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             };
             write_open_intent(&p, &id, intent)
         })
-        .await?;
+        .await;
+    if let Err(e) = intent {
+        let p = paths.clone();
+        ctx.pool
+            .run(move || super::retiring::put_back(&p, &id))
+            .await;
+        return Err(e);
+    }
     fault_point!("tombstone.intent");
     let appended = ctx
         .realms
@@ -76,7 +84,13 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             let p = paths.clone();
             let removed = ctx
                 .pool
-                .run(move || remove_intent(&p.witness_dir(), &id))
+                .run(move || {
+                    let removed = remove_intent(&p.witness_dir(), &id);
+                    if removed.is_ok() {
+                        super::retiring::put_back(&p, &id);
+                    }
+                    removed
+                })
                 .await;
             if let Err(re) = removed {
                 eprintln!(
@@ -87,6 +101,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         }
     };
     fault_point!("tombstone.commit");
+    ctx.parked.unpark(&id);
     let mut realms = held.realms.clone();
     realms.remove(&id);
     let (p, r) = (paths.clone(), realms.clone());
@@ -173,6 +188,8 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
         witness_gen_path(&witness, id),
         nbm_store::witness::witness_journal_full_path(&witness, id),
         crate::unflushed::record(paths, id),
+        super::retiring::path(paths, id),
+        super::finalise::members_path(paths, id),
     ];
     let mut first_error: Option<NbmError> = None;
     let mut note = |e: NbmError| {

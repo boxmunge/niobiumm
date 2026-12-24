@@ -25,9 +25,12 @@ pub enum ErrorCode {
     /// `restore.finalise`: the put-back store doesn't hold the rows its `export.snapshot`
     /// recorded; put the snapshot back as exported.
     SnapshotChanged,
-    /// `export.snapshot`: the store's files read as holding less than the store reports, as
-    /// while they change under the count; retry a few times before telling the owner.
+    /// `export.snapshot`: the copy did not finish within its deadline; retry a few times
+    /// before telling the owner.
     StoreSettling,
+    /// `export.snapshot`: the store is larger than a store is copied up to; retrying does not
+    /// help.
+    StoreTooLarge,
 }
 
 impl ErrorCode {
@@ -51,6 +54,7 @@ impl ErrorCode {
             Self::AdminStarting => "admin_starting",
             Self::SnapshotChanged => "snapshot_changed",
             Self::StoreSettling => "store_settling",
+            Self::StoreTooLarge => "store_too_large",
         }
     }
 }

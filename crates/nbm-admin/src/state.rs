@@ -62,6 +62,9 @@ pub struct Inspection {
     pub missing_assets: Vec<String>,
     /// The realm journal's size in bytes; `None` when it can't be read.
     pub journal_bytes: Option<u64>,
+    /// The store main file's length in bytes (from its name alone, `lstat`); `None` when it
+    /// can't be read.
+    pub store_bytes: Option<u64>,
 }
 
 fn witnessed(witness: Option<Head>, read: &JournalRead) -> Option<bool> {
@@ -282,6 +285,7 @@ impl Inspection {
             unreadable: false,
             missing_assets: Vec::new(),
             journal_bytes: None,
+            store_bytes: None,
         }
     }
 }
@@ -303,6 +307,9 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
     out.journal_head_ok = witnessed(w, &read);
     out.journal = read.ok().map(|(s, _)| s);
     out.journal_bytes = crate::quota::journal_bytes(paths, id).ok();
+    out.store_bytes = std::fs::symlink_metadata(paths.store(id))
+        .ok()
+        .map(|m| m.len());
     out.intent_open = witness_intent_path(&witness_dir, id).exists();
     out.config = read_config(&paths.config(id), id).ok();
     if let Some(cfg) = &out.config {

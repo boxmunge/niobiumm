@@ -40,3 +40,53 @@ fn appends_are_numbered_and_hash_chained() {
     let prev: [u8; 32] = rows[0].3.clone().try_into().unwrap();
     assert_eq!(rows[1].3, row_hash(2, &prev, &two).to_vec());
 }
+
+/// Measures (not a gate) how many bytes of store each sign-in's audit row takes once
+/// checkpointed: `cargo test -p nbm-store --test audit -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement, run by hand"]
+fn audit_bytes_per_sign_in() {
+    const N: i64 = 20_000;
+    let (_d, path) = fresh();
+    let size = || {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+        let q = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        q("PRAGMA page_count") * q("PRAGMA page_size")
+    };
+    let before = size();
+    let mut s = admin(&path);
+    // As a sign-in writes it: a member's ULID as actor and target, an IPv6 source and a
+    // ULID request id, empty details.
+    for batch in 0..N / 100 {
+        s.write_tx(|tx| {
+            for i in 0..100 {
+                let n = batch * 100 + i;
+                let user = format!("01jf{n:022}");
+                append(
+                    tx,
+                    &AuditEntry {
+                        at: 1_766_140_800 + n,
+                        actor_kind: "user".into(),
+                        actor_id: Some(user.clone()),
+                        event: "signin.succeeded".into(),
+                        target: Some(user),
+                        source_ip: Some(format!("2001:db8:85a3::8a2e:370:{:x}", n % 65_536)),
+                        request_id: Some(format!("01jg{n:022}")),
+                        details: json!({}),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(s);
+    let per = (size() - before) / N;
+    let cap = i64::try_from(nbm_store::snapshot::STORE_CAP_BYTES).unwrap();
+    println!(
+        "audit bytes per sign-in: {per}; sign-ins to fill the {cap}-byte cap: {}",
+        cap / per
+    );
+}

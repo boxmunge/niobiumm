@@ -163,6 +163,7 @@ fn realm_warnings(
     {
         w.push(q);
     }
+    w.extend(f.store_bytes.and_then(export_limit_warning));
     if !f.missing_assets.is_empty() {
         w.push(warning(
             "brand_asset_missing",
@@ -189,6 +190,15 @@ fn quota_warning(bytes: u64, quota: u64) -> Option<Value> {
             format!("The realm journal holds {bytes} bytes, over its {quota}-byte quota: changes that grant access (sign-ups, new passkeys, role grants) are paused. Changes that remove access still work. Raise journal_quota_mib with realm.apply; grants resume at once."),
         )),
     }
+}
+
+/// `store_near_export_limit` from three quarters of the size `export.snapshot` copies up to.
+fn export_limit_warning(bytes: u64) -> Option<Value> {
+    let cap = nbm_store::snapshot::STORE_CAP_BYTES;
+    (bytes >= cap / 4 * 3).then(|| warning(
+        "store_near_export_limit",
+        format!("The realm's store holds {bytes} bytes; export.snapshot copies a store of at most {cap} bytes and refuses a larger one with store_too_large. The audit history is what grows: plan a backup of the data volume as a whole for this realm."),
+    ))
 }
 
 /// The migration that has not run: the one to the version after the store's own.
@@ -356,6 +366,16 @@ pub async fn health(ctx: &Ctx) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_store_near_the_export_limit_is_warned_of_from_three_quarters() {
+        let cap = nbm_store::snapshot::STORE_CAP_BYTES;
+        assert!(export_limit_warning(cap / 4 * 3 - 1).is_none());
+        let near = export_limit_warning(cap / 4 * 3).unwrap();
+        assert_eq!(near["code"], "store_near_export_limit");
+        let m = near["message"].as_str().unwrap();
+        assert!(m.contains(&(cap / 4 * 3).to_string()) && m.contains(&cap.to_string()));
+    }
 
     #[test]
     fn space_warning_under_the_floor_or_unmeasured() {

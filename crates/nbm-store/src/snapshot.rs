@@ -63,8 +63,7 @@ pub fn write_snapshot(
 }
 
 /// The largest store `export.snapshot` copies, in bytes (pages times page size): well past
-/// what a realm reaches within its limits (contract 2.8), so only a store whose page count
-/// was inflated by its files (holes read as zero pages) reaches it.
+/// what a realm reaches within its limits apart from years of audit history (contract 2.8).
 pub const STORE_CAP_BYTES: u64 = 4 << 30;
 
 /// Pages copied per step; the call's budget ([`crate::within`]) is checked between steps.
@@ -87,6 +86,20 @@ fn settling(path: &Path, why: String) -> StoreError {
     ))
 }
 
+/// The permanent refusal of a store past [`STORE_CAP_BYTES`]: nothing was copied, and a retry
+/// is refused the same way.
+fn too_large(path: &Path, bytes: u64) -> StoreError {
+    StoreError::Refused(NbmError::new(
+        ErrorCode::StoreTooLarge,
+        Some("/args/realm".into()),
+        format!(
+            "{}: the store holds {bytes} bytes, more than the {STORE_CAP_BYTES} bytes a store is copied up to, so nothing was copied.",
+            path.display()
+        ),
+        "Retrying does not help. Tell the owner: the realm's store has outgrown what export.snapshot copies; back up the data volume as a whole instead.",
+    ))
+}
+
 /// The pages of the store in `tx`'s snapshot, refused past [`STORE_CAP_BYTES`].
 fn pages_to_copy(tx: &Transaction, path: &Path) -> Result<i64, StoreError> {
     let q = |sql: &str| {
@@ -100,13 +113,9 @@ fn pages_to_copy(tx: &Transaction, path: &Path) -> Result<i64, StoreError> {
             path.display()
         )));
     };
-    if n.saturating_mul(each) > STORE_CAP_BYTES {
-        return Err(settling(
-            path,
-            format!(
-                "the store says it has {pages} pages of {size} bytes, more than the {STORE_CAP_BYTES} bytes a store is copied up to"
-            ),
-        ));
+    let bytes = n.saturating_mul(each);
+    if bytes > STORE_CAP_BYTES {
+        return Err(too_large(path, bytes));
     }
     Ok(pages)
 }

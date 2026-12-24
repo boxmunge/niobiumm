@@ -107,7 +107,8 @@
             "internal",
             "admin_starting",
             "snapshot_changed",
-            "store_settling"
+            "store_settling",
+            "store_too_large"
           ]
         },
         "field": {

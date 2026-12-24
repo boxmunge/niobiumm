@@ -189,13 +189,14 @@ fn claim_pages(wal: &std::path::Path, pages: u32) {
     std::fs::write(wal, w).unwrap();
 }
 
-fn is_settling(r: &Result<nbm_store::snapshot::SnapshotCopy, StoreError>) -> bool {
-    matches!(r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::StoreSettling
-        && e.field.as_deref() == Some("/args/realm"))
+fn is_too_large(r: &Result<nbm_store::snapshot::SnapshotCopy, StoreError>) -> bool {
+    matches!(r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::StoreTooLarge
+        && e.field.as_deref() == Some("/args/realm")
+        && e.message.contains(&nbm_store::snapshot::STORE_CAP_BYTES.to_string()))
 }
 
 /// A store whose `-wal` says it has more pages than a store is copied up to is refused,
-/// as one to retry, before anything is copied.
+/// for good (`store_too_large`, naming the cap), before anything is copied.
 #[test]
 fn a_store_claiming_more_pages_than_the_cap_is_refused_before_copying() {
     let (d, live) = fresh();
@@ -221,7 +222,7 @@ fn a_store_claiming_more_pages_than_the_cap_is_refused_before_copying() {
     let src = admin(&path);
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
-    assert!(is_settling(&r), "{r:?}");
+    assert!(is_too_large(&r), "{r:?}");
     assert!(!dest.exists());
 }
 
@@ -244,7 +245,7 @@ fn a_main_file_extended_past_the_cap_is_refused_before_copying() {
     let src = admin(&path);
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
-    assert!(is_settling(&r), "{r:?}");
+    assert!(is_too_large(&r), "{r:?}");
     assert!(!dest.exists());
 }
 

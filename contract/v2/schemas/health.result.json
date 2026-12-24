@@ -167,7 +167,8 @@
                     "journal_over_quota",
                     "store_unsettled",
                     "realm_start_up_failed",
-                    "store_unreadable"
+                    "store_unreadable",
+                    "store_near_export_limit"
                   ]
                 },
                 "message": {

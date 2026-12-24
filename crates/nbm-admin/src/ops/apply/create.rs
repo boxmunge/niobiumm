@@ -240,6 +240,9 @@ pub async fn create(
             .map_err(|e| ("create.instance_journal", e))
     };
     if let Err((step, e)) = pre_commit.await {
+        if step == "create.instance_journal" && ctx.realms.instance_unsettled() {
+            return Err(unsynced(&id, &e));
+        }
         if let Err(drop_err) = ctx
             .signer
             .call(SignerRequest::RealmDrop { realm_id: id })
@@ -284,4 +287,23 @@ pub async fn create(
         })
         .await?;
     Ok(super::result(&id, true, &plan, 0))
+}
+
+/// `realm.created` may be in the instance journal although its sync failed: nothing is
+/// undone (keys, files and intent stay), and the next start, which reads the file again,
+/// finishes the creation if the line is there and undoes it if not.
+fn unsynced(id: &RealmId, e: &NbmError) -> NbmError {
+    eprintln!(
+        "admin: the creation line of {id} was written but not synced ({}); restart admin to settle it",
+        e.message
+    );
+    NbmError::new(
+        ErrorCode::Internal,
+        None,
+        format!(
+            "The creation of the realm was written to the instance journal, but the write could not be synced: {}",
+            e.message
+        ),
+        "Check the journal volume, then restart admin: start-up finishes the creation if its line is on disk and undoes it if not.",
+    )
 }

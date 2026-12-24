@@ -245,6 +245,44 @@ async fn tombstone_whose_line_was_not_synced_is_settled_by_the_next_start() {
     assert_tombstoned(&b, &id).await;
 }
 
+/// The creation's line reached the instance journal but its sync failed: nothing is undone
+/// (a retry in this process leaves the intent too), and the next start, which reads the
+/// line, finishes the creation.
+#[tokio::test]
+async fn creation_whose_line_was_not_synced_is_settled_by_the_next_start() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let instance = l.admin.ctx.paths.instance_journal();
+    std::env::set_var("NBM_TEST_FAIL_SYNC", &instance);
+    let r = l.admin.call("realm.apply", shop_args()).await;
+    std::env::remove_var("NBM_TEST_FAIL_SYNC");
+    assert_eq!(refused(&r).0, "internal");
+    let intent = std::fs::read_dir(l.env.lib("witness"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "intent"))
+        .expect("the creation's intent is kept");
+    let id = intent.file_stem().unwrap().to_str().unwrap().to_owned();
+    assert!(l.env.lib(&format!("keys/{id}")).exists(), "keys kept");
+    let retried = nbm_admin::recover_realm(&l.admin.ctx, rid(&id)).await;
+    assert!(matches!(
+        retried,
+        Some((_, nbm_admin::Outcome::Unresolved(_)))
+    ));
+    assert!(intent.exists());
+    let copy = Env::new();
+    copy_root(&l.env, &copy);
+    let b = restart(copy).await;
+    assert_eq!(
+        b.admin.recovery,
+        vec![(id.clone(), "realm.create".into(), "rolled_forward".into())]
+    );
+    assert_eq!(
+        b.admin.call("realm.status", json!({"realm": "shop"})).await["result"]["state"],
+        "ready"
+    );
+}
+
 /// The signer was gone when the tombstone ran: its intent stays, and the next start drops
 /// the keys and removes it.
 #[tokio::test]

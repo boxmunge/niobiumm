@@ -72,6 +72,13 @@ pub(super) async fn create(
     rec: IntentRecord,
     live: bool,
 ) -> Result<Outcome, Fail> {
+    if !live && ctx.realms.instance_unsettled() {
+        // The creation's line may be in the file although this process never applied it.
+        return Err(Fail::Retry(internal(
+            format!("the instance journal could not sync its last line, which may create {id}"),
+            "Check the journal volume, then restart admin: start-up reads the instance journal again and finishes or undoes the creation.",
+        )));
+    }
     if !live {
         // The intent goes last (with the files): a failed drop is retried next start.
         ctx.signer

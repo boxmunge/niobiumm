@@ -638,5 +638,6 @@ async fn older_stored_display_name_signs_in_and_refreshes() {
     assert_eq!(id["name"], "Ann");
 }
 
+#[cfg(test)]
 #[path = "refresh_family_tests.rs"]
 mod family;

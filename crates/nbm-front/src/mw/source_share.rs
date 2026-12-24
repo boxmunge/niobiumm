@@ -38,9 +38,9 @@
 //! answers (the admin pages, once the member is known to be a realm admin) reserves
 //! `MAX_RESPONSE` first ([`ShareTicket::reserve_largest_answer`]), so a burst of them is held
 //! to the budget before any is built. One realm's reserved and unwritten largest answers never
-//! pass [`REALM_RESPONSE_BYTES`], and every realm's together never pass
-//! [`ADMIN_RESPONSE_BYTES`], so the rest of the budget is only ever taken by requests that
-//! reserve nothing, and no realm can take the others' room. Bytes are only
+//! pass [`REALM_RESPONSE_BYTES`] (one largest answer), and every realm's together never pass
+//! [`ADMIN_RESPONSE_BYTES`] (three), so the rest of the budget is only ever taken by requests
+//! that reserve nothing, and two realms always leave room for a third realm's page. Bytes are only
 //! ever counted against a request that holds its place, and given back when that hold goes,
 //! whichever way the request ends. An answer the handler has built is always sent, and
 //! counted, even when it takes the bytes past the budget: it may record a change already
@@ -68,6 +68,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_layer::Layer;
 use tower_service::Service;
 
+pub use keys::QueueSource;
 pub(crate) use keys::ShareLimits;
 use keys::{is_back_channel, key_for, Key, Source};
 #[cfg(test)]
@@ -545,7 +546,9 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
         after_body,
     };
     parts.extensions.insert(ticket.clone());
-    let resp = next.run(Request::from_parts(parts, body)).await;
+    let resp = QueueSource::of(ip)
+        .scope(next.run(Request::from_parts(parts, body)))
+        .await;
     // Taken out of the slot, so a copy of the ticket left anywhere keeps nothing.
     let held = ticket.slot().take();
     match held {

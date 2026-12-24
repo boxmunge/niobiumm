@@ -25,6 +25,9 @@ pub enum ErrorCode {
     /// `restore.finalise`: the put-back store doesn't hold the rows its `export.snapshot`
     /// recorded; put the snapshot back as exported.
     SnapshotChanged,
+    /// `export.snapshot`: the store's files read as holding less than the store reports, as
+    /// while they change under the count; retry a few times before telling the owner.
+    StoreSettling,
 }
 
 impl ErrorCode {
@@ -47,6 +50,7 @@ impl ErrorCode {
             Self::Internal => "internal",
             Self::AdminStarting => "admin_starting",
             Self::SnapshotChanged => "snapshot_changed",
+            Self::StoreSettling => "store_settling",
         }
     }
 }

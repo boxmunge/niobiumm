@@ -215,7 +215,8 @@ fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
     let r = write_snapshot(&src, &dest, NEW_G, None);
     // A refusal to retry, not a store that failed its checks.
     assert!(
-        matches!(&r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::Conflict),
+        matches!(&r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::StoreSettling
+            && e.field.as_deref() == Some("/args/realm")),
         "{r:?}"
     );
     assert!(!dest.exists());

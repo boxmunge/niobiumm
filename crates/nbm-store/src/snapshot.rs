@@ -116,7 +116,7 @@ fn held_bytes(path: &Path) -> Result<u64, StoreError> {
 
 /// The most pages the store's main file and `-wal` together can hold, counted from the data
 /// they hold, not their length alone. A store that says it has more is refused before
-/// anything is copied, with a refusal that can be retried: it reads like a store's files
+/// anything is copied, with the retryable `store_settling`: it reads like a store's files
 /// changing under the count, or a filesystem that reports its data unusually, not like a
 /// store that failed its checks.
 fn most_pages(src: &Store) -> Result<u64, StoreError> {
@@ -140,13 +140,13 @@ fn most_pages(src: &Store) -> Result<u64, StoreError> {
     let most = bytes.checked_div(size).unwrap_or(0).saturating_add(1);
     if u64::try_from(pages).map_or(true, |p| p > most) {
         return Err(StoreError::Refused(NbmError::new(
-            ErrorCode::Conflict,
+            ErrorCode::StoreSettling,
             Some("/args/realm".into()),
             format!(
-                "{}: the store says it has {pages} pages of {size} bytes, more than the {bytes} bytes of data its files hold, so it was not copied.",
+                "{}: the store says it has {pages} pages of {size} bytes, more than the {bytes} bytes of data its files hold, so nothing was copied. This happens while the store's files are changing under the count, and a retry usually passes.",
                 path.display()
             ),
-            "Retry export.snapshot in a minute. If it keeps happening, check the data filesystem: the store's files read as mostly holes.",
+            "Retry export.snapshot up to 3 times, 10 seconds apart. If it is still refused, tell the owner: the data filesystem reports the store's files as mostly holes.",
         )));
     }
     Ok(most)

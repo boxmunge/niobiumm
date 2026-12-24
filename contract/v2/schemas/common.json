@@ -106,7 +106,8 @@
             "conflict",
             "internal",
             "admin_starting",
-            "snapshot_changed"
+            "snapshot_changed",
+            "store_settling"
           ]
         },
         "field": {

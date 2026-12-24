@@ -426,7 +426,7 @@ async fn signer_refusal_or_no_token_fails_closed() {
 }
 
 /// A member holds at most `MAX_LIVE_FAMILIES_PER_CLIENT` working families for one app: a
-/// code exchange past it ends their oldest (`superseded`), and families of other apps and
+/// code exchange past it removes their least recently used, and families of other apps and
 /// ones already ended are left alone.
 #[tokio::test]
 async fn code_exchange_past_the_family_limit_ends_the_oldest() {
@@ -454,9 +454,17 @@ async fn code_exchange_past_the_family_limit_ends_the_oldest() {
     let code = s.code("openid").await;
     assert_eq!(s.exchange(&code).await.0, StatusCode::OK);
     assert_eq!(live(&s), MAX_LIVE_FAMILIES_PER_CLIENT);
-    let ended = "SELECT group_concat(family_id) FROM (SELECT family_id FROM families \
-                 WHERE revoke_reason = 'superseded' ORDER BY family_id)";
+    let ended = "SELECT group_concat(id) FROM (SELECT 'old' || value AS id FROM \
+                 (SELECT 127 AS value UNION ALL SELECT 128 UNION ALL SELECT 129) \
+                 WHERE id NOT IN (SELECT family_id FROM families) ORDER BY value)";
     assert_eq!(s.front.sql_text(ended), "old127,old128,old129");
+    assert_eq!(
+        s.front.query_i64(
+            "SELECT count(*) FROM refresh_tokens WHERE family_id NOT IN \
+             (SELECT family_id FROM families)"
+        ),
+        0
+    );
     assert_eq!(
         s.front.query_i64(
             "SELECT count(*) FROM families WHERE family_id = 'old131' AND revoked_at IS NULL"

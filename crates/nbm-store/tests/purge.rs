@@ -236,3 +236,37 @@ fn purge_removes_sessions_that_expired_without_being_ended() {
         })
         .unwrap();
 }
+
+/// A live family keeps its unused token and the used ones rotated within the last day; older
+/// used ones go.
+#[test]
+fn purge_trims_old_used_tokens_of_a_live_family() {
+    let (_d, path) = fresh();
+    let mut store = admin(&path);
+    let far = NOW + 1_000_000;
+    let purged = store
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO users VALUES (?1, ?2, 'n', 'active', 0, 1, 1)",
+                params![USER, [1u8; 16].as_slice()],
+            )
+            .unwrap();
+            family(tx, 1, far, far, None);
+            for (n, used) in [(1u8, CUT - 1), (2, CUT)] {
+                tx.execute(
+                    "INSERT INTO refresh_tokens VALUES (?1, 'fam1', NULL, ?2, 1)",
+                    params![h(n), used],
+                )
+                .unwrap();
+            }
+            purge_expired(tx, NOW)
+        })
+        .unwrap();
+    assert_eq!(purged.refresh_tokens, 1);
+    store
+        .read_tx(|tx| {
+            assert_eq!(count(tx, "refresh_tokens"), 2);
+            Ok(())
+        })
+        .unwrap();
+}

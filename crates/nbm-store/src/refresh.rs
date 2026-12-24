@@ -109,10 +109,23 @@ pub fn find(
     }))
 }
 
+/// How long (seconds) a used refresh token is kept after its rotation. Presenting it again
+/// within this window revokes its family as reuse; after it, the token is gone and is refused
+/// as an unknown token (`invalid_grant`), and the family carries on.
+pub const USED_TOKEN_KEPT_SECS: i64 = 86_400;
+
+/// The most of a family's oldest tokens one rotation looks at for removal. More than one, so
+/// a family that built up a long tail before trimming applied shrinks with each rotation.
+const TRIM_LOOK_AT: i64 = 16;
+
 /// Rotates `old` to `new` in `family_id`: marks `old` used only if it was unused, inserts
 /// `new` with `old` as its parent, and for an offline family moves its idle expiry to
 /// `offline_idle_until`. Returns `false`, having written nothing, when `old` was already used
 /// (a concurrent use won).
+///
+/// It also removes the family's used tokens rotated more than [`USED_TOKEN_KEPT_SECS`] ago,
+/// looking only at its oldest few, so a family's rows stay bounded by its recent refresh rate
+/// and each rotation's cost stays flat.
 ///
 /// # Errors
 /// `Sqlite` on failure; `Refused` (the transaction rolls back) if `offline_idle_until` is
@@ -140,6 +153,15 @@ pub fn rotate(
         "INSERT INTO refresh_tokens (token_hash, family_id, parent_hash, used_at, created_at) \
          VALUES (?1, ?2, ?3, NULL, ?4)",
         params![new.as_slice(), fid, old.as_slice(), now],
+    )
+    .map_err(|e| sql(tx, e))?;
+    // A family's tokens are inserted in rotation order, so its lowest rowids are its oldest
+    // and their `used_at` never decreases: the inner LIMIT reads a few index entries at most.
+    tx.execute(
+        "DELETE FROM refresh_tokens WHERE rowid IN (SELECT rowid FROM \
+         (SELECT rowid, used_at FROM refresh_tokens WHERE family_id = ?1 \
+          ORDER BY rowid LIMIT ?3) WHERE used_at < ?2)",
+        params![fid, now.saturating_sub(USED_TOKEN_KEPT_SECS), TRIM_LOOK_AT],
     )
     .map_err(|e| sql(tx, e))?;
     if let Some(idle) = offline_idle_until {

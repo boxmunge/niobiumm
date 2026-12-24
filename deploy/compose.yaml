@@ -1,7 +1,10 @@
 # Reference deployment of the three niobiumm containers.
 # Required: NBM_IMAGE (image reference, pinned by digest), NBM_MOUNT_ROOT
-# (host directory prepared by prepare-mounts.sh) and NBM_SECCOMP_DIR (absolute path
-# of the directory holding the per-role seccomp profiles, deploy/seccomp in the repo).
+# (host directory prepared by prepare-mounts.sh), NBM_ADMIN_RUN_DIR (admin's run directory
+# on the host's tmpfs, below /run, also made by prepare-mounts.sh: its contents survive the
+# admin container being stopped, removed and recreated, and go at a host reboot) and
+# NBM_SECCOMP_DIR (absolute path of the directory holding the per-role seccomp profiles,
+# deploy/seccomp in the repo).
 # The profiles are measured on amd64 only. On arm64, add compose.runtime-default-seccomp.yaml,
 # which runs Docker's runtime default profile instead (TODO: measure arm64).
 # mem_limit and pids_limit are the recommended values of contract §2.5
@@ -89,7 +92,7 @@ services:
         read_only: true
         bind: { create_host_path: false }
       - type: bind
-        source: ${NBM_MOUNT_ROOT:?set NBM_MOUNT_ROOT to the mount root}/run/niobiumm/admin
+        source: ${NBM_ADMIN_RUN_DIR:?set NBM_ADMIN_RUN_DIR to admin's run directory on the host's tmpfs}
         target: /run/niobiumm/admin
         read_only: false
         bind: { create_host_path: false }

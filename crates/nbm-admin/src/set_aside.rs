@@ -1,11 +1,13 @@
 //! The realms set aside at start-up, kept in `run/niobiumm/admin/set-aside` for as long as
-//! that file stays (the run directory is a tmpfs, so a reboot clears it).
+//! that file stays (the run directory is on the host's tmpfs: it survives the container being
+//! recreated, and a host reboot clears it).
 //!
 //! Each line is `aside <step> <realm_id>`, or `retry <step> <realm_id>` once
 //! `realm.retry_start_up` has released the realm for admin's next start (which runs its
 //! start-up work and drops the line). It is written to a new file and renamed into place;
 //! with no realm set aside there is no file. `restore.finalise` and `realm.tombstone` take
-//! realms out of it. The registry reads it too
+//! realms out of it, and a start drops a realm they ended when admin ended before it could
+//! (`crate::startup::begin`). The registry reads it too
 //! (`crate::registry`), so front treats a realm set aside as not ready.
 use crate::paths::Paths;
 use crate::server::io_fail;
@@ -69,6 +71,13 @@ pub(crate) fn load(paths: &Paths) -> Result<Aside, NbmError> {
     }
 }
 
+/// When the set-aside file was last written; `None` when there is none.
+pub(crate) fn written_at(paths: &Paths) -> Option<std::time::SystemTime> {
+    std::fs::metadata(file(paths))
+        .and_then(|m| m.modified())
+        .ok()
+}
+
 /// Records `aside` for later starts (no file when it is empty).
 ///
 /// # Errors
@@ -95,7 +104,13 @@ pub(crate) fn save(paths: &Paths, aside: &Aside) -> Result<(), NbmError> {
     std::fs::rename(&tmp, &path).map_err(|e| io_fail("cannot rename", &path, &e))
 }
 
-const LASTS: &str = "It stays set aside for as long as the run directory keeps /run/niobiumm/admin/set-aside (a tmpfs clears it at reboot).";
+const LASTS: &str = "It stays set aside across restarts of admin until then, or until the host restarts (which clears /run/niobiumm/admin/set-aside).";
+
+/// What an end is, and what to do when the box ran out of memory.
+const ENDS: &str = "An end includes admin being killed, by the box running out of memory too: if so, free memory first.";
+
+/// The advice for an admin that was killed, in the warning and the start-up log.
+pub(crate) const KILLED: &str = "If admin was killed (exit 137, usually its memory limit), raise its memory limit before the retry.";
 
 const RELEASED: &str = "realm.retry_start_up has released it: its start-up work runs again at admin's next start. Restart admin to run it.";
 
@@ -110,7 +125,7 @@ pub(crate) fn warning(step: &str, retry: bool) -> serde_json::Value {
     };
     serde_json::json!({
         "code": "realm_start_up_failed",
-        "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {LASTS} {way}"),
+        "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {ENDS} {KILLED} {way} {LASTS}"),
     })
 }
 
@@ -120,11 +135,11 @@ pub(crate) fn refusal(slug: &str, step: &str, retry: bool) -> NbmError {
     NbmError::new(
         ErrorCode::RealmNotReady,
         Some("/args/realm".into()),
-        format!("Realm {slug} is set aside: two starts of admin in a row ended during its {step}, so its state is start_up_failed and nothing is retried by itself."),
+        format!("Realm {slug} is set aside: two starts of admin in a row ended during its {step}, so its state is start_up_failed and nothing is retried by itself. {ENDS}"),
         if retry {
-            RELEASED
+            RELEASED.to_owned()
         } else {
-            "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again. restore.finalise and realm.tombstone are also taken."
+            format!("{KILLED} Run realm.retry_start_up, then restart admin: the next start runs its start-up work again. restore.finalise and realm.tombstone are also taken.")
         },
     )
 }

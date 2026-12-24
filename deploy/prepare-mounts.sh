@@ -1,16 +1,28 @@
 #!/bin/sh
 # Prepare the host mount tree for the niobiumm containers.
-# Usage: prepare-mounts.sh <mount-root>   (run as root; root must be absent or an empty root-owned directory)
+# Usage: prepare-mounts.sh <mount-root> <admin-run-dir>   (run as root)
+#   <mount-root> must be absent or an empty root-owned directory.
+#   <admin-run-dir> is admin's run directory (contract §2.3): a directory below /run on the
+#   host's tmpfs, absent or empty, bound into admin at /run/niobiumm/admin (compose.yaml's
+#   NBM_ADMIN_RUN_DIR). Its contents outlive the admin container and go at a host reboot.
 set -eu
 
-[ "$#" -eq 1 ] || { echo "usage: $0 <mount-root>" >&2; exit 2; }
+[ "$#" -eq 2 ] || { echo "usage: $0 <mount-root> <admin-run-dir>" >&2; exit 2; }
 [ "$(id -u)" -eq 0 ] || { echo "prepare-mounts: must run as root" >&2; exit 1; }
 
 root=${1%/}
+run=${2%/}
 die() { echo "prepare-mounts: $1" >&2; exit 1; }
 case $root in
     /?*) ;;
     *) die "the mount root must be an absolute path below /" ;;
+esac
+case $run in
+    /run/?*) ;;
+    *) die "the admin run directory must be an absolute path below /run" ;;
+esac
+case $run in
+    */../*|*/..|*/./*|*/.) die "the admin run directory must not contain . or .. components" ;;
 esac
 
 # owned_by_root <dir> <sticky-ok>: root-owned, not a link, and not writable by group or others
@@ -25,22 +37,34 @@ owned_by_root() {
     die "$1 is writable by group or others"
 }
 
-parent=$(dirname "$root")
-[ -d "$parent" ] || mkdir -p "$parent"
-# Every directory up to / is checked, not only the parent: a user who could rename any of
-# them could swap the tree below between these checks and the writes that follow.
-dir=$parent
-while :; do
-    owned_by_root "$dir" 1
-    [ "$dir" = / ] && break
-    dir=$(dirname "$dir")
-done
+# ancestors_owned_by_root <path>: makes the parent if need be, then checks every directory up
+# to /, not only the parent: a user who could rename any of them could swap the tree below
+# between these checks and the writes that follow.
+ancestors_owned_by_root() {
+    parent=$(dirname "$1")
+    [ -d "$parent" ] || mkdir -p "$parent"
+    dir=$parent
+    while :; do
+        owned_by_root "$dir" 1
+        [ "$dir" = / ] && break
+        dir=$(dirname "$dir")
+    done
+}
+
+ancestors_owned_by_root "$root"
+ancestors_owned_by_root "$run"
+[ "$(stat -f -c %T "$(dirname "$run")")" = tmpfs ] \
+    || die "$(dirname "$run") is not on a tmpfs: admin's run directory must be on the host's tmpfs"
 
 if [ -e "$root" ] || [ -L "$root" ]; then
     owned_by_root "$root" 0
     [ -z "$(ls -A "$root")" ] || die "refusing non-empty mount root $root"
 else
     mkdir -m 0755 "$root"
+fi
+if [ -e "$run" ] || [ -L "$run" ]; then
+    [ ! -L "$run" ] && [ -d "$run" ] || die "$run is not a real directory"
+    [ -z "$(ls -A "$run")" ] || die "refusing non-empty admin run directory $run"
 fi
 
 mk() { # owner group mode relative-path
@@ -64,7 +88,10 @@ mk 64103 64103 0700 var/lib/niobiumm/journal
 mk 64103 64103 0700 var/lib/niobiumm/export
 mk 64102 64102 0700 var/lib/niobiumm/keys
 mk 64102 64100 0750 run/niobiumm/signer
-mk 64103 64103 0700 run/niobiumm/admin
+# admin's run directory: on the host's tmpfs, outside the mount root.
+install -d -o 64103 -g 64103 -m 0700 "$run"
+[ "$(stat -f -c %T "$run")" = tmpfs ] || die "$run is not on a tmpfs"
+echo "created $run (64103:64103 0700)"
 
 # Written to a fresh file in the root-owned directory, then moved into place.
 token=$root/etc/niobiumm/proxy-token

@@ -115,12 +115,20 @@ impl Starting {
     }
 
     /// Notes that `doing` runs, unless a stop has taken the note over (then the work ends).
+    /// A note that can't be written (a full disk, say) never stops the work: it is emptied
+    /// and the step runs unnoted, so an end there charges no realm.
     fn note_mark(&self, paths: &Paths, doing: Doing) -> Result<(), NbmError> {
         let mut st = lock(&self.note);
         if st.stopping {
             return Err(stopping_refusal());
         }
-        start_note::mark(paths, &doing)?;
+        if let Err(e) = start_note::mark(paths, &doing) {
+            eprintln!(
+                "admin: the start-up note could not name the {} of {}, which runs unnoted (an end there charges no realm): {}",
+                doing.step, doing.id, e.message
+            );
+            empty_note(paths);
+        }
         st.doing = Some(doing);
         Ok(())
     }
@@ -132,17 +140,16 @@ impl Starting {
 
     /// Empties the note, unless a stop has taken it over. `finished` says the step the note
     /// named ran to its end, which ends a strike on it once the note no longer names it.
-    fn note_blank(&self, paths: &Paths, finished: bool) -> Result<(), NbmError> {
+    fn note_blank(&self, paths: &Paths, finished: bool) {
         let mut st = lock(&self.note);
         if st.stopping {
-            return Ok(());
+            return;
         }
-        start_note::blank(paths)?;
+        empty_note(paths);
         let done = st.doing.take().map(|d| (d.step, d.id));
         if finished && done.is_some() && done == st.strike {
             st.strike = None;
         }
-        Ok(())
     }
 
     /// Removes the note once the start-up work is done, unless a stop has taken it over
@@ -171,6 +178,18 @@ impl Starting {
             );
             start_note::clear(paths);
         }
+    }
+}
+
+/// Empties the note; when even that fails, removes it. Either way it names no realm, and a
+/// failure is logged: the start-up work carries on.
+fn empty_note(paths: &Paths) {
+    if let Err(e) = start_note::blank(paths) {
+        eprintln!(
+            "admin: the start-up note could not be emptied, so it is removed: {}",
+            e.message
+        );
+        start_note::clear(paths);
     }
 }
 
@@ -266,23 +285,28 @@ pub(crate) fn warning(failed: Option<&str>) -> serde_json::Value {
 /// Reads admin's run directory at start: returns whether this start must serve first (the
 /// last start-up ended before its work was done), sets aside a realm whose step ended the
 /// last two starts, keeps aside those set aside earlier except those `realm.retry_start_up`
-/// released (their start-up work runs now, with a fresh count). It leaves the note as it
-/// found it: the work empties it when it starts, so a start that ends before then (exit 1)
-/// leaves an earlier start's note unchanged. A stop that finished removed the note; one a
-/// kill cut short left it `stopping`, which charges nothing and keeps the strike it carried.
+/// released (their start-up work runs now, with a fresh count) and those a finalise or a
+/// tombstone has ended ([`ended_since`]). It leaves the note as it found it: the work empties
+/// it when it starts, so a start that ends before then (exit 1) leaves an earlier start's
+/// note unchanged. A stop that finished removed the note; one a kill cut short left it
+/// `stopping`, which charges nothing and keeps the strike it carried. A set-aside file that
+/// can't be rewritten is logged and the realms are held aside in this start only.
 pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
     let (paths, s) = (&ctx.paths, &ctx.starting);
     let dir = paths.admin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
     let mut aside = crate::set_aside::load(paths)?;
+    let ended = ended_since(ctx, &aside);
+    aside.retain(|id, _| !ended.contains(id));
     let released: Vec<RealmId> = aside
         .iter()
         .filter(|(_, h)| h.retry)
         .map(|(id, _)| *id)
         .collect();
+    let mut changed = !ended.is_empty();
     if !released.is_empty() {
         aside.retain(|_, h| !h.retry);
-        crate::set_aside::save(paths, &aside)?;
+        changed = true;
         eprintln!(
             "admin: realm.retry_start_up released {released:?}; their start-up work runs now"
         );
@@ -293,13 +317,13 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
             let parsed = start_note::parse(&text);
             match &parsed {
                 Some(Note::Doing(Doing { step, id, ends })) if *ends > 0 => {
-                    eprintln!("admin: the last two start-ups ended during the {step} of {id}; that realm is set aside until realm.retry_start_up, restore.finalise or realm.tombstone");
+                    eprintln!("admin: the last two start-ups ended during the {step} of {id} (an end includes admin being killed, by the box running out of memory too); that realm is set aside until realm.retry_start_up, restore.finalise or realm.tombstone. {}", crate::set_aside::KILLED);
                     let held = crate::set_aside::Held {
                         step: step.clone(),
                         retry: false,
                     };
                     aside.insert(*id, held);
-                    crate::set_aside::save(paths, &aside)?;
+                    changed = true;
                 }
                 Some(Note::Doing(Doing { step, id, .. })) => {
                     eprintln!("admin: the last start-up ended during the {step} of {id}; it runs again, and the realm is set aside if a start ends there again");
@@ -322,15 +346,51 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_fail("cannot read", &note, &e)),
     };
+    if changed {
+        if let Err(e) = crate::set_aside::save(paths, &aside) {
+            eprintln!(
+                "admin: the set-aside file could not be rewritten, so this start holds its realms aside without it: {}",
+                e.message
+            );
+        }
+    }
     let any_aside = !aside.is_empty();
     for (id, h) in &aside {
         eprintln!("admin: {id} is set aside (its {} at start-up)", h.step);
     }
     *lock(&s.aside) = aside;
-    if any_aside || !released.is_empty() {
+    if any_aside || changed {
         rebuild_registry(ctx).await;
     }
     Ok(serve_first)
+}
+
+/// The realms of `aside` that left it although admin ended before it removed their line:
+/// those no longer live (tombstoned), and those whose witness generation was written after
+/// the set-aside file (only a realm's creation and a finalise's seal write it, and a realm
+/// set aside takes no op but `restore.finalise` and `realm.tombstone`).
+fn ended_since(ctx: &Ctx, aside: &crate::set_aside::Aside) -> Vec<RealmId> {
+    let Some(listed) = crate::set_aside::written_at(&ctx.paths) else {
+        return Vec::new();
+    };
+    let live = ctx.realms.all().0;
+    let witness = ctx.paths.witness_dir();
+    let mut ended = Vec::new();
+    for id in aside.keys() {
+        let gen = nbm_journal::witness_gen_path(&witness, id);
+        let sealed = std::fs::metadata(&gen).and_then(|m| m.modified());
+        if !live.contains_key(id) {
+            eprintln!("admin: {id} is no longer a live realm, so it leaves the set-aside file");
+        } else if sealed.is_ok_and(|t| t > listed) {
+            eprintln!(
+                "admin: {id} was finalised after it was set aside, so it leaves the set-aside file"
+            );
+        } else {
+            continue;
+        }
+        ended.push(*id);
+    }
+    ended
 }
 
 /// Runs the start-up work in the background with the socket bound: every realm reports
@@ -361,7 +421,7 @@ pub(crate) fn spawn_in_background(ctx: &Arc<Ctx>) -> JoinHandle<()> {
 /// Test hook: start-up work waits at `point` while `run/niobiumm/admin/test-hold-<point>`
 /// exists.
 #[cfg(feature = "test-hooks")]
-async fn test_hold(paths: &Paths, point: &str) {
+pub(crate) async fn test_hold(paths: &Paths, point: &str) {
     let hold = paths.admin_dir().join(format!("test-hold-{point}"));
     while hold.exists() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -405,7 +465,7 @@ async fn realm_step<F: Future>(
     #[cfg(feature = "test-hooks")]
     test_hold(&ctx.paths, &format!("{step}-{id}")).await;
     let out = run().await;
-    ctx.starting.note_blank(&ctx.paths, true)?;
+    ctx.starting.note_blank(&ctx.paths, true);
     Ok(Some(out))
 }
 
@@ -414,12 +474,10 @@ async fn realm_step<F: Future>(
 /// The note is emptied (created if need be) as the work starts. A failed run leaves it empty:
 /// nothing is running on a realm while it is retried.
 pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
-    ctx.starting.note_blank(&ctx.paths, false)?;
+    ctx.starting.note_blank(&ctx.paths, false);
     let done = work_steps(ctx).await;
     if done.is_err() {
-        if let Err(e) = ctx.starting.note_blank(&ctx.paths, false) {
-            eprintln!("admin: the start-up note could not be emptied after a failed run: {e}");
-        }
+        ctx.starting.note_blank(&ctx.paths, false);
     }
     done
 }

@@ -337,16 +337,17 @@ impl Server {
         let mut background = Vec::new();
         let accept = self.accept_loop();
         tokio::pin!(accept, shutdown);
-        loop {
+        let cut_short = loop {
             tokio::select! {
                 r = &mut accept => return r,
                 () = &mut shutdown => {
                     // First of all, so a kill that lands while the work winds down charges
                     // no realm.
-                    if self.ctx.starting.is_on() {
+                    let on = self.ctx.starting.is_on();
+                    if on {
                         self.ctx.starting.stop(&self.ctx.paths);
                     }
-                    break;
+                    break on;
                 }
                 () = self.ctx.starting.wait_done(), if background.is_empty() => {
                     background = vec![
@@ -359,22 +360,30 @@ impl Server {
                     ];
                 }
             }
-        }
+        };
         // Stop the poll and the tick so nothing new starts; the final flush takes each
         // realm's lock behind whatever is running.
         for task in &background {
             task.abort();
         }
-        if let Some(work) = start_up {
-            // Stopped, not failed: the work ends before the note goes, so nothing writes it
-            // again, and the next start does the work before it serves.
+        // Start-up work that had finished leaves nothing to wait for. Work the stop cut short
+        // ends before anything else, so nothing writes the note again; the note stays
+        // `stopping` through the final flush, which opens the stores too, so an end there
+        // charges no realm and keeps the count this start carried. The next start does the
+        // work before it serves.
+        if let Some(work) = start_up.filter(|_| cut_short) {
             work.abort();
             let _ = work.await;
             crate::startup::wind_down(&self.ctx).await;
-            crate::start_note::clear(&self.ctx.paths);
         }
         eprintln!("admin: shutting down; flushing staged events");
-        final_flush(&self.ctx).await
+        #[cfg(feature = "test-hooks")]
+        crate::startup::test_hold(&self.ctx.paths, "final-flush").await;
+        let flushed = final_flush(&self.ctx).await;
+        if cut_short {
+            crate::start_note::clear(&self.ctx.paths);
+        }
+        flushed
     }
 
     async fn accept_loop(&self) -> Result<(), NbmError> {

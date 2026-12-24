@@ -18,6 +18,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 pub struct Stack {
     _serial: Option<MutexGuard<'static, ()>>,
     root: PathBuf,
+    /// admin's run directory, on the host's tmpfs below /run (contract §2.3).
+    run: PathBuf,
     project: String,
     image: String,
     seccomp: PathBuf,
@@ -92,14 +94,17 @@ impl Stack {
             "stack root {} is not absolute",
             root.display()
         );
+        let run = PathBuf::from("/run").join(&project).join("admin");
         // prepare-mounts creates the root itself: it refuses one the caller owns.
         let mut sudo = Command::new("sudo");
         sudo.args(["-n", "sh"])
             .arg(repo_file("deploy/prepare-mounts.sh"))
-            .arg(&root);
+            .arg(&root)
+            .arg(&run);
         let mut stack = Stack {
             _serial: serial,
             root,
+            run,
             project,
             image,
             seccomp,
@@ -172,7 +177,7 @@ impl Stack {
         let req = serde_json::json!({"v": 1, "id": "ct", "op": op, "actor": "operator:test", "args": args});
         let mut cmd = Command::new("sudo");
         cmd.args(["-n", "python3", "-c", CLIENT])
-            .arg(self.root.join("run/niobiumm/admin/admin.sock"))
+            .arg(self.run.join("admin.sock"))
             .arg(req.to_string());
         let out = run_ok(cmd);
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
@@ -259,6 +264,7 @@ impl Stack {
         cmd.args(args)
             .env("NBM_IMAGE", &self.image)
             .env("NBM_MOUNT_ROOT", &self.root)
+            .env("NBM_ADMIN_RUN_DIR", &self.run)
             .env("NBM_SECCOMP_DIR", &self.seccomp);
         cmd
     }
@@ -605,9 +611,11 @@ impl Drop for Stack {
             ),
             Err(e) => eprintln!("cannot run compose down: {e}"),
         }
+        let run_parent = self.run.parent().unwrap_or(&self.run);
         match Command::new("sudo")
             .args(["-n", "rm", "-rf"])
             .arg(&self.root)
+            .arg(run_parent)
             .output()
         {
             Ok(o) if o.status.success() => {}

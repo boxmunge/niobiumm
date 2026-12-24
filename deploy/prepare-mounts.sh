@@ -8,6 +8,10 @@ set -eu
 
 root=${1%/}
 die() { echo "prepare-mounts: $1" >&2; exit 1; }
+case $root in
+    /?*) ;;
+    *) die "the mount root must be an absolute path below /" ;;
+esac
 
 # owned_by_root <dir> <sticky-ok>: root-owned, not a link, and not writable by group or others
 # (a sticky directory may be, when sticky-ok is 1: /tmp style).
@@ -23,7 +27,14 @@ owned_by_root() {
 
 parent=$(dirname "$root")
 [ -d "$parent" ] || mkdir -p "$parent"
-owned_by_root "$parent" 1
+# Every directory up to / is checked, not only the parent: a user who could rename any of
+# them could swap the tree below between these checks and the writes that follow.
+dir=$parent
+while :; do
+    owned_by_root "$dir" 1
+    [ "$dir" = / ] && break
+    dir=$(dirname "$dir")
+done
 
 if [ -e "$root" ] || [ -L "$root" ]; then
     owned_by_root "$root" 0

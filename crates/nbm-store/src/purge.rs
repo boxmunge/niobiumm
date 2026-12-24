@@ -54,10 +54,11 @@ pub fn purge_expired(tx: &Transaction, now: i64) -> Result<Purged, StoreError> {
         "DELETE FROM refresh_tokens WHERE family_id IN (SELECT family_id FROM families \
          WHERE revoked_at < ?1 OR idle_expires_at < ?1 OR absolute_expires_at < ?1)",
         cut,
-    )? + run(
+    )?
+    .saturating_add(run(
         "DELETE FROM refresh_tokens WHERE used_at < ?1",
         now.saturating_sub(USED_TOKEN_KEPT_SECS),
-    )?;
+    )?);
     Ok(Purged {
         codes: run("DELETE FROM codes WHERE expires_at < ?1", now)?,
         ceremonies: run("DELETE FROM ceremonies WHERE expires_at < ?1", now)?,

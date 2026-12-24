@@ -317,7 +317,7 @@ pub fn remove_left_placeholders(paths: &Paths, live: &BTreeSet<String>) -> usize
         }
     };
     let (d, listing) = listing;
-    let mut removed = 0;
+    let mut removed: usize = 0;
     for name in &listing.names {
         let Some(stem) = name.to_bytes().strip_suffix(b".sqlite-journal") else {
             continue;
@@ -339,7 +339,7 @@ pub fn remove_left_placeholders(paths: &Paths, live: &BTreeSet<String>) -> usize
                 }
             });
         match gone {
-            Ok(true) => removed += 1,
+            Ok(true) => removed = removed.saturating_add(1),
             Ok(false) => {}
             Err(e) => eprintln!(
                 "admin: cannot remove {}/{}; it is left as it is: {e}",

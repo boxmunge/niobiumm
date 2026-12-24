@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// How many leftover temp names [`atomic_write`] skips before it gives up.
+const TEMP_TRIES: u32 = 16;
+
 /// A file's identity and every attribute a write changes, to tell whether it is still the file seen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileId {
@@ -58,18 +61,36 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut tmp_name = std::ffi::OsString::from(".");
-    tmp_name.push(name);
-    tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
-    let tmp = dir.join(tmp_name);
+    // A temp file a killed process left under the same name (a container's process id
+    // repeats) is skipped, never reused: the next sequence number is tried.
+    let (tmp, mut f) = 'found: {
+        for _ in 0..TEMP_TRIES {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let mut tmp_name = std::ffi::OsString::from(".");
+            tmp_name.push(name);
+            tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+            let tmp = dir.join(tmp_name);
+            let opened = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&tmp);
+            match opened {
+                Ok(f) => break 'found (tmp, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "{TEMP_TRIES} temp names beside {} are already taken",
+                path.display()
+            ),
+        ));
+    };
 
     let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
         f.set_permissions(Permissions::from_mode(mode))?; // exact mode, whatever the umask
         f.write_all(bytes)?;
         f.sync_all()?;
@@ -104,6 +125,23 @@ mod tests {
             0o640
         );
         assert_eq!(fs::read_dir(&d).unwrap().count(), 1, "no temp file left");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_leftover_temp_name_is_skipped() {
+        let d = tmpdir("awleft");
+        let p = d.join("f");
+        let next = SEQ.load(Ordering::Relaxed);
+        for seq in next..next.saturating_add(4) {
+            fs::write(
+                d.join(format!(".f.tmp.{}.{seq}", std::process::id())),
+                b"old",
+            )
+            .unwrap();
+        }
+        atomic_write(&p, b"new", 0o600).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"new");
         fs::remove_dir_all(&d).unwrap();
     }
 

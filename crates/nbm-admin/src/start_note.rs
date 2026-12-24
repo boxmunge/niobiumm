@@ -7,9 +7,10 @@
 //! start-up work it is empty, so a start that ends there names no realm.
 //!
 //! A stop rewrites it first of all, before the work winds down, as `stopping` followed by
-//! the step it interrupts, if any (`stopping <step> <realm_id> <ends>`), and removes it once
-//! the work has ended. A start that ends while the note says `stopping` (a stop that did not
-//! finish before the kill) charges no realm.
+//! the step it interrupts, if any (`stopping <step> <realm_id> <ends>`), then, when this
+//! start carries a count of one for another step, `carry <step> <realm_id>`; it removes the
+//! note once the work has ended. A start that ends while the note says `stopping` (a stop
+//! that did not finish before the kill) charges no realm and keeps the count it carried.
 use crate::paths::Paths;
 use crate::server::io_fail;
 use nbm_types::{NbmError, RealmId};
@@ -28,13 +29,33 @@ pub(crate) fn path(paths: &Paths) -> PathBuf {
     paths.admin_dir().join("starting")
 }
 
+/// A realm step that ended one start and has not yet run to its end since.
+pub(crate) type Strike = (String, RealmId);
+
 /// What the note says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Note {
     /// A realm's step was running.
     Doing(Doing),
-    /// A stop was under way, during the step named if any.
-    Stopping(Option<Doing>),
+    /// A stop was under way, during the step `doing` if any, while the start carried a count
+    /// of one for the step `carry` (when it is not `doing`'s own).
+    Stopping {
+        doing: Option<Doing>,
+        carry: Option<Strike>,
+    },
+}
+
+impl Note {
+    /// The step whose count of one a start that ended here carries over.
+    pub(crate) fn strike(self) -> Option<Strike> {
+        match self {
+            Note::Doing(d) => Some((d.step, d.id)),
+            Note::Stopping { doing, carry } => doing
+                .filter(|d| d.ends > 0)
+                .map(|d| (d.step, d.id))
+                .or(carry),
+        }
+    }
 }
 
 fn doing(step: &str, id: &str, ends: &str) -> Option<Doing> {
@@ -48,24 +69,26 @@ fn doing(step: &str, id: &str, ends: &str) -> Option<Doing> {
     }
 }
 
+fn carry(step: &str, id: &str) -> Option<Strike> {
+    RealmId::parse(id).ok().map(|id| (step.to_owned(), id))
+}
+
 /// What the note says; `None` for an empty note or one it can't read (logged): a start that
 /// ended there is charged to no realm.
 pub(crate) fn parse(text: &str) -> Option<Note> {
     let line = text.lines().next()?;
-    let mut parts = line.split(' ');
-    let parsed = match (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) {
-        (Some("doing"), Some(step), Some(id), Some(ends), None) => {
-            doing(step, id, ends).map(Note::Doing)
-        }
-        (Some("stopping"), None, None, None, None) => Some(Note::Stopping(None)),
-        (Some("stopping"), Some(step), Some(id), Some(ends), None) => {
-            doing(step, id, ends).map(|d| Note::Stopping(Some(d)))
+    let parts: Vec<&str> = line.split(' ').collect();
+    let stopping = |doing, carry| Some(Note::Stopping { doing, carry });
+    let parsed = match parts.as_slice() {
+        ["doing", step, id, ends] => doing(step, id, ends).map(Note::Doing),
+        ["stopping"] => stopping(None, None),
+        ["stopping", "carry", step, id] => carry(step, id).and_then(|c| stopping(None, Some(c))),
+        ["stopping", step, id, ends] => doing(step, id, ends).and_then(|d| stopping(Some(d), None)),
+        ["stopping", step, id, ends, "carry", cstep, cid] => {
+            match (doing(step, id, ends), carry(cstep, cid)) {
+                (Some(d), Some(c)) => stopping(Some(d), Some(c)),
+                _ => None,
+            }
         }
         _ => None,
     };
@@ -87,15 +110,23 @@ pub(crate) fn mark(paths: &Paths, doing: &Doing) -> Result<(), NbmError> {
     )
 }
 
-/// Rewrites the note to say a stop is under way, during `doing` if a realm's step runs.
-pub(crate) fn stopping(paths: &Paths, doing: Option<&Doing>) -> Result<(), NbmError> {
-    write(
-        paths,
-        &doing.map_or_else(
-            || "stopping\n".to_owned(),
-            |d| format!("stopping {} {} {}\n", d.step, d.id, d.ends),
-        ),
-    )
+/// Rewrites the note to say a stop is under way, during `doing` if a realm's step runs, and
+/// carrying the count of one of `carry` when that is another step.
+pub(crate) fn stopping(
+    paths: &Paths,
+    doing: Option<&Doing>,
+    carry: Option<&Strike>,
+) -> Result<(), NbmError> {
+    let mut text = "stopping".to_owned();
+    if let Some(d) = doing {
+        text.push_str(&format!(" {} {} {}", d.step, d.id, d.ends));
+    }
+    let own = doing.map(|d| (d.step.as_str(), d.id));
+    if let Some((step, id)) = carry.filter(|c| own != Some((c.0.as_str(), c.1))) {
+        text.push_str(&format!(" carry {step} {id}"));
+    }
+    text.push('\n');
+    write(paths, &text)
 }
 
 fn write(paths: &Paths, text: &str) -> Result<(), NbmError> {
@@ -145,14 +176,36 @@ mod tests {
         let blanked = std::fs::read(path(&paths)).unwrap();
         assert_eq!(parse(&text), Some(Note::Doing(doing.clone())));
         assert!(blanked.is_empty());
-        stopping(&paths, Some(&doing)).unwrap();
+        let own = ("recovery".to_owned(), b);
+        stopping(&paths, Some(&doing), Some(&own)).unwrap();
         let stopped = std::fs::read_to_string(path(&paths)).unwrap();
-        stopping(&paths, None).unwrap();
+        stopping(&paths, None, None).unwrap();
         let idle = std::fs::read_to_string(path(&paths)).unwrap();
+        let other = ("flush".to_owned(), b);
+        stopping(&paths, None, Some(&other)).unwrap();
+        let idle_carry = std::fs::read_to_string(path(&paths)).unwrap();
+        let first = Doing {
+            ends: 0,
+            ..doing.clone()
+        };
+        stopping(&paths, Some(&first), Some(&other)).unwrap();
+        let both = std::fs::read_to_string(path(&paths)).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(stopped, format!("stopping recovery {b} 1\n"));
-        assert_eq!(parse(&stopped), Some(Note::Stopping(Some(doing))));
-        assert_eq!(parse(&idle), Some(Note::Stopping(None)));
+        let stopping = |doing, carry| Some(Note::Stopping { doing, carry });
+        assert_eq!(parse(&stopped), stopping(Some(doing.clone()), None));
+        assert_eq!(parse(&idle), stopping(None, None));
+        assert_eq!(idle_carry, format!("stopping carry flush {b}\n"));
+        assert_eq!(parse(&idle_carry), stopping(None, Some(other.clone())));
+        assert_eq!(both, format!("stopping recovery {b} 0 carry flush {b}\n"));
+        assert_eq!(
+            parse(&both),
+            stopping(Some(first.clone()), Some(other.clone()))
+        );
+        assert_eq!(parse(&both).unwrap().strike(), Some(other.clone()));
+        assert_eq!(parse(&stopped).unwrap().strike(), Some(own));
+        assert_eq!(parse(&idle).unwrap().strike(), None);
+        assert_eq!(parse(&format!("stopping carry flush {b} x\n")), None);
         assert_eq!(parse(""), None);
         assert_eq!(parse("garbage\n"), None);
         assert_eq!(parse(&format!("doing flush {b}\n")), None);

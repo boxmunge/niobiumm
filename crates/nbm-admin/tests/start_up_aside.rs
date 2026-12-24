@@ -323,6 +323,81 @@ async fn stops_cut_short_by_a_kill_during_a_slow_step_set_nothing_aside() {
     assert!(!aside_file(&env).exists());
 }
 
+/// A start that carries a count of one for shop's flush, stopped during blog's migration or
+/// between steps and killed before the stop finished: the next start still holds that
+/// count, so one more end in shop's flush sets shop aside.
+#[tokio::test]
+async fn a_stop_cut_short_keeps_a_carried_count_wherever_it_lands() {
+    for during_migration in [true, false] {
+        let env = Env::new();
+        let mut signer = env.start_signer().await;
+        env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+            .await;
+        env.make_realm(&mut signer, BLOG, "blog", RealmOpts::default())
+            .await;
+        set_note(&env, &format!("doing flush {SHOP} 0\n"));
+        let (point, running, carried) = if during_migration {
+            (
+                format!("migration-{BLOG}"),
+                format!("doing migration {BLOG} 0\n"),
+                format!("stopping migration {BLOG} 0 carry flush {SHOP}\n"),
+            )
+        } else {
+            (
+                "between-steps".to_owned(),
+                String::new(),
+                format!("stopping carry flush {SHOP}\n"),
+            )
+        };
+        let held = hold(&env, &point);
+        let stopping = hold(&env, "stopping");
+        let blog = hold(&env, &format!("migration-{BLOG}"));
+        let (rt, stop) = start_stoppable(&env);
+        wait_note(&env, &format!("doing migration {BLOG} 0\n")).await;
+        if !during_migration {
+            std::fs::remove_file(&blog).unwrap();
+        }
+        wait_note(&env, &running).await;
+        stop.send(()).unwrap();
+        wait_note(&env, &carried).await;
+        kill(rt).await;
+        for h in [&held, &stopping, &blog] {
+            let _ = std::fs::remove_file(h);
+        }
+
+        let flush = hold(&env, &format!("flush-{SHOP}"));
+        let rt = start_killable(&env);
+        wait_note(&env, &format!("doing flush {SHOP} 1\n")).await;
+        kill(rt).await;
+        std::fs::remove_file(&flush).unwrap();
+        let admin = env.start_admin(LONG).await;
+        wait_gone(&note(&env)).await;
+        assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
+        assert_eq!(state_of(&admin, "blog").await, "ready");
+    }
+}
+
+/// A start that refuses to start after reading the note (its socket path holds a file that
+/// is not a socket) exits with the earlier start's note as it was.
+#[tokio::test]
+async fn a_refused_start_leaves_the_earlier_note_unchanged() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    let text = format!("doing flush {SHOP} 0\n");
+    set_note(&env, &text);
+    let sock = admin_dir(&env).join("admin.sock");
+    std::fs::write(&sock, b"not a socket").unwrap();
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    assert!(nbm_admin::Server::bind(cfg).await.is_err());
+    assert_eq!(note_text(&env).as_deref(), Some(text.as_str()));
+    std::fs::remove_file(&sock).unwrap();
+    let admin = env.start_admin(LONG).await;
+    wait_gone(&note(&env)).await;
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+}
+
 #[tokio::test]
 async fn tombstoning_a_realm_set_aside_releases_it() {
     let env = Env::new();

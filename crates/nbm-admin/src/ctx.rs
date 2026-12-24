@@ -309,6 +309,15 @@ impl RealmTable {
         }
     }
 
+    /// Whether an append to the instance journal failed after writing its line: until the next
+    /// start reads the file again, nobody here knows whether that line counts.
+    pub fn instance_unsettled(&self) -> bool {
+        match &*self.locked() {
+            Table::Open(j) => j.is_poisoned(),
+            Table::TooNew(_) => false,
+        }
+    }
+
     /// Whether the instance journal holds a tombstone for this realm; `None` when it is too
     /// new to read.
     pub fn tombstoned(&self, id: &RealmId) -> Option<bool> {

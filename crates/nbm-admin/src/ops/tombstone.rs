@@ -80,6 +80,25 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         .append_tombstoned(now, &Actor::Socket(&who.actor), &id);
     let instance_head = match appended {
         Ok(h) => h,
+        Err(e) if ctx.realms.instance_unsettled() => {
+            // The line may be in the file although its sync failed: whether the realm is
+            // tombstoned is decided by the next start, which reads the file again and finishes
+            // or undoes the tombstone from its intent. The intent (and any record set aside)
+            // stays for that.
+            eprintln!(
+                "admin: the tombstone line of {id} was written but not synced ({}); restart admin to settle it",
+                e.message
+            );
+            return Err(NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!(
+                    "The tombstone of the realm was written to the instance journal, but the write could not be synced: {}",
+                    e.message
+                ),
+                "Check the journal volume, then restart admin: start-up finishes the tombstone if its line is on disk and undoes it if not.",
+            ));
+        }
         Err(e) => {
             let p = paths.clone();
             let removed = ctx

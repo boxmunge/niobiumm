@@ -29,6 +29,13 @@ fn intent_gone(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
 /// `realm.tombstone`: the tombstone in the instance journal is the commit point.
 pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Result<Outcome, Fail> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
+    if !tombstoned && ctx.realms.instance_unsettled() {
+        // The tombstone's line may be in the file although this process never applied it.
+        return Err(Fail::Retry(internal(
+            format!("the instance journal could not sync its last line, which may tombstone {id}"),
+            "Check the journal volume, then restart admin: start-up reads the instance journal again and finishes or undoes the tombstone.",
+        )));
+    }
     if !tombstoned {
         // An operation's record a refused tombstone set aside comes back with the realm.
         ctx.pool

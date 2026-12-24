@@ -207,6 +207,41 @@ async fn tombstone_rolls_forward_after_signer() {
     tombstone_forward("tombstone.signer").await;
 }
 
+/// The tombstone's line reached the instance journal but its sync failed: the op is refused
+/// with its intent kept (a retry in this process leaves it too), and the next start, which
+/// reads the line, finishes the tombstone.
+#[tokio::test]
+async fn tombstone_whose_line_was_not_synced_is_settled_by_the_next_start() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let instance = l.admin.ctx.paths.instance_journal();
+    std::env::set_var("NBM_TEST_FAIL_SYNC", &instance);
+    let r = l.admin.call("realm.tombstone", tombstone_args()).await;
+    std::env::remove_var("NBM_TEST_FAIL_SYNC");
+    assert_eq!(refused(&r).0, "internal");
+    let intent = l.env.lib(&format!("witness/{id}.intent"));
+    assert!(intent.exists());
+    let retried = nbm_admin::recover_realm(&l.admin.ctx, rid(&id)).await;
+    assert!(matches!(retried, Some((_, nbm_admin::Outcome::Unresolved(_)))));
+    assert!(intent.exists());
+    let copy = Env::new();
+    copy_root(&l.env, &copy);
+    let b = restart(copy).await;
+    assert_eq!(
+        b.admin.recovery,
+        vec![(
+            id.clone(),
+            "realm.tombstone".into(),
+            "rolled_forward".into()
+        )]
+    );
+    assert_tombstoned(&b, &id).await;
+}
+
 /// The signer was gone when the tombstone ran: its intent stays, and the next start drops
 /// the keys and removes it.
 #[tokio::test]

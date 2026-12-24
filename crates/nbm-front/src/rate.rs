@@ -8,7 +8,7 @@
 use crate::log::{Level, Line};
 use crate::mw::client_ip::IpRateKey;
 use crate::rate_browser::{BrowserKey, BUCKET_WINDOWS};
-use crate::rate_table::{Added, CountTable, KeyBudget};
+use crate::rate_table::{AddedAll, CountTable, KeyBudget};
 use crate::realm_ctx::RealmCtx;
 use nbm_store::limits::Effective;
 use nbm_store::StoreError;
@@ -456,11 +456,29 @@ impl MemKey {
     }
 }
 
+/// What a limiter's full table does with a new key once every key it holds for the realm is
+/// at its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    /// Let it through uncounted: for limiters whose requests write nothing.
+    Uncounted,
+    /// Count the request in one count shared by every new key of the realm's table, up to
+    /// [`SHARED_KEYS`] times the request's limit a window, and refuse it past that: for
+    /// limiters whose requests write to the store.
+    Shared,
+}
+
+/// A full table's shared count, in keys' worth of the limit: as many requests as one IPv6
+/// `/48` may make. Traffic that is not a flood never fills a table (that takes hundreds of
+/// keys each at its limit in one window), so it never meets this count.
+pub const SHARED_KEYS: u32 = 4;
+
 /// A success-path limiter: fixed windows, counted in memory, per realm, within the process's
 /// key budget (`rate_table`). Lost on restart.
 pub struct VolumeLimiter {
     name: &'static str,
     window: i64,
+    when_full: WhenFull,
     table: CountTable<MemKey>,
 }
 
@@ -468,30 +486,60 @@ impl VolumeLimiter {
     /// The window is non-zero by type, so the window arithmetic never divides by zero. `name`
     /// is the limiter as the log names it.
     #[must_use]
-    pub fn new(name: &'static str, window_secs: NonZeroU32, budget: Arc<KeyBudget>) -> Self {
+    pub fn new(
+        name: &'static str,
+        window_secs: NonZeroU32,
+        when_full: WhenFull,
+        budget: Arc<KeyBudget>,
+    ) -> Self {
         let window = i64::from(window_secs.get());
         Self {
             name,
             window,
+            when_full,
             table: CountTable::new(window, budget),
         }
     }
 
     /// Counts one request from `key` in `realm` at `now` and says whether it may proceed
-    /// under `limit` requests a window. A throttled request is not counted. A new key the key
-    /// budget has no room for (see `rate_table`) is refused until the window ends; a new key
-    /// the realm's table has no room for, because every key it holds is at its limit, is let
-    /// through uncounted, and logged.
+    /// under `limit` requests a window; as [`Self::allow_all`] with one key.
     pub fn allow(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> Decision {
-        match self.table.add(realm, &MemKey::of(key), now, Some(limit)) {
-            Added::Counted(_) => Decision::Allowed,
-            Added::Full => {
-                self.table.note_full(realm, self.name);
+        self.allow_all(realm, &[(key.clone(), limit)], now)
+    }
+
+    /// Counts one request under each of `keys` (with its limit a window) in `realm` at `now`
+    /// and says whether it may proceed. A key at its limit refuses the request, and a refused
+    /// request counts under none of its keys. A new key the key budget has no room for (see
+    /// `rate_table`) is refused until the window ends. A new key the realm's table has no room
+    /// for, because every key it holds is at its limit, is let through uncounted or counted in
+    /// the table's shared count (see [`WhenFull`]), and logged.
+    pub fn allow_all(&self, realm: &RealmId, keys: &[(RateKey, u32)], now: i64) -> Decision {
+        let shared = match self.when_full {
+            WhenFull::Uncounted => None,
+            WhenFull::Shared => keys
+                .iter()
+                .map(|(_, l)| *l)
+                .min()
+                .map(|l| l.saturating_mul(SHARED_KEYS)),
+        };
+        let mem: Vec<_> = keys.iter().map(|(k, l)| (MemKey::of(k), *l)).collect();
+        match self.table.add_all(realm, &mem, now, shared) {
+            AddedAll::Counted => Decision::Allowed,
+            AddedAll::Uncounted | AddedAll::Shared => {
+                self.table.note_full(realm, self.name, shared);
                 Decision::Allowed
             }
-            Added::AtCap(_) | Added::Untracked => Decision::Throttled {
-                retry_after: until_window_end(now, self.window),
-            },
+            AddedAll::SharedFull => {
+                self.table.note_full(realm, self.name, shared);
+                self.throttled(now)
+            }
+            AddedAll::AtCap | AddedAll::Untracked => self.throttled(now),
+        }
+    }
+
+    fn throttled(&self, now: i64) -> Decision {
+        Decision::Throttled {
+            retry_after: until_window_end(now, self.window),
         }
     }
 
@@ -536,18 +584,22 @@ pub struct VolumeLimiters {
 }
 
 impl VolumeLimiters {
-    /// All seven count against `budget`.
+    /// All seven count against `budget`. The three whose requests write to the store (a
+    /// ceremony, a code, a gate session) count new keys in a shared count when full; the
+    /// others are keyed by client or member, or write nothing.
     #[must_use]
     pub fn new(budget: &Arc<KeyBudget>) -> Self {
-        let limiter = |name| VolumeLimiter::new(name, MINUTE, Arc::clone(budget));
+        let per_min = |name, full| VolumeLimiter::new(name, MINUTE, full, Arc::clone(budget));
+        let per_10 =
+            |name| VolumeLimiter::new(name, TEN_MINUTES, WhenFull::Uncounted, Arc::clone(budget));
         Self {
-            ceremony_start: limiter("ceremony_start"),
-            authorize: limiter("authorize"),
-            token_per_client: limiter("token_per_client"),
-            userinfo: limiter("userinfo"),
-            gate_callback: limiter("gate_callback"),
-            passkey_changes: VolumeLimiter::new("passkey_changes", TEN_MINUTES, Arc::clone(budget)),
-            passkey_renames: VolumeLimiter::new("passkey_renames", TEN_MINUTES, Arc::clone(budget)),
+            ceremony_start: per_min("ceremony_start", WhenFull::Shared),
+            authorize: per_min("authorize", WhenFull::Shared),
+            token_per_client: per_min("token_per_client", WhenFull::Uncounted),
+            userinfo: per_min("userinfo", WhenFull::Uncounted),
+            gate_callback: per_min("gate_callback", WhenFull::Shared),
+            passkey_changes: per_10("passkey_changes"),
+            passkey_renames: per_10("passkey_renames"),
         }
     }
 

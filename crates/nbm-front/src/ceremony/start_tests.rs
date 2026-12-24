@@ -124,3 +124,31 @@ async fn a_members_reauthentication_and_passkey_add_do_not_spend_the_address_sta
         assert!(r.is_ok(), "{kind:?}: {r:?}");
     }
 }
+
+/// A start its `/48` count refuses is counted under neither key, so one allocation's starts
+/// past its wide limit never fill the realm's start counts with its many `/64` keys.
+#[tokio::test]
+async fn a_start_its_wide_prefix_refuses_counts_under_no_key() {
+    let front = Front::new();
+    let realm = front.realm().await;
+    let now = realm.clock.now();
+    let per_min = realm
+        .config
+        .realm
+        .effective_limits()
+        .ceremony_starts_per_ip_per_min;
+    let starts = &front.state.volume().ceremony_start;
+    let narrow = |n: u16| ClientIp(std::net::IpAddr::from([0x2001, 0xdb8, 7, n, 0, 0, 0, 1]));
+    let wide = RateKey::Ip(narrow(0).wide_rate_key().unwrap());
+    let wide_limit = per_min.saturating_mul(4);
+    while starts.allow(&realm.realm_id, &wide, now, wide_limit) == Decision::Allowed {}
+    let held = starts.keys(&realm.realm_id);
+    for n in 1..=50 {
+        assert!(matches!(
+            try_start(&front, &realm, &narrow(n)).await,
+            Err(StartError::Throttled(_))
+        ));
+    }
+    assert_eq!(starts.keys(&realm.realm_id), held);
+    assert_eq!(count(&front, "ceremonies"), 0);
+}

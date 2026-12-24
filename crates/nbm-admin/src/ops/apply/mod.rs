@@ -166,6 +166,25 @@ pub(crate) fn others_for(
     }
 }
 
+/// A role is created at the apply's time, and `front` tells it from an earlier role of the
+/// same name by that time; a purge is never earlier than the journal's last entry, so a
+/// clock reading earlier than that entry could stamp the new role with the old one's time.
+fn clock_for_new_roles(plan: &ApplyPlan, now: i64, journal: &JournalFile) -> Result<(), NbmError> {
+    if plan.diff.roles_created.is_empty() {
+        return Ok(());
+    }
+    let last = JournalFile::summarise(journal.path())?.last_at;
+    match last.filter(|l| now < *l) {
+        None => Ok(()),
+        Some(l) => Err(NbmError::new(
+            ErrorCode::Conflict,
+            Some("/args/spec/roles".into()),
+            format!("The clock reads earlier than the last journal entry (clock {now}, entry {l}), so no role can be created; nothing was applied."),
+            "Correct the host clock, then retry.",
+        )),
+    }
+}
+
 impl Update {
     fn run(self) -> Result<Value, NbmError> {
         let (paths, id) = (&self.paths, &self.realm_id);
@@ -195,6 +214,7 @@ impl Update {
         let to_remove = effects::planned_removals(paths, id, &plan.target)?;
         if plan.revision_bumped || plan.minted.is_some() {
             let mut journal = JournalFile::open(&paths.realm_journal(id))?;
+            clock_for_new_roles(&plan, now, &journal)?;
             effects::run_commit(
                 effects::Commit {
                     paths,

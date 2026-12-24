@@ -196,8 +196,11 @@ fn standing(t: &Tokens, p: &Presented, now: i64) -> Standing {
     }
     if let Some((hash, rotated_at)) = t.previous {
         // A request whose clock reads earlier than the rotation (it read the time before a
-        // concurrent one that reached the store first, or the clock stepped back) is within.
-        let within = now.saturating_sub(rotated_at) < RETRY_WINDOW_SECS;
+        // concurrent one that reached the store first, or the clock stepped back) is within,
+        // by less than the window: a rotation stamped by a clock far ahead keeps no token in
+        // the window for as long as that skew lasts.
+        let age = now.saturating_sub(rotated_at);
+        let within = (1 - RETRY_WINDOW_SECS..RETRY_WINDOW_SECS).contains(&age);
         if within && p.generation.checked_add(1) == Some(t.generation) {
             return if p.token_hash == hash && t.sibling.is_none() {
                 Standing::Retry

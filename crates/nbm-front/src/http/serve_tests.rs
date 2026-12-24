@@ -31,13 +31,42 @@ async fn start(limits: Limits) -> (SocketAddr, oneshot::Sender<()>, crate::log::
     let app = Router::new()
         .route("/", get(|| async { "ok" }))
         .route("/slow", get(std::future::pending::<()>))
-        .route("/big", get(|| async { vec![b'a'; BIG] }));
+        .route("/big", get(|| async { vec![b'a'; BIG] }))
+        .route(
+            "/pieces",
+            get(|| async { axum::body::Body::new(Pieces(BIG)) }),
+        );
     let (log, cap) = Logger::capture();
     let (stop, stopped) = oneshot::channel::<()>();
     tokio::spawn(run(listener, app, log, limits, async move {
         let _ = stopped.await;
     }));
     (addr, stop, cap)
+}
+
+/// An answer of `.0` bytes handed over 8 KiB at a time, as front hands over its answers.
+struct Pieces(usize);
+
+impl axum::body::HttpBody for Pieces {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let n = self.0.min(8 * 1024);
+        self.0 = self.0.saturating_sub(n);
+        std::task::Poll::Ready((n > 0).then(|| Ok(hyper::body::Frame::data(vec![b'p'; n].into()))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0 == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(u64::try_from(self.0).unwrap())
+    }
 }
 
 /// Reads until the server closes the connection; `None` if it stays open past `within`.
@@ -250,19 +279,24 @@ async fn an_answer_read_slowly_ends_within_the_write_limit_however_often_buffers
         ..SHORT
     };
     let (addr, _stop, _) = start(limits).await;
-    let mut s = send(addr, "/big").await;
-    // Read a little at a time, often enough that no single wait passes the grace, so the
-    // connection's buffer drains many times over: the answer as a whole is still bounded.
+    let s = send(addr, "/pieces").await;
+    // Drain whatever has arrived every few milliseconds, so no single wait passes the grace
+    // and the connection's buffer drains many times over: the answer as a whole is still
+    // bounded, and the connection closes before all of it has gone.
     let started = std::time::Instant::now();
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u8; 256 * 1024];
     let mut got = 0;
-    let closed = loop {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        match s.read(&mut buf).await {
-            Ok(0) | Err(_) => break true,
-            Ok(n) => got += n,
+    let closed = 'read: loop {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        loop {
+            match s.try_read(&mut buf) {
+                Ok(0) => break 'read true,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break 'read true,
+            }
         }
-        if started.elapsed() > Duration::from_secs(5) {
+        if got >= BIG || started.elapsed() > Duration::from_secs(10) {
             break false;
         }
     };

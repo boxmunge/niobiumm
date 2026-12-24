@@ -7,6 +7,7 @@ use crate::paths::Paths;
 use nbm_types::RealmId;
 use rustix::fs::{self as rfs, AtFlags, Dir, Mode, OFlags};
 use rustix::io::Errno;
+use std::collections::BTreeSet;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -264,8 +265,13 @@ impl SharedDir {
     }
 }
 
-/// Removes a realm's store and its `-wal`, `-shm` and `-journal`, whatever each one is,
-/// through a checked handle on the store directory. Every name is tried.
+/// Removes a realm's store and its `-wal` and `-shm`, whatever each one is, through a
+/// checked handle on the store directory. Every name is tried.
+///
+/// The `-journal` placeholder stays while admin runs: a read of the realm that started before
+/// the removal may still be on its way to SQLite's first read, which looks for a journal at
+/// that name, and only admin's placeholder there keeps any other file from being taken for
+/// one. [`remove_left_placeholders`] removes it at the next start.
 ///
 /// # Errors
 /// The first name that could not be removed (or the directory, if it was refused).
@@ -275,7 +281,7 @@ pub fn remove_store_files(paths: &Paths, id: &RealmId) -> Result<(), (PathBuf, i
         return Ok(());
     };
     let mut first = None;
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in ["", "-wal", "-shm"] {
         let name = format!("{id}.sqlite{suffix}");
         let removed = CString::new(name.as_str())
             .map_err(io::Error::other)
@@ -285,6 +291,64 @@ pub fn remove_store_files(paths: &Paths, id: &RealmId) -> Result<(), (PathBuf, i
         }
     }
     first.map_or(Ok(()), Err)
+}
+
+/// The most store-directory entries one start-up pass over placeholders looks at.
+const PLACEHOLDER_SCAN_MAX: usize = 4096;
+
+/// At start-up, before any store is read, removes each `<id>.sqlite-journal` whose `<id>` is
+/// not a live realm and has no store beside it (the placeholder of a removed realm, which
+/// [`remove_store_files`] leaves). Returns how many it removed. An entry that can't be looked
+/// at or removed is logged and left; a leftover placeholder is an empty file nothing reads.
+pub fn remove_left_placeholders(paths: &Paths, live: &BTreeSet<String>) -> usize {
+    let dir = paths.stores_dir();
+    let listing = match SharedDir::open(&dir).and_then(|d| {
+        d.map(|d| d.list(PLACEHOLDER_SCAN_MAX).map(|l| (d, l)))
+            .transpose()
+    }) {
+        Ok(Some(found)) => found,
+        Ok(None) => return 0,
+        Err(e) => {
+            eprintln!(
+                "admin: cannot look for left placeholders in {}: {e}",
+                dir.display()
+            );
+            return 0;
+        }
+    };
+    let (d, listing) = listing;
+    let mut removed = 0;
+    for name in &listing.names {
+        let Some(stem) = name.to_bytes().strip_suffix(b".sqlite-journal") else {
+            continue;
+        };
+        let Ok(stem) = std::str::from_utf8(stem) else {
+            continue;
+        };
+        if live.contains(stem) {
+            continue;
+        }
+        let gone = CString::new(format!("{stem}.sqlite"))
+            .map_err(io::Error::other)
+            .and_then(|store| d.contains(&store))
+            .and_then(|has_store| {
+                if has_store {
+                    Ok(false)
+                } else {
+                    d.remove(name).map(|()| true)
+                }
+            });
+        match gone {
+            Ok(true) => removed += 1,
+            Ok(false) => {}
+            Err(e) => eprintln!(
+                "admin: cannot remove {}/{}; it is left as it is: {e}",
+                dir.display(),
+                nbm_types::logtext::bytes_one_line(name.to_bytes(), 80)
+            ),
+        }
+    }
+    removed
 }
 
 fn list(fd: BorrowedFd<'_>, max: usize) -> io::Result<Listing> {

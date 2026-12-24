@@ -220,6 +220,8 @@ impl Server {
         ensure_stores_dir(&paths)?;
         crate::to_wal::clear(&paths)?;
         let realms = RealmTable::load(&paths)?;
+        let live = realms.all().0.keys().map(ToString::to_string).collect();
+        crate::shared_dir::remove_left_placeholders(&paths, &live);
         let mut stop = std::pin::pin!(stop);
         let signer = tokio::select! {
             s = SignerHandle::connect(paths.clone(), cfg.signer_uid, cfg.signer_window) => s?,

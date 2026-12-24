@@ -10,7 +10,7 @@ fn reserving_route(release: &Arc<Release>) -> axum::routing::MethodRouter {
     get(move |Extension(t): Extension<ShareTicket>| {
         let r = Arc::clone(&r);
         async move {
-            if t.reserve_largest_answer().is_err() {
+            if t.reserve_largest_answer(realm()).is_err() {
                 return "refused".into_response();
             }
             r.notified().await;
@@ -111,14 +111,14 @@ fn requests_with_a_body_are_held_under_the_body_share() {
 }
 
 /// A request as the client-IP layer hands it on, with a body still to be read.
-fn with_body(path: &str, ip: &str) -> HttpRequest<Body> {
+pub(super) fn with_body(path: &str, ip: &str) -> HttpRequest<Body> {
     let mut req = HttpRequest::post(path).body(Body::from("x=1")).unwrap();
     req.extensions_mut().insert(ClientIp(ip.parse().unwrap()));
     req
 }
 
 /// Waits for `release` in a handler, whatever the method.
-fn held_route(release: &Arc<Release>) -> axum::routing::MethodRouter {
+pub(super) fn held_route(release: &Arc<Release>) -> axum::routing::MethodRouter {
     let r = Arc::clone(release);
     axum::routing::any(move || {
         let r = Arc::clone(&r);

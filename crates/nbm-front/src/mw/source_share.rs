@@ -7,7 +7,8 @@
 //! answer being written); a few more wait up to [`SOURCE_WAIT`] for one of those, and the rest
 //! get `503` with `Retry-After` at once. There are four kinds of share:
 //! - a source's share for requests with a body: [`BODY_SHARE`] at once, [`BODY_QUEUE`]
-//!   waiting, so a source holds only a small part of the body places;
+//!   waiting, so a source holds only a small part of the body places. An app's back-channel
+//!   `POST` holds it only while its body is read, then moves to its ordinary share;
 //! - a source's share for ordinary requests without a body: [`SOURCE_SHARE`] at once,
 //!   [`SOURCE_QUEUE`] waiting;
 //! - a source's share for light requests, `GET`s with no body whose small answers take about
@@ -20,154 +21,69 @@
 //!   that reach front from one address (a container network's gateway, say) are not counted
 //!   as one browser, and a request that does not authenticate stays in its source's share.
 //!
-//! Every share is small next to front's own budgets, so one source cannot hold every body
-//! place, request place or connection: filling the body places takes
-//! `BODY_PLACES / BODY_SHARE` sources.
+//! An IPv6 source's request also holds a place in its `/48`'s share of the same kind
+//! ([`WIDE_BODY_SHARE`], [`WIDE_SOURCE_SHARE`], [`WIDE_LIGHT_SHARE`] at once, each with its
+//! queue), so the many `/56`s of one allocation add up to a little more than one source.
+//!
+//! Every share is small next to front's own budgets, so one source or `/48` cannot hold every
+//! body place, request place or connection: filling the body places takes
+//! `BODY_PLACES / BODY_SHARE` sources, or `BODY_PLACES / WIDE_BODY_SHARE` IPv6 `/48`s.
 //!
 //! An answer's bytes are counted from the moment it leaves the handler until the connection
-//! has taken its last byte, against [`SOURCE_RESPONSE_BYTES`] for its share and
-//! [`RESPONSE_BYTES`] for all shares together. A request is admitted only while both are
-//! under their budget; over either it gets `503` before its handler runs. A handler about to
-//! build one of the largest answers (the admin pages, once the member is known to be a realm
-//! admin) reserves [`MAX_RESPONSE`] first ([`ShareTicket::reserve_largest_answer`]), so a
-//! burst of them is held to the budget before any is built. Bytes are only ever counted
-//! against a request that holds its place, and given back when that hold goes, whichever way
-//! the request ends. An answer the
-//! handler has built is always sent, and counted, even when it takes the bytes past the
-//! budget: it may record a change already committed (a rotated refresh token, a new session),
-//! so it is never dropped. The answer is handed over in pieces of at most [`CHUNK`], so the
-//! connection's own buffer holds little of it at a time. No answer may be larger than
-//! [`MAX_RESPONSE`]; one that is, or one whose size is unknown, is a bug, logged and answered
-//! `500`. `GET /healthz` is exempt from all of this.
+//! has taken its last byte, against [`SOURCE_RESPONSE_BYTES`] for its share
+//! ([`WIDE_RESPONSE_BYTES`] for a `/48`'s) and `RESPONSE_BYTES` for all shares together. Only
+//! the buffer front still holds is counted: a large answer the connection has taken half of
+//! is copied down to what is left. A request is admitted only while each is under its budget;
+//! over one it gets `503` before its handler runs. A handler about to build one of the largest
+//! answers (the admin pages, once the member is known to be a realm admin) reserves
+//! `MAX_RESPONSE` first ([`ShareTicket::reserve_largest_answer`]), so a burst of them is held
+//! to the budget before any is built, and one realm's reserved and unwritten largest answers
+//! never pass [`REALM_RESPONSE_BYTES`], so no realm can take the whole budget. Bytes are only
+//! ever counted against a request that holds its place, and given back when that hold goes,
+//! whichever way the request ends. An answer the handler has built is always sent, and
+//! counted, even when it takes the bytes past the budget: it may record a change already
+//! committed (a rotated refresh token, a new session), so it is never dropped. The answer is
+//! handed over in pieces of at most [`CHUNK`], so the connection's own buffer holds little of
+//! it at a time. No answer may be larger than `MAX_RESPONSE`; one that is, or one whose size
+//! is unknown, is a bug, logged and answered `500`. `GET /healthz` is exempt from all of this.
 use crate::http::api_error::PageCode;
-use crate::http::serve::{MAX_RESPONSE, RESPONSE_BYTES};
 use crate::log::{Level, Line, Logger};
 use crate::mw::body_limit::{busy, refusal};
 use crate::mw::proxy_token::is_healthz;
 use crate::mw::request_id::{ClientIp, RouteLabel};
-use axum::body::{Body, Bytes, HttpBody};
+use axum::body::HttpBody;
 use axum::extract::{Request, State};
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::routing::Route;
-use hyper::body::Frame;
 use nbm_types::{ClientId, RealmId};
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::net::IpAddr;
-use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
-use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_layer::Layer;
 use tower_service::Service;
 
-/// The most requests with a body one source has in front at once.
-pub const BODY_SHARE: usize = 8;
-/// The most requests with a body of one source waiting for its share.
-pub const BODY_QUEUE: usize = 8;
-/// The most ordinary requests one source has in front at once.
-pub const SOURCE_SHARE: usize = 16;
-/// The most ordinary requests of one source waiting for its share; more are refused at once.
-pub const SOURCE_QUEUE: usize = 16;
-/// The most light requests one source has in front at once.
-pub const LIGHT_SHARE: usize = 32;
-/// The most light requests of one source waiting for its share.
-pub const LIGHT_QUEUE: usize = 96;
-/// The most authenticated back-channel requests one app client has in front at once.
-pub const CLIENT_SHARE: usize = 32;
-/// The most authenticated back-channel requests of one app client waiting for its share.
-pub const CLIENT_QUEUE: usize = 32;
-/// How long a request waits for its share before it gets `503`.
-pub const SOURCE_WAIT: Duration = Duration::from_secs(2);
-/// The answer bytes one share may have waiting to be written before its new requests are
-/// refused, a quarter of [`RESPONSE_BYTES`].
-pub const SOURCE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 4;
+pub(crate) use keys::ShareLimits;
+use keys::{is_back_channel, key_for, Key, Source};
+#[cfg(test)]
+use keys::{is_light, Places};
+pub use keys::{
+    BODY_QUEUE, BODY_SHARE, CLIENT_QUEUE, CLIENT_SHARE, LIGHT_QUEUE, LIGHT_SHARE,
+    REALM_RESPONSE_BYTES, SOURCE_QUEUE, SOURCE_RESPONSE_BYTES, SOURCE_SHARE, SOURCE_WAIT,
+    WIDE_BODY_QUEUE, WIDE_BODY_SHARE, WIDE_LIGHT_QUEUE, WIDE_LIGHT_SHARE, WIDE_RESPONSE_BYTES,
+    WIDE_SOURCE_QUEUE, WIDE_SOURCE_SHARE,
+};
+
 /// The largest piece of an answer handed to the connection at a time.
 pub const CHUNK: usize = 8 * 1024;
 
-/// A source: an IPv4 address or an IPv6 `/56` prefix.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Source {
-    V4(u32),
-    V6(u64),
-}
-
-impl Source {
-    fn of(ip: IpAddr) -> Self {
-        match ip {
-            IpAddr::V4(a) => Self::V4(u32::from(a)),
-            // The top 56 bits, in a u64 so the shift cannot truncate them.
-            IpAddr::V6(a) => Self::V6(u64::try_from(u128::from(a) >> 72).unwrap_or(0)),
-        }
-    }
-}
-
-/// What a share is held under.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Key {
-    Ordinary(Source),
-    Light(Source),
-    Body(Source),
-    Client(RealmId, ClientId),
-}
-
-/// The requests a share has at once, and how many more may wait.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Places {
-    pub share: usize,
-    pub queue: usize,
-}
-
-/// The limits; tests shorten them.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct ShareLimits {
-    pub ordinary: Places,
-    pub light: Places,
-    pub body: Places,
-    pub client: Places,
-    pub wait: Duration,
-    pub response_bytes: usize,
-    pub source_bytes: usize,
-    pub max_response: usize,
-}
-
-impl ShareLimits {
-    pub(crate) const PRODUCTION: Self = Self {
-        ordinary: Places {
-            share: SOURCE_SHARE,
-            queue: SOURCE_QUEUE,
-        },
-        light: Places {
-            share: LIGHT_SHARE,
-            queue: LIGHT_QUEUE,
-        },
-        body: Places {
-            share: BODY_SHARE,
-            queue: BODY_QUEUE,
-        },
-        client: Places {
-            share: CLIENT_SHARE,
-            queue: CLIENT_QUEUE,
-        },
-        wait: SOURCE_WAIT,
-        response_bytes: RESPONSE_BYTES,
-        source_bytes: SOURCE_RESPONSE_BYTES,
-        max_response: MAX_RESPONSE,
-    };
-
-    fn places(&self, key: &Key) -> Places {
-        match key {
-            Key::Ordinary(_) => self.ordinary,
-            Key::Light(_) => self.light,
-            Key::Body(_) => self.body,
-            Key::Client(..) => self.client,
-        }
-    }
-}
+#[path = "source_share_keys.rs"]
+mod keys;
+#[path = "source_share_paced.rs"]
+mod paced;
 
 /// A share's places, how many requests use them (holding or waiting) and the bytes of its
 /// answers waiting to be written.
@@ -177,12 +93,41 @@ struct Entry {
     bytes: usize,
 }
 
-/// Every share with a request in front, and the answer bytes of all of them. A share is
-/// listed only while one of its requests is here, so the map never outgrows the open
-/// connections.
+/// Every share with a request in front, the answer bytes of all of them, and the bytes each
+/// realm's largest answers hold. A share is listed only while one of its requests is here,
+/// and a realm only while it holds bytes, so the maps never outgrow the open connections.
 struct Table {
     entries: HashMap<Key, Entry>,
+    realms: HashMap<RealmId, usize>,
     bytes: usize,
+}
+
+impl Table {
+    /// Moves what a hold counts from `from` to `to` bytes, against its shares, its realm (if
+    /// it reserved a largest answer for one) and the total.
+    fn recount(
+        &mut self,
+        keys: [Option<&Key>; 2],
+        realm: Option<&RealmId>,
+        from: usize,
+        to: usize,
+    ) {
+        let shift = |n: usize| n.saturating_sub(from).saturating_add(to);
+        self.bytes = shift(self.bytes);
+        for key in keys.into_iter().flatten() {
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.bytes = shift(entry.bytes);
+            }
+        }
+        if let Some(realm) = realm {
+            let now = shift(self.realms.get(realm).copied().unwrap_or(0));
+            if now == 0 {
+                self.realms.remove(realm);
+            } else {
+                self.realms.insert(*realm, now);
+            }
+        }
+    }
 }
 
 struct Shares {
@@ -196,9 +141,9 @@ impl Shares {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a new request may be admitted to `key`'s share: the answer bytes waiting, for
-    /// that share and in all, are under their budgets.
-    fn bytes_allow(&self, table: &Table, key: &Key) -> bool {
+    /// Whether a new request may be admitted to `keys`' shares: the answer bytes waiting, for
+    /// each share and in all, are under their budgets.
+    fn bytes_allow(&self, table: &Table, keys: [Option<&Key>; 2]) -> bool {
         if table.bytes >= self.limits.response_bytes {
             self.log.emit_coalesced(
                 "responses_full",
@@ -210,59 +155,91 @@ impl Shares {
             );
             return false;
         }
-        table
-            .entries
-            .get(key)
-            .is_none_or(|e| e.bytes < self.limits.source_bytes)
-    }
-
-    /// One of `key`'s places, waiting for it up to the limit; `None` when the share's queue is
-    /// full, its answer bytes are, or the wait ran out. Nothing but the user count is changed
-    /// before the wait, and the user count goes with `User`, so dropping the wait leaves
-    /// nothing behind.
-    async fn take(self: &Arc<Self>, key: Key) -> Option<Held> {
-        let places = {
-            let mut table = self.table();
-            if !self.bytes_allow(&table, &key) {
-                return None;
-            }
-            let limit = self.limits.places(&key);
-            let entry = table.entries.entry(key).or_insert_with(|| Entry {
-                places: Arc::new(Semaphore::new(limit.share)),
-                users: 0,
-                bytes: 0,
-            });
-            let free = entry.places.available_permits();
-            let waiting = entry.users.saturating_sub(limit.share.saturating_sub(free));
-            if free == 0 && waiting >= limit.queue {
-                return None;
-            }
-            entry.users = entry.users.saturating_add(1);
-            Arc::clone(&entry.places)
-        };
-        let user = User {
-            shares: Arc::clone(self),
-            key,
-        };
-        let wait = crate::deadline::bounded(self.limits.wait);
-        let place = tokio::time::timeout(wait, places.acquire_owned())
-            .await
-            .ok()?
-            .ok()?;
-        Some(Held {
-            bytes: 0,
-            _place: place,
-            user,
+        keys.into_iter().flatten().all(|key| {
+            table
+                .entries
+                .get(key)
+                .is_none_or(|e| e.bytes < self.limits.bytes_cap(key))
         })
     }
 
-    /// Lets go of `n` answer bytes counted against `key`'s share and the total.
-    fn release(&self, key: &Key, n: usize) {
-        let mut table = self.table();
-        table.bytes = table.bytes.saturating_sub(n);
-        if let Some(entry) = table.entries.get_mut(key) {
-            entry.bytes = entry.bytes.saturating_sub(n);
+    /// Counts one more user of `key`'s share, unless its places and queue are all taken.
+    fn enter(&self, table: &mut Table, key: Key) -> Option<Arc<Semaphore>> {
+        let limit = self.limits.places(&key);
+        let entry = table.entries.entry(key).or_insert_with(|| Entry {
+            places: Arc::new(Semaphore::new(limit.share)),
+            users: 0,
+            bytes: 0,
+        });
+        let free = entry.places.available_permits();
+        let waiting = entry.users.saturating_sub(limit.share.saturating_sub(free));
+        if free == 0 && waiting >= limit.queue {
+            return None;
         }
+        entry.users = entry.users.saturating_add(1);
+        Some(Arc::clone(&entry.places))
+    }
+
+    /// One of `key`'s places and, for an IPv6 source, one of its `/48`'s, waiting for them up
+    /// to the limit; `None` when either share's queue is full, either's answer bytes are, or
+    /// the wait ran out. A request counts as a user of the `/48` share from the start, so the
+    /// requests of one `/48`, holding or waiting at either share, never pass that share's
+    /// places and queue. Nothing but the user counts is changed before the wait, and they go
+    /// with each `User`, so dropping the wait leaves nothing behind.
+    async fn take(self: &Arc<Self>, key: Key) -> Option<Held> {
+        let wide_key = key.wide();
+        let (places, wide_places) = {
+            let mut table = self.table();
+            if !self.bytes_allow(&table, [Some(&key), wide_key.as_ref()]) {
+                return None;
+            }
+            let places = self.enter(&mut table, key)?;
+            let user = User {
+                shares: Arc::clone(self),
+                key,
+            };
+            let wide = match wide_key {
+                Some(w) => match self.enter(&mut table, w) {
+                    Some(p) => Some((
+                        p,
+                        User {
+                            shares: Arc::clone(self),
+                            key: w,
+                        },
+                    )),
+                    None => {
+                        drop(table);
+                        drop(user);
+                        return None;
+                    }
+                },
+                None => None,
+            };
+            ((places, user), wide)
+        };
+        let wait = crate::deadline::bounded(self.limits.wait);
+        let claims = tokio::time::timeout(wait, async move {
+            let (places, user) = places;
+            let narrow = Claim {
+                _place: places.acquire_owned().await.ok()?,
+                user,
+            };
+            let wide = match wide_places {
+                Some((places, user)) => Some(Claim {
+                    _place: places.acquire_owned().await.ok()?,
+                    user,
+                }),
+                None => None,
+            };
+            Some((narrow, wide))
+        });
+        let (narrow, wide) = claims.await.ok()??;
+        Some(Held {
+            bytes: 0,
+            realm: None,
+            narrow,
+            wide,
+        })
     }
 }
 
@@ -297,26 +274,41 @@ impl Drop for User {
     }
 }
 
-/// A request's place in its share, and the bytes of its answer counted against the share and
-/// the total. The bytes and the place go before the user, so the entry is never removed while
-/// either is out.
-struct Held {
-    bytes: usize,
+/// A place in one share; the place goes before the user, so the entry is never removed while
+/// it is out.
+struct Claim {
     _place: OwnedSemaphorePermit,
     user: User,
 }
 
+/// A request's place in its share (and in its `/48`'s, for an IPv6 source), and the bytes of
+/// its answer counted against them, its realm and the total. The bytes go before the places.
+struct Held {
+    bytes: usize,
+    realm: Option<RealmId>,
+    narrow: Claim,
+    wide: Option<Claim>,
+}
+
 impl Held {
-    /// Counts the answer's `n` bytes against the share and the total in place of what was
-    /// reserved at admission, whatever they hold already.
+    fn keys(&self) -> [Option<&Key>; 2] {
+        [
+            Some(&self.narrow.user.key),
+            self.wide.as_ref().map(|w| &w.user.key),
+        ]
+    }
+
+    fn shares(&self) -> Arc<Shares> {
+        Arc::clone(&self.narrow.user.shares)
+    }
+
+    /// Counts `n` bytes in place of whatever the hold counts now (a reservation, or the part
+    /// of its answer the connection has not taken yet).
     fn count_bytes(&mut self, n: usize) {
-        let shares = Arc::clone(&self.user.shares);
-        shares.release(&self.user.key, self.bytes);
-        let mut table = shares.table();
-        table.bytes = table.bytes.saturating_add(n);
-        if let Some(entry) = table.entries.get_mut(&self.user.key) {
-            entry.bytes = entry.bytes.saturating_add(n);
-        }
+        let shares = self.shares();
+        shares
+            .table()
+            .recount(self.keys(), self.realm.as_ref(), self.bytes, n);
         self.bytes = n;
     }
 }
@@ -324,17 +316,20 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.user.shares.release(&self.user.key, self.bytes);
+            self.count_bytes(0);
         }
     }
 }
 
-/// A request's hold on its share, in the request's extensions: a back-channel handler moves
-/// it to the app client's share once the client has authenticated.
+/// A request's hold on its share, in the request's extensions: a back-channel request is
+/// moved to its ordinary share once its body is read, and its handler moves it on to the app
+/// client's share once the client has authenticated.
 #[derive(Clone)]
 pub struct ShareTicket {
     slot: Arc<Mutex<Option<Held>>>,
     shares: Arc<Shares>,
+    /// Where a back-channel request goes once its body has been read.
+    after_body: Option<Key>,
 }
 
 /// The app client's share has no place for the request; the request is answered `503` with
@@ -357,7 +352,24 @@ impl ShareTicket {
     pub(crate) fn on_client_share(&self) -> bool {
         self.slot()
             .as_ref()
-            .is_some_and(|h| matches!(h.user.key, Key::Client(..)))
+            .is_some_and(|h| matches!(h.narrow.user.key, Key::Client(..)))
+    }
+
+    /// Moves the request to `key`'s share: its place is let go first, then the new one is
+    /// waited for as any share's is. `false` when the new share has no place within the wait.
+    async fn move_to(&self, key: Key) -> bool {
+        {
+            let mut slot = self.slot();
+            if slot.as_ref().is_some_and(|h| h.narrow.user.key == key) {
+                return true;
+            }
+            *slot = None;
+        }
+        let Some(held) = self.shares.take(key).await else {
+            return false;
+        };
+        *self.slot() = Some(held);
+        true
     }
 
     /// Moves the request from its source's share to app client `client`'s in `realm`: the
@@ -368,46 +380,69 @@ impl ShareTicket {
     /// # Errors
     /// [`ClientShareFull`] when the client's share has no place within the wait.
     pub async fn to_client(&self, realm: RealmId, client: ClientId) -> Result<(), ClientShareFull> {
-        let key = Key::Client(realm, client);
-        {
-            let mut slot = self.slot();
-            if slot.as_ref().is_some_and(|h| h.user.key == key) {
-                return Ok(());
-            }
-            *slot = None;
+        if self.move_to(Key::Client(realm, client)).await {
+            Ok(())
+        } else {
+            Err(ClientShareFull)
         }
-        let held = self.shares.take(key).await.ok_or(ClientShareFull)?;
-        *self.slot() = Some(held);
-        Ok(())
     }
 
-    /// Counts the largest answer ([`MAX_RESPONSE`]) against the request's share and the total
-    /// before the handler builds an answer that may be that large; the answer's own size
-    /// replaces it once built. Call it only once the request is known to need it (the realm
-    /// admin pages, after the admin check), so a request nobody has authenticated never holds
-    /// answer bytes.
+    /// Called once the request's body has been read whole: a back-channel request leaves its
+    /// source's body share for its ordinary share, so the body share bounds only bodies being
+    /// read. Other requests stay where they are.
     ///
     /// # Errors
-    /// [`AnswerBytesFull`] when the share's or the total's answer bytes are at their budget;
-    /// the request lets go of its place and is answered `503`.
-    pub fn reserve_largest_answer(&self) -> Result<(), AnswerBytesFull> {
+    /// [`ClientShareFull`] when the ordinary share has no place within the wait; the request
+    /// is answered `503`.
+    pub(crate) async fn body_read(&self) -> Result<(), ClientShareFull> {
+        match self.after_body {
+            Some(key) if !self.move_to(key).await => Err(ClientShareFull),
+            _ => Ok(()),
+        }
+    }
+
+    /// Counts the largest answer ([`MAX_RESPONSE`]) against the request's share, `realm` and
+    /// the total before the handler builds an answer that may be that large; the answer's own
+    /// size replaces it once built, and is counted against `realm` until written. Call it only
+    /// once the request is known to need it (the realm admin pages, after the admin check), so
+    /// a request nobody has authenticated never holds answer bytes.
+    ///
+    /// # Errors
+    /// [`AnswerBytesFull`] when the share's or the total's answer bytes are at their budget,
+    /// or the realm's largest answers would pass [`REALM_RESPONSE_BYTES`]; the request lets go
+    /// of its place and is answered `503`.
+    pub fn reserve_largest_answer(&self, realm: RealmId) -> Result<(), AnswerBytesFull> {
         let mut slot = self.slot();
         let Some(held) = slot.as_mut() else {
             return Err(AnswerBytesFull);
         };
         let n = self.shares.limits.max_response;
         let mut table = self.shares.table();
-        if !self.shares.bytes_allow(&table, &held.user.key) {
+        let other_realm = held.realm.is_some_and(|r| r != realm);
+        let realm_now = table.realms.get(&realm).copied().unwrap_or(0);
+        let realm_fits = realm_now.saturating_add(n) <= self.shares.limits.realm_bytes;
+        if !realm_fits {
+            self.shares.log.emit_coalesced(
+                "realm_answers_full",
+                Line::new(
+                    Level::Warn,
+                    "realm_answers_full",
+                    "one realm's admin pages hold their share of the bytes for answers waiting to be written; answering its new admin page loads 503",
+                ),
+            );
+        }
+        if other_realm || !realm_fits || !self.shares.bytes_allow(&table, held.keys()) {
             drop(table);
             // Its hold gives back what it counted; the slot lock is held, the table's is not.
             *slot = None;
             return Err(AnswerBytesFull);
         }
-        table.bytes = table.bytes.saturating_add(n);
-        if let Some(entry) = table.entries.get_mut(&held.user.key) {
-            entry.bytes = entry.bytes.saturating_add(n);
-        }
-        held.bytes = held.bytes.saturating_add(n);
+        let had = held.bytes;
+        table.recount(held.keys(), held.realm.as_ref(), had, 0);
+        held.realm = Some(realm);
+        let total = had.saturating_add(n);
+        table.recount(held.keys(), Some(&realm), 0, total);
+        held.bytes = total;
         Ok(())
     }
 }
@@ -446,39 +481,13 @@ pub(crate) fn layer_with(
     let shares = Arc::new(Shares {
         table: Mutex::new(Table {
             entries: HashMap::new(),
+            realms: HashMap::new(),
             bytes: 0,
         }),
         limits,
         log,
     });
     from_fn_with_state(shares, middleware)
-}
-
-/// A `GET` front answers in about a millisecond with a small answer: the gate check, and a
-/// realm's discovery document and JWKS.
-fn is_light(parts: &Parts) -> bool {
-    if parts.method != Method::GET {
-        return false;
-    }
-    let path = parts.uri.path();
-    path == "/gate/check"
-        || path
-            .strip_prefix("/r/")
-            .and_then(|rest| rest.split_once('/'))
-            .is_some_and(|(_, tail)| matches!(tail, "jwks" | ".well-known/openid-configuration"))
-}
-
-/// The share a request is held under: a request with a body still to be read is held under
-/// its source's body share whatever its route, so a light place is only ever held by a `GET`
-/// with no body.
-fn key_for(parts: &Parts, bodiless: bool, source: Source) -> Key {
-    if !bodiless {
-        Key::Body(source)
-    } else if is_light(parts) {
-        Key::Light(source)
-    } else {
-        Key::Ordinary(source)
-    }
 }
 
 async fn middleware(State(shares): State<Arc<Shares>>, req: Request, next: Next) -> Response {
@@ -496,50 +505,28 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
         let what = "the client address is missing: the client-IP layer must run outside the source-share layer";
         return wiring_bug(&shares, &head, None, what);
     };
-    let key = key_for(&parts, body.is_end_stream(), Source::of(ip));
+    let source = Source::of(ip);
+    let bodiless = body.is_end_stream();
+    let key = key_for(&parts, bodiless, source);
+    let after_body = (!bodiless && is_back_channel(&parts)).then_some(Key::Ordinary(source));
     let Some(held) = shares.take(key).await else {
         return busy(&head);
     };
     let ticket = ShareTicket {
         slot: Arc::new(Mutex::new(Some(held))),
         shares: Arc::clone(&shares),
+        after_body,
     };
     parts.extensions.insert(ticket.clone());
     let resp = next.run(Request::from_parts(parts, body)).await;
     // Taken out of the slot, so a copy of the ticket left anywhere keeps nothing.
     let held = ticket.slot().take();
     match held {
-        Some(held) => count_answer(&shares, &head, held, resp).await,
+        Some(held) => paced::count_answer(&shares, &head, held, resp).await,
         // The handler moved the request to a client share that had no place for it, or found
         // the answer bytes taken.
         None => busy(&head),
     }
-}
-
-/// Hands `resp` on with its bytes counted until the connection has taken them, keeping the
-/// request's place (`held`) until then too.
-async fn count_answer(shares: &Shares, head: &Parts, mut held: Held, resp: Response) -> Response {
-    let size = resp.body().size_hint().exact();
-    let Some(size) = size.and_then(|n| usize::try_from(n).ok()) else {
-        return wiring_bug(shares, head, Some(&resp), "an answer has no exact size");
-    };
-    if size > shares.limits.max_response {
-        let what = "an answer is larger than MAX_RESPONSE";
-        return wiring_bug(shares, head, Some(&resp), what);
-    }
-    held.count_bytes(size);
-    let (parts, body) = resp.into_parts();
-    // A body with an exact size and no stream behind it: collecting it does not wait.
-    let Ok(whole) = axum::body::to_bytes(body, size).await else {
-        let resp = Response::from_parts(parts, Body::empty());
-        let what = "an answer's body could not be read";
-        return wiring_bug(shares, head, Some(&resp), what);
-    };
-    let paced = Paced {
-        rest: whole,
-        _held: Some(held),
-    };
-    Response::from_parts(parts, Body::new(paced))
 }
 
 fn wiring_bug(
@@ -568,41 +555,6 @@ fn head_of(parts: &Parts) -> Parts {
         head.extensions.insert(nonce.clone());
     }
     head
-}
-
-/// An answer handed out in pieces of at most [`CHUNK`]; its place and bytes are let go once
-/// the last piece has been taken, or when the connection drops it.
-struct Paced {
-    rest: Bytes,
-    _held: Option<Held>,
-}
-
-impl HttpBody for Paced {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if self.rest.is_empty() {
-            self._held = None;
-            return Poll::Ready(None);
-        }
-        let n = self.rest.len().min(CHUNK);
-        // A copy, so the connection's buffer never keeps the whole answer alive.
-        let piece = Bytes::copy_from_slice(self.rest.get(..n).unwrap_or_default());
-        self.rest = self.rest.slice(n..);
-        Poll::Ready(Some(Ok(Frame::data(piece))))
-    }
-
-    fn is_end_stream(&self) -> bool {
-        self.rest.is_empty()
-    }
-
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        hyper::body::SizeHint::with_exact(u64::try_from(self.rest.len()).unwrap_or(u64::MAX))
-    }
 }
 
 #[cfg(test)]

@@ -1,0 +1,234 @@
+//! What a request's share is held under: its source, the IPv6 `/48` that source belongs to,
+//! and the kind of request; and the limits of each.
+use crate::http::serve::{MAX_RESPONSE, RESPONSE_BYTES};
+use axum::http::request::Parts;
+use axum::http::Method;
+use nbm_types::{ClientId, RealmId};
+use std::net::IpAddr;
+use std::time::Duration;
+
+/// The most requests with a body one source has in front at once.
+pub const BODY_SHARE: usize = 8;
+/// The most requests with a body of one source waiting for its share.
+pub const BODY_QUEUE: usize = 8;
+/// The most ordinary requests one source has in front at once.
+pub const SOURCE_SHARE: usize = 16;
+/// The most ordinary requests of one source waiting for its share; more are refused at once.
+pub const SOURCE_QUEUE: usize = 16;
+/// The most light requests one source has in front at once.
+pub const LIGHT_SHARE: usize = 32;
+/// The most light requests of one source waiting for its share.
+pub const LIGHT_QUEUE: usize = 96;
+/// The most requests with a body one IPv6 `/48` has in front at once, all its sources
+/// together.
+pub const WIDE_BODY_SHARE: usize = 16;
+/// The most requests with a body of one IPv6 `/48` waiting, at either of their shares.
+pub const WIDE_BODY_QUEUE: usize = 16;
+/// The most ordinary requests one IPv6 `/48` has in front at once.
+pub const WIDE_SOURCE_SHARE: usize = 32;
+/// The most ordinary requests of one IPv6 `/48` waiting, at either of their shares.
+pub const WIDE_SOURCE_QUEUE: usize = 32;
+/// The most light requests one IPv6 `/48` has in front at once.
+pub const WIDE_LIGHT_SHARE: usize = 48;
+/// The most light requests of one IPv6 `/48` waiting, at either of their shares.
+pub const WIDE_LIGHT_QUEUE: usize = 48;
+/// The most authenticated back-channel requests one app client has in front at once.
+pub const CLIENT_SHARE: usize = 32;
+/// The most authenticated back-channel requests of one app client waiting for its share.
+pub const CLIENT_QUEUE: usize = 32;
+/// How long a request waits for its share before it gets `503`.
+pub const SOURCE_WAIT: Duration = Duration::from_secs(2);
+/// The answer bytes one share may have waiting to be written before its new requests are
+/// refused, a quarter of [`RESPONSE_BYTES`].
+pub const SOURCE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 4;
+/// The answer bytes one IPv6 `/48`'s shares may have waiting to be written before its new
+/// requests are refused.
+pub const WIDE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
+/// The bytes one realm's largest answers (its admin pages) may hold, reserved or waiting to be
+/// written, all sources together. A page that would take them past this is refused.
+pub const REALM_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
+
+/// A source: an IPv4 address or an IPv6 `/56` prefix; or, for the limits that add up every
+/// source of one allocation, an IPv6 `/48` prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Source {
+    V4(u32),
+    V6(u64),
+    V6Wide(u64),
+}
+
+impl Source {
+    pub(super) fn of(ip: IpAddr) -> Self {
+        match ip {
+            IpAddr::V4(a) => Self::V4(u32::from(a)),
+            // The top 56 bits, in a u64 so the shift cannot truncate them.
+            IpAddr::V6(a) => Self::V6(u64::try_from(u128::from(a) >> 72).unwrap_or(0)),
+        }
+    }
+
+    /// The `/48` an IPv6 `/56` belongs to; `None` for an IPv4 address, which is one source.
+    fn wide(self) -> Option<Self> {
+        match self {
+            Self::V6(p) => Some(Self::V6Wide(p >> 8)),
+            Self::V4(_) | Self::V6Wide(_) => None,
+        }
+    }
+
+    fn is_wide(self) -> bool {
+        matches!(self, Self::V6Wide(_))
+    }
+}
+
+/// What a share is held under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    Ordinary(Source),
+    Light(Source),
+    Body(Source),
+    Client(RealmId, ClientId),
+}
+
+impl Key {
+    /// The `/48` share a request held under this key also holds, for an IPv6 source.
+    pub(super) fn wide(&self) -> Option<Self> {
+        match *self {
+            Self::Ordinary(s) => s.wide().map(Self::Ordinary),
+            Self::Light(s) => s.wide().map(Self::Light),
+            Self::Body(s) => s.wide().map(Self::Body),
+            Self::Client(..) => None,
+        }
+    }
+
+    fn is_wide(&self) -> bool {
+        match self {
+            Self::Ordinary(s) | Self::Light(s) | Self::Body(s) => s.is_wide(),
+            Self::Client(..) => false,
+        }
+    }
+}
+
+/// The requests a share has at once, and how many more may wait.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Places {
+    pub share: usize,
+    pub queue: usize,
+}
+
+/// The limits; tests shorten them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ShareLimits {
+    pub ordinary: Places,
+    pub light: Places,
+    pub body: Places,
+    pub client: Places,
+    pub wide_ordinary: Places,
+    pub wide_light: Places,
+    pub wide_body: Places,
+    pub wait: Duration,
+    pub response_bytes: usize,
+    pub source_bytes: usize,
+    pub wide_bytes: usize,
+    pub realm_bytes: usize,
+    pub max_response: usize,
+}
+
+impl ShareLimits {
+    pub(crate) const PRODUCTION: Self = Self {
+        ordinary: Places {
+            share: SOURCE_SHARE,
+            queue: SOURCE_QUEUE,
+        },
+        light: Places {
+            share: LIGHT_SHARE,
+            queue: LIGHT_QUEUE,
+        },
+        body: Places {
+            share: BODY_SHARE,
+            queue: BODY_QUEUE,
+        },
+        client: Places {
+            share: CLIENT_SHARE,
+            queue: CLIENT_QUEUE,
+        },
+        wide_ordinary: Places {
+            share: WIDE_SOURCE_SHARE,
+            queue: WIDE_SOURCE_QUEUE,
+        },
+        wide_light: Places {
+            share: WIDE_LIGHT_SHARE,
+            queue: WIDE_LIGHT_QUEUE,
+        },
+        wide_body: Places {
+            share: WIDE_BODY_SHARE,
+            queue: WIDE_BODY_QUEUE,
+        },
+        wait: SOURCE_WAIT,
+        response_bytes: RESPONSE_BYTES,
+        source_bytes: SOURCE_RESPONSE_BYTES,
+        wide_bytes: WIDE_RESPONSE_BYTES,
+        realm_bytes: REALM_RESPONSE_BYTES,
+        max_response: MAX_RESPONSE,
+    };
+
+    pub(super) fn places(&self, key: &Key) -> Places {
+        match key {
+            Key::Ordinary(s) if s.is_wide() => self.wide_ordinary,
+            Key::Light(s) if s.is_wide() => self.wide_light,
+            Key::Body(s) if s.is_wide() => self.wide_body,
+            Key::Ordinary(_) => self.ordinary,
+            Key::Light(_) => self.light,
+            Key::Body(_) => self.body,
+            Key::Client(..) => self.client,
+        }
+    }
+
+    /// The answer bytes `key`'s share may have waiting before its new requests are refused.
+    pub(super) fn bytes_cap(&self, key: &Key) -> usize {
+        if key.is_wide() {
+            self.wide_bytes
+        } else {
+            self.source_bytes
+        }
+    }
+}
+
+/// A `GET` front answers in about a millisecond with a small answer: the gate check, and a
+/// realm's discovery document and JWKS.
+pub(super) fn is_light(parts: &Parts) -> bool {
+    if parts.method != Method::GET {
+        return false;
+    }
+    let path = parts.uri.path();
+    path == "/gate/check"
+        || realm_tail(path)
+            .is_some_and(|tail| matches!(tail, "jwks" | ".well-known/openid-configuration"))
+}
+
+/// An app's back-channel `POST` (`/token`, `/revoke`, `/enrol`, `/userinfo`): it holds its
+/// source's body share only while its body is read, then its ordinary share until its client
+/// authenticates.
+pub(super) fn is_back_channel(parts: &Parts) -> bool {
+    parts.method == Method::POST
+        && realm_tail(parts.uri.path())
+            .is_some_and(|tail| matches!(tail, "token" | "revoke" | "enrol" | "userinfo"))
+}
+
+/// What follows `/r/{realm}/` in `path`.
+fn realm_tail(path: &str) -> Option<&str> {
+    path.strip_prefix("/r/")
+        .and_then(|rest| rest.split_once('/'))
+        .map(|(_, tail)| tail)
+}
+
+/// The share a request is held under: a request with a body still to be read is held under
+/// its source's body share whatever its route, so a light place is only ever held by a `GET`
+/// with no body.
+pub(super) fn key_for(parts: &Parts, bodiless: bool, source: Source) -> Key {
+    if !bodiless {
+        Key::Body(source)
+    } else if is_light(parts) {
+        Key::Light(source)
+    } else {
+        Key::Ordinary(source)
+    }
+}

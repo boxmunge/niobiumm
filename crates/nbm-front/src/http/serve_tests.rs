@@ -241,3 +241,31 @@ async fn shutdown_stops_accepting() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(TcpStream::connect(addr).await.is_err());
 }
+
+#[tokio::test]
+async fn an_answer_read_slowly_ends_within_the_write_limit_however_often_buffers_drain() {
+    let limits = Limits {
+        connections: 1,
+        head_timeout: Duration::from_secs(30),
+        ..SHORT
+    };
+    let (addr, _stop, _) = start(limits).await;
+    let mut s = send(addr, "/big").await;
+    // Read a little at a time, often enough that no single wait passes the grace, so the
+    // connection's buffer drains many times over: the answer as a whole is still bounded.
+    let started = std::time::Instant::now();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut got = 0;
+    let closed = loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        match s.read(&mut buf).await {
+            Ok(0) | Err(_) => break true,
+            Ok(n) => got += n,
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            break false;
+        }
+    };
+    assert!(closed, "still open after {got} bytes");
+    assert!(got < BIG);
+}

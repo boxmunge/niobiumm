@@ -272,10 +272,26 @@ fn a_request_stamped_before_the_rotation_is_inside_the_window() {
     let (_d, mut s) = with_family(true);
     rotate_from(&mut s, (0, T0), T1, NOW + 11, None).unwrap();
     assert_eq!(standing_at(&s, 0, T0, NOW + 10), Standing::Retry);
-    assert_eq!(standing_at(&s, 0, T0, NOW - 3_600), Standing::Retry);
+    let earliest = NOW + 11 - RETRY_WINDOW_SECS + 1;
+    assert_eq!(standing_at(&s, 0, T0, earliest), Standing::Retry);
     rotate_from(&mut s, (0, T0), T2, NOW + 10, None).unwrap();
     assert_eq!(standing_at(&s, 0, T0, NOW + 10), Standing::Contested);
     assert_eq!(standing_at(&s, 0, T0, NOW + 41), Standing::Older);
+}
+
+/// The window is bounded on both sides: a request whose clock reads 30 seconds or more
+/// earlier than the stored rotation (stamped by a clock that ran ahead, then stepped back) is
+/// outside it, so the previous token is a reuse there as after the window.
+#[test]
+fn a_request_stamped_long_before_the_rotation_is_outside_the_window() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 3_600, None).unwrap();
+    let edge = NOW + 3_600 - RETRY_WINDOW_SECS;
+    assert_eq!(standing_at(&s, 0, T0, edge + 1), Standing::Retry);
+    assert_eq!(standing_at(&s, 0, T0, edge), Standing::Older);
+    assert_eq!(standing_at(&s, 0, T0, NOW), Standing::Older);
+    let row = find_at(&s, 0, T0, NOW).unwrap();
+    assert_eq!(row.next_generation(), None);
 }
 
 /// Rotating either token of a generation deletes the previous row and the other token. The

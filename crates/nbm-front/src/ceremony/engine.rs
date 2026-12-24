@@ -146,12 +146,11 @@ pub async fn start(
     let eff = realm.config.realm.effective_limits();
     let starts = &state.volume().ceremony_start;
     let per_min = eff.ceremony_starts_per_ip_per_min;
+    // Counted under every key or none, so a start one key refuses uses up none of the others.
     let keys = start_keys(ip, kind, user_id, per_min)?;
-    for (k, limit) in &keys {
-        if let Decision::Throttled { retry_after } = starts.allow(&realm.realm_id, k, now, *limit) {
-            rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
-            return Err(StartError::Throttled(retry_after));
-        }
+    if let Decision::Throttled { retry_after } = starts.allow_all(&realm.realm_id, &keys, now) {
+        rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
+        return Err(StartError::Throttled(retry_after));
     }
     if state_blob.len() > ceremonies::STATE_MAX {
         return Err(StartError::TooLarge);

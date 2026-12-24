@@ -284,8 +284,8 @@ fn a_realm_table_full_of_addresses_at_their_limit_still_lets_new_addresses_throu
     let budget = KeyBudget::new(log);
     let volume = VolumeLimiters::new(&budget);
     let (a, b) = (realm_n(1), realm_n(2));
-    let gate = &volume.gate_callback;
-    let limit = crate::rate::GATE_CALLBACK;
+    let gate = &volume.userinfo;
+    let limit = 30;
     // Every key the realm's table can hold, each at its limit.
     let mut n = 0;
     while gate.keys(&a) < MAX_COUNTED_KEYS.div_ceil(4) / TABLES {
@@ -316,11 +316,103 @@ fn a_realm_table_full_of_addresses_at_their_limit_still_lets_new_addresses_throu
     assert_eq!(capped.len(), 1);
     let msg = capped[0]["msg"].as_str().unwrap();
     assert!(
-        msg.contains(&a.to_string()) && msg.contains("gate_callback"),
+        msg.contains(&a.to_string()) && msg.contains("userinfo"),
         "{msg}"
     );
     assert!(!lines.iter().any(|l| l["event"] == "rate_memory_full"));
     // Another realm, and the next window, count as usual.
     assert_eq!(gate.allow(&b, &ip(0), T0, limit), Decision::Allowed);
     assert_eq!(gate.allow(&a, &ip(0), T0 + 60, limit), Decision::Allowed);
+}
+
+/// Fills `realm`'s table of `l` with keys at `limit`, counting from key `from`; returns the
+/// next unused key.
+fn fill_capped(l: &crate::rate::VolumeLimiter, realm: &RealmId, limit: u32, from: u32) -> u32 {
+    let mut n = from;
+    while l.keys(realm) < MAX_COUNTED_KEYS.div_ceil(4) / TABLES {
+        for _ in 0..limit {
+            assert_eq!(l.allow(realm, &ip(n), T0, limit), Decision::Allowed);
+        }
+        n += 1;
+    }
+    n
+}
+
+#[test]
+fn a_full_table_of_a_writing_limiter_counts_new_keys_in_one_shared_count() {
+    let (log, cap) = Logger::capture();
+    let budget = KeyBudget::new(log);
+    let volume = VolumeLimiters::new(&budget);
+    let (a, b) = (realm_n(1), realm_n(2));
+    let limit = 3;
+    let shared = limit * crate::rate::SHARED_KEYS;
+    for l in [
+        &volume.ceremony_start,
+        &volume.authorize,
+        &volume.gate_callback,
+    ] {
+        let next = fill_capped(l, &a, limit, 0);
+        let full = l.keys(&a);
+        // New keys, each a first request, share one count, then are refused until the window
+        // ends; none of them takes a place in the table.
+        for k in 0..shared {
+            assert_eq!(l.allow(&a, &ip(next + k), T0, limit), Decision::Allowed);
+        }
+        for k in shared..shared + 20 {
+            assert_eq!(
+                l.allow(&a, &ip(next + k), T0 + 15, limit),
+                Decision::Throttled { retry_after: 45 }
+            );
+        }
+        assert_eq!(l.keys(&a), full);
+        // Another realm, and the next window, count as usual.
+        assert_eq!(l.allow(&b, &ip(next), T0, limit), Decision::Allowed);
+        assert_eq!(l.allow(&a, &ip(next), T0 + 60, limit), Decision::Allowed);
+    }
+    let lines = cap.lines();
+    let capped: Vec<_> = lines
+        .iter()
+        .filter(|l| l["event"] == "rate_table_capped")
+        .collect();
+    assert_eq!(capped.len(), 3);
+    let msg = capped[0]["msg"].as_str().unwrap();
+    assert!(msg.contains("share one count of 12"), "{msg}");
+}
+
+#[test]
+fn a_request_refused_by_one_key_is_counted_under_none() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_n(1);
+    let l = &volume.ceremony_start;
+    let wide = ip(1_000_000);
+    for _ in 0..4 {
+        assert_eq!(l.allow(&a, &wide, T0, 4), Decision::Allowed);
+    }
+    for n in 0..10 {
+        assert!(matches!(
+            l.allow_all(&a, &[(ip(n), 1), (wide.clone(), 4)], T0),
+            Decision::Throttled { .. }
+        ));
+    }
+    assert_eq!(l.keys(&a), 1);
+    // In a full table, a request whose shared count is used up counts under none of its keys:
+    // its held key, under a higher limit, keeps its count.
+    let next = fill_capped(l, &a, 1, 10);
+    let full = l.keys(&a);
+    for n in 0..4 {
+        assert_eq!(l.allow(&a, &ip(next + n), T0, 1), Decision::Allowed);
+    }
+    for _ in 0..3 {
+        assert!(matches!(
+            l.allow_all(&a, &[(ip(10), 2), (ip(next + 9), 1)], T0),
+            Decision::Throttled { .. }
+        ));
+    }
+    assert_eq!(l.keys(&a), full);
+    assert_eq!(l.allow(&a, &ip(10), T0, 2), Decision::Allowed);
+    assert!(matches!(
+        l.allow(&a, &ip(10), T0, 2),
+        Decision::Throttled { .. }
+    ));
 }

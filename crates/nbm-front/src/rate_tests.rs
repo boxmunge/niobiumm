@@ -390,7 +390,7 @@ fn key_hash_salted_per_realm() {
 
 #[test]
 fn volume_limiter_limits_per_key_and_window() {
-    let l = VolumeLimiter::new("test", secs(60), budget());
+    let l = VolumeLimiter::new("test", secs(60), WhenFull::Uncounted, budget());
     let r = realm(REALM_A);
     let k = nth(1);
     for _ in 0..3 {

@@ -168,7 +168,8 @@
                     "store_unsettled",
                     "realm_start_up_failed",
                     "store_unreadable",
-                    "store_near_export_limit"
+                    "store_near_export_limit",
+                    "store_export_slow"
                   ]
                 },
                 "message": {

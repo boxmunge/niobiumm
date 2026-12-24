@@ -190,10 +190,10 @@ async fn a_store_locked_by_another_connection_reads_as_starting() {
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
 }
 
-/// Two failed reads of a store far apart, with none in between, are two short runs: the
-/// realm reads `store_unsettled`, not `store_unreadable`.
+/// Failed reads of a store far apart, with no read finishing in between, are one run: a
+/// reader that polls less often than the limit still sees `store_unreadable`.
 #[tokio::test]
-async fn isolated_failed_reads_far_apart_are_not_one_long_run() {
+async fn failed_reads_far_apart_with_none_finishing_read_as_unreadable() {
     let (env, _s) = two_realms().await;
     let admin = env.start_admin(LONG).await;
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
@@ -201,20 +201,22 @@ async fn isolated_failed_reads_far_apart_are_not_one_long_run() {
     lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
         .unwrap();
     assert_eq!(status_of(&admin, "shop").await["state"], "starting");
+    // The last failure was long ago, and nothing read the store since.
     quiet_failures(&env.store_path(SHOP), UNSETTLED_LIMIT * 2);
     let h = ok("health", &admin.call("health", json!({})).await);
     let codes = warning_codes(&h, "shop");
-    assert!(codes.contains(&"store_unsettled".to_owned()), "{h}");
-    assert!(!codes.contains(&"store_unreadable".to_owned()), "{h}");
-    // Failures that keep coming for the limit still read as unreadable.
-    age_failures(&env.store_path(SHOP), UNSETTLED_LIMIT);
-    let h = ok("health", &admin.call("health", json!({})).await);
-    assert!(
-        warning_codes(&h, "shop").contains(&"store_unreadable".to_owned()),
-        "{h}"
-    );
+    assert!(codes.contains(&"store_unreadable".to_owned()), "{h}");
+    assert!(!codes.contains(&"store_unsettled".to_owned()), "{h}");
     drop(lock);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+    // A read that finished ends the run: the next failure starts a new one.
+    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let codes = warning_codes(&h, "shop");
+    assert!(codes.contains(&"store_unsettled".to_owned()), "{h}");
+    drop(lock);
 }
 
 /// A `-wal` far larger than any store's own is not opened: the realm is `starting` with
@@ -256,4 +258,32 @@ async fn an_oversized_wal_is_not_opened() {
         .unwrap();
     assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+}
+
+/// A checkpoint cut short after a migration leaves a main file that can't be read as a store
+/// on its own, beside a `-wal` that holds the rest: admin finishes the checkpoint under its
+/// own open and the realm is ready, at the new schema, with nothing lost.
+#[tokio::test]
+async fn a_checkpoint_cut_short_after_a_migration_is_finished_and_the_realm_is_ready() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    let path = env.store_path(SHOP);
+    nbm_testkit::seed::downgrade_to_v3(&path);
+    // Closing this connection leaves the migration's frames in the -wal, as a crash does.
+    let mut store = nbm_store::open_store_keeping_wal(&path, &rid(SHOP)).unwrap();
+    nbm_store::migrate(&mut store).unwrap();
+    drop(store);
+    nbm_testkit::wal::cut_checkpoint_after(&path, 1);
+    let admin = env.start_admin(LONG).await;
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(health_realm(&h, "shop")["state"], "ready", "{h}");
+    assert_eq!(
+        health_realm(&h, "shop")["store_schema"],
+        nbm_store::STORE_SCHEMA,
+        "{h}"
+    );
+    // The main file alone now carries the whole store.
+    assert!(nbm_store::wal_guard::main_file_generation(&path, &rid(SHOP)).is_ok());
 }

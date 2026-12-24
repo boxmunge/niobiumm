@@ -472,14 +472,15 @@ async fn continue_counts_against_the_authorize_limit() {
     assert_eq!(status, StatusCode::OK, "{v}");
     let realm_id = r.front.env.id;
     let keys = || r.front.state.volume().authorize.keys(&realm_id);
-    assert_eq!(keys(), 1);
+    // The address and its `/24`.
+    assert_eq!(keys(), 2);
     let mut elsewhere = b.fork().on_ip(77);
     let (status, _, _) = elsewhere.get(CONTINUE).await;
     assert_eq!(status, StatusCode::FOUND);
     assert_eq!(
         keys(),
-        3,
-        "the continue was counted under its own address and its member"
+        4,
+        "the continue was counted under its own address, its `/24` and its member"
     );
 }
 

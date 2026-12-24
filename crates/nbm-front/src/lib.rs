@@ -32,6 +32,7 @@ pub mod pages;
 pub mod rate;
 pub mod rate_browser;
 pub mod rate_table;
+pub mod rate_volume;
 pub mod realm_ctx;
 pub mod session;
 pub mod stage;

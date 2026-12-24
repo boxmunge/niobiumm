@@ -139,7 +139,7 @@ async fn a_start_its_wide_prefix_refuses_counts_under_no_key() {
         .ceremony_starts_per_ip_per_min;
     let starts = &front.state.volume().ceremony_start;
     let narrow = |n: u16| ClientIp(std::net::IpAddr::from([0x2001, 0xdb8, 7, n, 0, 0, 0, 1]));
-    let wide = RateKey::Ip(narrow(0).wide_rate_key().unwrap());
+    let wide = RateKey::Ip(narrow(0).wide_rate_key());
     let wide_limit = per_min.saturating_mul(4);
     while starts.allow(&realm.realm_id, &wide, now, wide_limit) == Decision::Allowed {}
     let held = starts.keys(&realm.realm_id);

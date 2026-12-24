@@ -10,6 +10,7 @@ use crate::cache::restore::Opened;
 use crate::cache::store::RealmStores;
 use crate::log::Logger;
 use crate::rate_browser::{BrowserFailures, BrowserKey};
+use crate::rate_table::KeyBudget;
 use nbm_store::witness::write_gen;
 use nbm_store::{create_store, Pool};
 use nbm_testkit::snapshot::StoreSnapshot;

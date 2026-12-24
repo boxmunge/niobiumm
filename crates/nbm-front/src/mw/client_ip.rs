@@ -43,35 +43,21 @@ impl ClientIp {
 }
 
 impl ClientIp {
-    /// The wider key some limits also count under: the `/48` prefix for IPv6, which one site
-    /// or customer usually holds whole; `None` for IPv4, whose rate key is one address.
+    /// The wider key some limits also count under, and the network the shared counts of a full
+    /// limiter table tell sources apart by: the `/24` for IPv4 and the `/48` for IPv6, which one
+    /// site or customer usually holds whole.
     #[must_use]
-    pub fn wide_rate_key(&self) -> Option<IpRateKey> {
-        match self.0 {
-            IpAddr::V4(_) => None,
-            IpAddr::V6(a) => {
-                let s = a.segments();
-                Some(IpRateKey(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])))
-            }
-        }
-    }
-}
-
-impl ClientIp {
-    /// The network the address belongs to, as the shared counts of a full limiter table tell
-    /// sources apart: the `/24` for IPv4, the `/48` for IPv6.
-    #[must_use]
-    pub fn network_key(&self) -> IpRateKey {
-        match self.0 {
+    pub fn wide_rate_key(&self) -> IpRateKey {
+        IpRateKey(match self.0 {
             IpAddr::V4(a) => {
                 let o = a.octets();
-                IpRateKey(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+                format!("{}.{}.{}.0/24", o[0], o[1], o[2])
             }
             IpAddr::V6(a) => {
                 let s = a.segments();
-                IpRateKey(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2]))
+                format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2])
             }
-        }
+        })
     }
 }
 

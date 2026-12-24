@@ -18,10 +18,12 @@
 //! table are all at that cap, a new key is not counted and the caller lets it through
 //! ([`Added::Full`]): keys that are not held are never refused because others filled the table.
 //! A caller whose requests write may instead give [`CountTable::add_all`] one of the realm's
-//! table's [`SHARED_SLOTS`] shared counts, chosen by the request's source: new keys of such a
-//! request are then admitted against that count, and refused once it reaches its cap, until the
-//! window ends ([`AddedAll::SharedFull`]). One source spends only its own count, so the new keys
-//! of every other source keep theirs.
+//! table's [`SHARED_SLOTS`] shared counts, chosen by the request's network: new keys of such a
+//! request are then admitted against that count, and refused once it reaches its cap
+//! ([`shared_cap`]), until the window ends ([`AddedAll::SharedFull`]). A network shares its
+//! count with the other networks that hash to it, so one source's networks reach only a few of
+//! the counts, and once a table is full at most about [`SHARED_SPLIT`] times the limit more
+//! requests a window are admitted in all.
 //! Only when the whole budget is full and the table holds no key of that realm it may drop is a
 //! new key not counted and refused until the window ends ([`Added::Untracked`]).
 use crate::log::{Level, Line, Logger};
@@ -46,7 +48,17 @@ pub const TABLES: usize = 10;
 pub const MAX_COUNTS_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The shared counts of a realm's table that [`CountTable::add_all`] chooses between.
-pub const SHARED_SLOTS: usize = 16;
+pub const SHARED_SLOTS: usize = 256;
+
+/// The share of a limit each shared count admits: together the counts admit about this many
+/// times the limit a window (at least one request each, so `SHARED_SLOTS` for small limits).
+pub const SHARED_SPLIT: u32 = 16;
+
+/// What one shared count admits a window for requests whose lowest limit is `limit`.
+#[must_use]
+pub fn shared_cap(limit: u32) -> u32 {
+    (limit / SHARED_SPLIT).max(1)
+}
 
 /// How often [`spawn_sweeper`] drops ended windows.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -175,11 +187,12 @@ impl KeyBudget {
 
 /// One realm's counts: `key -> (window start, count)`, the window last swept, the lowest
 /// cap a caller has given in that window (keys at it are never dropped to make room), and the
-/// requests admitted in that window against each shared count of [`CountTable::add_all`].
+/// requests admitted in that window against each shared count of [`CountTable::add_all`]
+/// (empty until a shared count is first used).
 struct Counts<K> {
     swept: i64,
     floor: Option<u32>,
-    shared: [u32; SHARED_SLOTS],
+    shared: Vec<u32>,
     keys: HashMap<K, (i64, u32)>,
 }
 
@@ -188,7 +201,7 @@ impl<K> Counts<K> {
         Self {
             swept: start,
             floor: None,
-            shared: [0; SHARED_SLOTS],
+            shared: Vec::new(),
             keys: HashMap::new(),
         }
     }
@@ -314,7 +327,12 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
                     }
                     Some(_) if outcome == AddedAll::Shared => None,
                     Some((slot, max)) => {
-                        let count = realms.get_mut(realm).and_then(|c| c.shared.get_mut(slot));
+                        let count = realms.get_mut(realm).and_then(|c| {
+                            if c.shared.is_empty() {
+                                c.shared.resize(SHARED_SLOTS, 0);
+                            }
+                            c.shared.get_mut(slot)
+                        });
                         match count.filter(|n| **n < max) {
                             Some(n) => {
                                 *n = n.saturating_add(1);
@@ -465,8 +483,9 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         let then = match shared {
             None => "new keys are let through uncounted until the window ends".to_owned(),
             Some(n) => format!(
-                "new addresses share {SHARED_SLOTS} counts of {n} requests, chosen by their \
-                 network prefix, until the window ends, and are refused past theirs"
+                "new addresses are counted in one of {SHARED_SLOTS} shared counts, chosen by \
+                 their network prefix, of {n} a window each, and are refused past theirs until \
+                 the window ends"
             ),
         };
         self.budget.logger.emit_coalesced(
@@ -507,7 +526,7 @@ fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize
     counts.keys.retain(|_, (w, _)| *w >= start);
     if counts.swept != start {
         counts.floor = None;
-        counts.shared = [0; SHARED_SLOTS];
+        counts.shared.clear();
     }
     counts.swept = start;
     let len = counts.keys.len();

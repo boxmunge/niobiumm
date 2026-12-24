@@ -380,7 +380,7 @@ fn a_full_table_of_a_writing_limiter_counts_new_addresses_per_network() {
         // New addresses of one network, each a first request, share its count, then are
         // refused until the window ends; none of them takes a place in the table.
         let busy = 50_000;
-        for host in 0..limit {
+        for host in 0..shared_cap(limit) {
             let ip = v4(busy, u8::try_from(host).unwrap());
             assert_eq!(l.allow_from(&a, &ip, T0, limit), Decision::Allowed);
         }
@@ -406,7 +406,8 @@ fn a_full_table_of_a_writing_limiter_counts_new_addresses_per_network() {
         .collect();
     assert_eq!(capped.len(), 3);
     let msg = capped[0]["msg"].as_str().unwrap();
-    assert!(msg.contains("share 16 counts of 3 requests"), "{msg}");
+    assert!(msg.contains("one of 256 shared counts"), "{msg}");
+    assert!(msg.contains("of 1 a window each"), "{msg}");
 }
 
 #[test]
@@ -493,4 +494,106 @@ fn a_request_refused_by_one_key_is_counted_under_none() {
         l.allow(&a, &ip(10), T0, 2),
         Decision::Throttled { .. }
     ));
+}
+
+/// The writing limiters with the limits the routes give them.
+fn writing(volume: &VolumeLimiters) -> [(&crate::rate::VolumeLimiter, u32); 3] {
+    [
+        (&volume.authorize, 10),
+        (&volume.gate_callback, crate::rate::GATE_CALLBACK),
+        (&volume.ceremony_start, 10),
+    ]
+}
+
+/// One new address from each of `nets` networks from `from` on, one network per shared count;
+/// returns how many were refused and how many were tried.
+fn probe(l: &crate::rate::VolumeLimiter, a: &RealmId, limit: u32, from: u32) -> (usize, usize) {
+    let mut seen = std::collections::HashSet::new();
+    let (mut refused, mut tried) = (0, 0);
+    for net in from..from + 20_000 {
+        let ip = v4(net, 1);
+        if !seen.insert(l.slot(&ip)) {
+            continue;
+        }
+        tried += 1;
+        if l.allow_from(a, &ip, T0 + 30, limit) != Decision::Allowed {
+            refused += 1;
+        }
+    }
+    (refused, tried)
+}
+
+#[test]
+fn hundreds_of_ipv4_addresses_in_a_few_networks_leave_other_networks_counted_as_usual() {
+    // 819 addresses in 4 `/24`s, then 819 spread over 80 `/24`s, each sending its limit, then
+    // as much again from unused addresses of the same networks.
+    for spread in [4u32, 80] {
+        let budget = KeyBudget::new(Logger::capture().0);
+        let volume = VolumeLimiters::new(&budget);
+        let a = realm_n(1);
+        for (l, limit) in writing(&volume) {
+            for n in 0..819u32 {
+                let ip = v4(1_000 + n % spread, u8::try_from(n / spread).unwrap());
+                for _ in 0..limit {
+                    l.allow_from(&a, &ip, T0, limit);
+                }
+            }
+            for net in 0..spread {
+                for _ in 0..limit {
+                    l.allow_from(&a, &v4(1_000 + net, 255), T0 + 15, limit);
+                }
+            }
+            let (refused, tried) = probe(l, &a, limit, 30_000);
+            assert_eq!(refused, 0, "spread {spread}: {refused} of {tried} refused");
+        }
+    }
+}
+
+#[test]
+fn one_ipv4_slash_22_spends_only_a_sliver_of_a_full_tables_shared_counts() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_n(1);
+    for (l, limit) in writing(&volume) {
+        fill_capped(l, &a, limit, 0);
+        // Every address of a `/22` sends its limit.
+        for net in 0..4 {
+            for host in 0..=255u8 {
+                for _ in 0..limit {
+                    l.allow_from(&a, &v4(2_000 + net, host), T0 + 15, limit);
+                }
+            }
+        }
+        let (refused, tried) = probe(l, &a, limit, 30_000);
+        assert!(refused * 20 <= tried, "{refused} of {tried} refused");
+    }
+}
+
+#[test]
+fn an_ipv4_mapped_address_counts_under_the_same_network_as_ipv4() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_n(1);
+    let mapped = |host: u8| {
+        let mut h = axum::http::HeaderMap::new();
+        let v = format!("::ffff:10.0.7.{host}");
+        h.insert("x-forwarded-for", v.parse().unwrap());
+        ClientIp(crate::mw::client_ip::parse_forwarded_for(&h).unwrap())
+    };
+    let plain = |host: u8| ClientIp(std::net::IpAddr::from([10, 0, 7, host]));
+    for (l, limit) in writing(&volume) {
+        // Two addresses written each way use up the network's count together.
+        for ip in [mapped(1), plain(2), mapped(3), plain(4)] {
+            for _ in 0..limit {
+                assert_eq!(l.allow_from(&a, &ip, T0, limit), Decision::Allowed);
+            }
+        }
+        assert_eq!(l.slot(&mapped(5)), l.slot(&plain(5)));
+        for ip in [mapped(5), plain(6)] {
+            assert!(matches!(
+                l.allow_from(&a, &ip, T0, limit),
+                Decision::Throttled { .. }
+            ));
+        }
+    }
 }

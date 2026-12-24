@@ -264,6 +264,20 @@ fn a_retry_adds_a_sibling_within_the_window() {
     );
 }
 
+/// A request whose clock reads earlier than the stored rotation (two refreshes stamped a
+/// second apart that reach the store in the other order, or the clock stepped back) is
+/// inside the window: a retry, then refused, never a reuse.
+#[test]
+fn a_request_stamped_before_the_rotation_is_inside_the_window() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 11, None).unwrap();
+    assert_eq!(standing_at(&s, 0, T0, NOW + 10), Standing::Retry);
+    assert_eq!(standing_at(&s, 0, T0, NOW - 3_600), Standing::Retry);
+    rotate_from(&mut s, (0, T0), T2, NOW + 10, None).unwrap();
+    assert_eq!(standing_at(&s, 0, T0, NOW + 10), Standing::Contested);
+    assert_eq!(standing_at(&s, 0, T0, NOW + 41), Standing::Older);
+}
+
 /// Rotating either token of a generation deletes the previous row and the other token. The
 /// other one is then refused within the window of that rotation and a reuse after it.
 #[test]

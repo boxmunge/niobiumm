@@ -195,7 +195,9 @@ fn standing(t: &Tokens, p: &Presented, now: i64) -> Standing {
         return Standing::Current;
     }
     if let Some((hash, rotated_at)) = t.previous {
-        let within = (0..RETRY_WINDOW_SECS).contains(&now.saturating_sub(rotated_at));
+        // A request whose clock reads earlier than the rotation (it read the time before a
+        // concurrent one that reached the store first, or the clock stepped back) is within.
+        let within = now.saturating_sub(rotated_at) < RETRY_WINDOW_SECS;
         if within && p.generation.checked_add(1) == Some(t.generation) {
             return if p.token_hash == hash && t.sibling.is_none() {
                 Standing::Retry
@@ -417,6 +419,12 @@ pub enum Undo {
 /// same generation stands beside it, only the undelivered row goes. Otherwise the family's
 /// tokens go back to how they were before the rotation; for a retry's rotation whose
 /// sibling was itself undone, that is the presented token as the current one.
+///
+/// When a rotation and a retry of the same token both go undelivered, the order of their undos
+/// matters: the retry's undo first puts back every row the rotation removed; the rotation's
+/// undo first leaves the retry's token, and the retry's undo then puts back only the presented
+/// token, so the other token of its generation and the previous token are gone. Each record
+/// holds only its own `before`, and a family holds no more rows than [`tokens`] accepts.
 ///
 /// # Errors
 /// `Sqlite` on failure.

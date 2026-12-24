@@ -113,7 +113,7 @@ fn display_name_known_and_unknown() {
     assert_eq!(s.write_tx(|tx| display_name(tx, &other)).unwrap(), None);
 }
 
-/// Past the limit, the families used least recently (earliest idle expiry) are removed with
+/// Past the limit, the families used least recently (earliest last refresh) are removed with
 /// their tokens, whatever their creation order; other clients' families are left alone.
 #[test]
 fn supersede_removes_least_recently_used_with_tokens() {
@@ -121,8 +121,8 @@ fn supersede_removes_least_recently_used_with_tokens() {
     let user = UserId::parse(USER).unwrap();
     let client = ClientId::parse("cl_01jf0000000000000000000002").unwrap();
     s.write_tx(|tx| {
-        // Family i is created at i but last used so that its idle expiry is 1e6 - i: the
-        // newest-created is the least recently used. Plus one of another client.
+        // Family i is created at i but last refreshed at 4000 - i: the newest-created is the
+        // least recently used. Plus one of another client.
         tx.execute_batch(&format!(
             "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {lim}) \
              INSERT INTO families SELECT 'f' || i, 'g' || i, \
@@ -130,7 +130,9 @@ fn supersede_removes_least_recently_used_with_tokens() {
              ELSE 'cl_01jf0000000000000000000002' END, \
              '{USER}', zeroblob(32), 1, 1, 'openid', i, 1000000 - i, 2000000, NULL, NULL FROM n; \
              INSERT INTO refresh_tokens SELECT randomblob(32), family_id, NULL, NULL, 1 \
-             FROM families;",
+             FROM families; \
+             INSERT INTO refresh_tokens SELECT randomblob(32), family_id, NULL, \
+             4000 - created_at, 0 FROM families;",
             lim = MAX_LIVE_FAMILIES_PER_CLIENT + 3
         ))
         .unwrap();
@@ -168,4 +170,49 @@ fn supersede_removes_least_recently_used_with_tokens() {
         })
         .unwrap();
     assert_eq!((families, orphans), (MAX_LIVE_FAMILIES_PER_CLIENT, 0));
+}
+
+/// A session-bound family that is being refreshed counts as recently used: the limit removes
+/// the unused families created after it, although their expiries are later.
+#[test]
+fn supersede_keeps_a_refreshed_session_bound_family() {
+    let (_d, mut s) = store();
+    let user = UserId::parse(USER).unwrap();
+    let client = ClientId::parse("cl_01jf0000000000000000000002").unwrap();
+    s.write_tx(|tx| {
+        tx.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+             WHERE i < {MAX_LIVE_FAMILIES_PER_CLIENT}) \
+             INSERT INTO families SELECT 'f' || i, 'g' || i, 'cl_01jf0000000000000000000002', \
+             '{USER}', zeroblob(32), 1, 1, 'openid', 100 + i, 100 + i + {OFFLINE_IDLE}, \
+             100 + i + {OFFLINE_ABSOLUTE}, NULL, NULL FROM n; \
+             INSERT INTO families VALUES ('fa', 'ga', 'cl_01jf0000000000000000000002', '{USER}', \
+             zeroblob(32), 1, 0, 'openid', 50, {SESSION_ABS}, {SESSION_ABS}, NULL, NULL); \
+             INSERT INTO refresh_tokens SELECT randomblob(32), family_id, NULL, NULL, 1 \
+             FROM families; \
+             INSERT INTO refresh_tokens VALUES (randomblob(32), 'fa', NULL, {used}, 0);",
+            used = NOW - 10
+        ))
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let n = s
+        .write_tx(|tx| supersede_past_limit(tx, &user, &client, NOW))
+        .unwrap();
+    assert_eq!(n, 2);
+    let gone: String = s
+        .read_tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT group_concat(id) FROM (SELECT column1 AS id FROM \
+                     (VALUES ('fa'), ('f1'), ('f2'), ('f3')) \
+                     WHERE id NOT IN (SELECT family_id FROM families) ORDER BY id)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(gone, "f1,f2");
 }

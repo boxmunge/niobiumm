@@ -445,5 +445,6 @@ async fn every_request_below_the_share_runs_within_its_deadline() {
     assert!(left <= deadline && left > deadline - 1000, "{left} ms left");
 }
 
+#[cfg(test)]
 #[path = "source_share_hold_tests.rs"]
 mod holds;

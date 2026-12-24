@@ -87,6 +87,36 @@ fn wide_starts(per_key: u32) -> u32 {
     per_key.saturating_mul(4)
 }
 
+/// What a start counts under, each with its limit a minute. A signed-in member's starts
+/// (reauthentication, adding a passkey) count under the member, so the anonymous starts sent
+/// from a shared address never use them up. Every other start counts under the address, and
+/// an IPv6 source also under its wider prefix, so one allocation cannot present its many
+/// `/64` keys as many sources.
+fn start_keys(
+    ip: &ClientIp,
+    kind: CeremonyKind,
+    user_id: Option<UserId>,
+    per_min: u32,
+) -> Result<Vec<(RateKey, u32)>, StartError> {
+    if matches!(
+        kind,
+        CeremonyKind::Reauthenticate | CeremonyKind::RegisterAdd
+    ) {
+        let Some(user) = user_id else {
+            let what = "a signed-in ceremony was started without its member";
+            return Err(StartError::Failed(crate::ceremony::rp::internal(
+                what.into(),
+            )));
+        };
+        return Ok(vec![(RateKey::User(user), per_min)]);
+    }
+    let mut keys = vec![(RateKey::Ip(ip.rate_key()), per_min)];
+    if let Some(w) = ip.wide_rate_key() {
+        keys.push((RateKey::Ip(w), wide_starts(per_min)));
+    }
+    Ok(keys)
+}
+
 #[derive(Debug)]
 pub enum StartError {
     /// Over the start rate or an open-ceremony cap: `429` after this many seconds.
@@ -113,19 +143,12 @@ pub async fn start(
     state_blob: Vec<u8>,
 ) -> Result<String, StartError> {
     let now = realm.clock.now();
-    let key = RateKey::Ip(ip.rate_key());
     let eff = realm.config.realm.effective_limits();
     let starts = &state.volume().ceremony_start;
     let per_min = eff.ceremony_starts_per_ip_per_min;
-    // An IPv6 source also counts under its wider prefix, so one allocation cannot present
-    // its many `/64` keys as many sources.
-    let wide = ip.wide_rate_key().map(RateKey::Ip);
-    let mut keys = vec![(&key, per_min)];
-    if let Some(w) = &wide {
-        keys.push((w, wide_starts(per_min)));
-    }
-    for (k, limit) in keys {
-        if let Decision::Throttled { retry_after } = starts.allow(&realm.realm_id, k, now, limit) {
+    let keys = start_keys(ip, kind, user_id, per_min)?;
+    for (k, limit) in &keys {
+        if let Decision::Throttled { retry_after } = starts.allow(&realm.realm_id, k, now, *limit) {
             rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
             return Err(StartError::Throttled(retry_after));
         }

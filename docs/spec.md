@@ -815,7 +815,7 @@ Recovery discards an intent that stopped before step 6: it calls `realm.drop` an
 1. Flush (a journal commit). The journal's head is now `H`.
 2. Copy the store with SQLite's backup API.
 3. In the copy, overwrite `data_generation` with a fresh random `G` that is never written to any witness, and set `attested_head` to `H`.
-4. Run a journal commit that appends `snapshot.taken {generation_sha256: sha256(G), head: H}`, with `details.content` = `{v: 1, sha256}` of the copy's member rows (users' id, user handle, state and admin flag; passkeys' owner, credential id and key; role assignments), read in key order. Finalise places a store at the entry only while the store gives the same digest.
+4. Run a journal commit that appends `snapshot.taken {generation_sha256: sha256(G), head: H}`, with `details.content` = `{v: 1, sha256}` of the copy's member rows (users' id, user handle, state and admin flag; passkeys' owner, credential id and key; role assignments), read in key order. Finalise places a store at the entry only while the store gives the same digest, and otherwise refuses with `snapshot_changed`, which `accept_journal_gap` doesn't waive.
 5. Return `journal_head` = `H`.
 
 Events `front` stages between steps 1 and 2 are in the copy's data but are journaled after `H`, so replay applies them again; every replay effect is idempotent.

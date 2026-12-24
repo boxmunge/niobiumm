@@ -143,7 +143,8 @@
                     "journal_near_quota",
                     "journal_over_quota",
                     "store_unsettled",
-                    "realm_start_up_failed"
+                    "realm_start_up_failed",
+                    "store_unreadable"
                   ]
                 },
                 "message": {

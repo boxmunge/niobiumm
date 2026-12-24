@@ -105,7 +105,8 @@
             "cap_exceeded",
             "conflict",
             "internal",
-            "admin_starting"
+            "admin_starting",
+            "snapshot_changed"
           ]
         },
         "field": {

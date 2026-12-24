@@ -27,7 +27,9 @@ async fn two_realms() -> Env {
 }
 
 async fn wait_until(what: &str, ok: impl Fn() -> bool) {
-    let end = std::time::Instant::now() + Duration::from_secs(20);
+    let end = std::time::Instant::now()
+        .checked_add(Duration::from_secs(20))
+        .unwrap();
     while !ok() {
         assert!(std::time::Instant::now() < end, "never: {what}");
         tokio::time::sleep(Duration::from_millis(20)).await;

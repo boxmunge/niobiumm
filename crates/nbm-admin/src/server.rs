@@ -239,15 +239,15 @@ impl Server {
         if swept > 0 {
             eprintln!("admin: removed {swept} partial export file(s)");
         }
-        let serve_first = crate::startup::begin(&ctx.paths, &ctx.starting)?;
+        let mut serve_first = crate::startup::begin(&ctx.paths, &ctx.starting)?;
         let recovery = if serve_first {
             eprintln!(
                 "admin: the last start-up ended before admin was serving; this one serves first and finishes recovery and the flush afterwards"
             );
             RecoveryReport::default()
         } else {
-            // A refusal is not an interrupted start-up: the next start refuses the same way.
-            // Nor is a stop: it ends the work where it is, and the next start does it again.
+            // A stop is not an interrupted start-up: it ends the work where it is, and the
+            // next start does it again.
             let report = tokio::select! {
                 r = crate::startup::work(&ctx) => r,
                 () = stop.as_mut() => {
@@ -256,8 +256,22 @@ impl Server {
                     return Ok(None);
                 }
             };
-            crate::startup::clear_note(&ctx.paths);
-            report?
+            match report {
+                Ok(report) => {
+                    crate::startup::clear_note(&ctx.paths);
+                    report
+                }
+                // A failed run doesn't end admin: it serves, every realm `starting`, and runs
+                // the work again until it succeeds (`health` says why it failed).
+                Err(e) => {
+                    eprintln!(
+                        "admin: start-up work on the stores failed; admin serves and runs it again: {} ({})",
+                        e.message, e.fix
+                    );
+                    serve_first = true;
+                    RecoveryReport::default()
+                }
+            }
         };
         let sock = ctx.paths.admin_sock();
         if let Some(dir) = sock.parent() {

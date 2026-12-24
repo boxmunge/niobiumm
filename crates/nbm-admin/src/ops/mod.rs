@@ -61,7 +61,7 @@ async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
         }
         let done = run_op(ctx, req).await;
         if done.is_ok() && matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone) {
-            ctx.starting.release(id);
+            ctx.starting.release(&ctx.paths, id);
         }
         return done;
     }

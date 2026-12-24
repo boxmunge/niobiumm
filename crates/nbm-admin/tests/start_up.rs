@@ -219,3 +219,94 @@ async fn a_realm_whose_start_up_step_ended_admin_is_set_aside() {
         .await;
     assert_eq!(f["error"]["code"], "conflict", "{f}");
 }
+
+fn aside_file(env: &Env) -> PathBuf {
+    env.root.join("run/niobiumm/admin/set-aside")
+}
+
+async fn state_of(admin: &Admin, slug: &str) -> String {
+    let s = admin.call("realm.status", json!({"realm": slug})).await;
+    s["result"]["state"].as_str().unwrap().to_owned()
+}
+
+/// A realm set aside stays set aside when the same binary starts again with no note, until
+/// another binary starts.
+#[tokio::test]
+async fn a_realm_set_aside_stays_so_across_restarts_of_the_same_binary() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    std::fs::create_dir_all(note(&env).parent().unwrap()).unwrap();
+    std::fs::write(note(&env), format!("doing flush {SHOP}\n")).unwrap();
+    let (admin, rt) = env.start_killable_admin().await;
+    wait_gone(&note(&env)).await;
+    assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
+    drop(admin);
+    rt.shutdown_background();
+    let text = std::fs::read_to_string(aside_file(&env)).unwrap();
+    assert!(text.starts_with("binary "), "{text}");
+    assert!(text.contains(&format!("aside flush {SHOP}\n")), "{text}");
+
+    let (admin, rt) = env.start_killable_admin().await;
+    assert!(!note(&env).exists());
+    assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
+    drop(admin);
+    rt.shutdown_background();
+
+    std::fs::write(env.root.join("run/niobiumm/admin/test-binary-id"), b"other").unwrap();
+    let (admin, rt) = env.start_killable_admin().await;
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+    assert!(!aside_file(&env).exists());
+    drop(admin);
+    rt.shutdown_background();
+}
+
+/// `realm.tombstone` of a realm set aside takes it out of the set-aside file as well.
+#[tokio::test]
+async fn tombstoning_a_realm_set_aside_releases_it_for_later_starts() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    env.make_realm(&mut signer, BLOG, "blog", RealmOpts::default())
+        .await;
+    std::fs::create_dir_all(note(&env).parent().unwrap()).unwrap();
+    std::fs::write(note(&env), format!("doing migration {SHOP}\n")).unwrap();
+    let admin = env.start_admin(LONG).await;
+    wait_gone(&note(&env)).await;
+    assert!(aside_file(&env).exists());
+    let r = admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    assert_success_envelope("realm.tombstone", &r);
+    assert!(!aside_file(&env).exists());
+    assert_eq!(state_of(&admin, "blog").await, "ready");
+}
+
+/// Start-up work that fails before admin serves doesn't end admin: it binds, every realm
+/// reports `starting` with the failure in `health`, and the work runs again until it succeeds.
+#[tokio::test]
+async fn failed_start_up_work_before_serving_keeps_admin_up() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    let fail = env.root.join("run/niobiumm/admin/test-fail-start-up");
+    std::fs::create_dir_all(fail.parent().unwrap()).unwrap();
+    std::fs::write(&fail, b"").unwrap();
+    let admin = env.start_admin(LONG).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(state_of(&admin, "shop").await, "starting");
+    let h = admin.call("health", json!({})).await;
+    let w = &h["result"]["warnings"];
+    assert!(w.to_string().contains("failed and is retried"), "{w}");
+    assert!(note(&env).exists());
+
+    std::fs::remove_file(&fail).unwrap();
+    wait_gone(&note(&env)).await;
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+}

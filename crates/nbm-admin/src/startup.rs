@@ -2,18 +2,20 @@
 //! the journal flush), the note that marks it in progress, and the `starting` state reported
 //! while it runs after the socket is bound.
 //!
-//! The note names the realm and step being worked on. When a start-up ended without a stop
-//! during one realm's step (the process killed by that realm's work, say), the next start sets
-//! that realm aside: its start-up work, the tick, recovery's retry and the flush skip it, it
-//! reports `start_up_failed`, and its ops other than `restore.finalise` and `realm.tombstone`
-//! are refused. The other realms come up as usual. A realm set aside stays so until it is
-//! finalised or tombstoned, or admin starts again (which tries it again).
+//! The note names the realm and step being worked on. A realm's start-up work that fails in
+//! the process (an error) never ends admin: the realm reports what its files read as
+//! (`store_not_migrated`, an unfinished operation retried, a flush retried), as at any other
+//! time. When a start-up ended without a stop during one realm's step (the process killed or
+//! aborted by that realm's work), the next start sets that realm aside: its start-up work, the
+//! tick, recovery's retry and the flush skip it, it reports `start_up_failed`, and its ops
+//! other than `restore.finalise` and `realm.tombstone` are refused. The other realms come up
+//! as usual. A realm set aside stays so, across restarts of the same binary
+//! (`crate::set_aside`), until it is finalised or tombstoned or another binary starts.
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::RecoveryReport;
 use crate::server::io_fail;
 use nbm_types::{ErrorCode, NbmError, RealmId};
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,8 +34,8 @@ const RETRY_EVERY: Duration = Duration::from_millis(100);
 pub struct Starting {
     on: AtomicBool,
     failed: Mutex<Option<String>>,
-    /// Realms set aside at this start, with the start-up step that ended the last one.
-    aside: Mutex<BTreeMap<RealmId, String>>,
+    /// Realms set aside, with the start-up step that ended admin while it worked on each.
+    aside: Mutex<crate::set_aside::Aside>,
 }
 
 impl Starting {
@@ -59,7 +61,7 @@ impl Starting {
             .clone()
     }
 
-    fn aside_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<RealmId, String>> {
+    fn aside_map(&self) -> std::sync::MutexGuard<'_, crate::set_aside::Aside> {
         self.aside.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -69,9 +71,14 @@ impl Starting {
         self.aside_map().get(id).cloned()
     }
 
-    /// `id` is no longer set aside (it was finalised or tombstoned).
-    pub(crate) fn release(&self, id: &RealmId) {
-        self.aside_map().remove(id);
+    /// `id` is no longer set aside (it was finalised or tombstoned), for later starts too.
+    pub(crate) fn release(&self, paths: &Paths, id: &RealmId) {
+        let mut aside = self.aside_map();
+        if aside.remove(id).is_some() {
+            if let Err(e) = crate::set_aside::save(paths, &aside) {
+                eprintln!("admin: {id} is no longer set aside, but a later start of this binary may set it aside again: {e}");
+            }
+        }
     }
 }
 
@@ -96,7 +103,7 @@ pub(crate) fn shown(
 pub(crate) fn aside_warning(step: &str) -> serde_json::Value {
     serde_json::json!({
         "code": "realm_start_up_failed",
-        "message": format!("The last start of admin ended during this realm's {step}, so this start set the realm aside: it reports start_up_failed, its interrupted work is not retried, and its ops other than restore.finalise and realm.tombstone are refused. Restore the realm from a snapshot and run restore.finalise (or tombstone it); a restart of admin tries it again."),
+        "message": format!("A start of admin ended during this realm's {step}, so the realm is set aside: it reports start_up_failed, its interrupted work is not retried, and its ops other than restore.finalise and realm.tombstone are refused. It stays so across restarts of this binary. Restore the realm from a snapshot and run restore.finalise (or tombstone it); another binary tries it again."),
     })
 }
 
@@ -106,8 +113,8 @@ pub(crate) fn aside_refusal(slug: &str, step: &str) -> NbmError {
     NbmError::new(
         ErrorCode::RealmNotReady,
         Some("/args/realm".into()),
-        format!("Realm {slug} was set aside at start-up: the last start of admin ended during its {step}, so its state is start_up_failed."),
-        "Restore the realm from a snapshot and run restore.finalise, or tombstone it; a restart of admin tries it again.",
+        format!("Realm {slug} was set aside at start-up: a start of admin ended during its {step}, so its state is start_up_failed."),
+        "Restore the realm from a snapshot and run restore.finalise, or tombstone it; another binary tries it again.",
     )
 }
 
@@ -152,40 +159,31 @@ fn note_path(paths: &Paths) -> PathBuf {
     paths.admin_dir().join("starting")
 }
 
-/// The note's lines: `aside <step> <realm_id>` for each realm set aside, then
-/// `doing <step> <realm_id>` while a realm's step runs.
-fn parse_note(text: &str) -> BTreeMap<RealmId, String> {
-    let mut out = BTreeMap::new();
+/// The note's `doing <step> <realm_id>` line: the realm and step running when it was written.
+fn parse_note(text: &str) -> Option<(RealmId, String)> {
+    let mut doing = None;
     for line in text.lines() {
         let mut parts = line.split(' ');
         let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some("aside" | "doing"), Some(step), Some(id), None) => {
+            (Some("doing"), Some(step), Some(id), None) => {
                 RealmId::parse(id).ok().map(|id| (id, step.to_owned()))
             }
             _ => None,
         };
         match parsed {
-            Some((id, step)) => {
-                out.insert(id, step);
-            }
+            Some(found) => doing = Some(found),
             None => {
                 eprintln!("admin: the start-up note holds a line it can't read, ignored: {line:?}")
             }
         }
     }
-    out
+    doing
 }
 
-/// Rewrites the note: the realms set aside, and the realm and step now running. Written to a
-/// new file and renamed over the note, so a start that ends mid-write leaves a whole one.
-fn mark(paths: &Paths, s: &Starting, doing: Option<(&str, &RealmId)>) -> Result<(), NbmError> {
-    let mut text = String::new();
-    for (id, step) in s.aside_map().iter() {
-        text.push_str(&format!("aside {step} {id}\n"));
-    }
-    if let Some((step, id)) = doing {
-        text.push_str(&format!("doing {step} {id}\n"));
-    }
+/// Rewrites the note with the realm and step now running. Written to a new file and renamed
+/// over the note, so a start that ends mid-write leaves a whole one.
+fn mark(paths: &Paths, doing: Option<(&str, &RealmId)>) -> Result<(), NbmError> {
+    let text = doing.map_or_else(String::new, |(step, id)| format!("doing {step} {id}\n"));
     let (note, tmp) = (note_path(paths), paths.admin_dir().join("starting.new"));
     std::fs::write(&tmp, text).map_err(|e| io_fail("cannot write", &tmp, &e))?;
     std::fs::rename(&tmp, &note).map_err(|e| io_fail("cannot rename", &note, &e))
@@ -209,24 +207,27 @@ pub(crate) fn clear_note(paths: &Paths) {
 /// afterwards: no store can keep admin from serving. A stop during the work removes the
 /// note, since an interrupted start-up is not a failed one.
 ///
-/// Serving first, it sets aside every realm the note names (see the module doc).
+/// It sets aside the realm the note names, and keeps aside those an earlier start of this
+/// binary set aside (see the module doc).
 pub(crate) fn begin(paths: &Paths, s: &Starting) -> Result<bool, NbmError> {
     let dir = paths.admin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
+    let mut aside = crate::set_aside::load(paths)?;
     let note = note_path(paths);
     let serve_first = match std::fs::read_to_string(&note) {
         Ok(text) => {
-            let aside = parse_note(&text);
-            for (id, step) in &aside {
-                eprintln!("admin: the last start-up ended during the {step} of {id}; this start sets that realm aside");
+            if let Some((id, step)) = parse_note(&text) {
+                eprintln!("admin: the last start-up ended during the {step} of {id}; that realm is set aside until it is finalised or tombstoned, or another binary starts");
+                aside.insert(id, step);
+                crate::set_aside::save(paths, &aside)?;
             }
-            *s.aside_map() = aside;
             true
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(io_fail("cannot read", &note, &e)),
     };
-    mark(paths, s, None)?;
+    *s.aside_map() = aside;
+    mark(paths, None)?;
     Ok(serve_first)
 }
 
@@ -284,7 +285,7 @@ fn enter(ctx: &Ctx, step: &str, id: &RealmId) -> Result<bool, NbmError> {
     if ctx.starting.set_aside(id).is_some() {
         return Ok(false);
     }
-    mark(&ctx.paths, &ctx.starting, Some((step, id)))?;
+    mark(&ctx.paths, Some((step, id)))?;
     Ok(true)
 }
 
@@ -315,7 +316,7 @@ pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
             recovery.recovered.push((id, op, outcome));
         }
     }
-    mark(&ctx.paths, &ctx.starting, None)?;
+    mark(&ctx.paths, None)?;
     // A crash after an op's last commit step but before its registry rebuild leaves no
     // intent to trigger the rebuild, so start-up rebuilds the derived index (an empty
     // instance with no registry file keeps none). A too-new instance journal leaves the
@@ -343,7 +344,7 @@ pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
             }
         }
     }
-    mark(&ctx.paths, &ctx.starting, None)?;
+    mark(&ctx.paths, None)?;
     Ok(recovery)
 }
 
@@ -353,23 +354,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_note_names_the_realms_set_aside_and_the_step_running() {
-        let (a, b) = (
-            RealmId::parse("rlm_01jf0000000000000000000001").unwrap(),
-            RealmId::parse("rlm_01jf0000000000000000000002").unwrap(),
-        );
-        let s = Starting::default();
-        s.aside_map().insert(a, "flush".into());
+    fn the_note_names_the_step_running() {
+        let b = RealmId::parse("rlm_01jf0000000000000000000002").unwrap();
         let dir = std::env::temp_dir().join(format!("nbm-note-{}", std::process::id()));
         let paths = Paths::new(dir.clone());
         std::fs::create_dir_all(paths.admin_dir()).unwrap();
-        mark(&paths, &s, Some(("recovery", &b))).unwrap();
+        mark(&paths, Some(("recovery", &b))).unwrap();
         let text = std::fs::read_to_string(note_path(&paths)).unwrap();
-        let got = parse_note(&text);
         std::fs::remove_dir_all(&dir).unwrap();
-        let want = BTreeMap::from([(a, "flush".to_owned()), (b, "recovery".to_owned())]);
-        assert_eq!(got, want);
-        assert!(parse_note("").is_empty());
-        assert!(parse_note("garbage\n").is_empty());
+        assert_eq!(parse_note(&text), Some((b, "recovery".to_owned())));
+        assert_eq!(parse_note(""), None);
+        assert_eq!(parse_note("garbage\n"), None);
     }
 }

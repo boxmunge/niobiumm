@@ -28,6 +28,7 @@ pub mod server;
 pub mod shared_dir;
 pub mod shutdown_flush;
 pub mod space;
+mod set_aside;
 pub mod startup;
 pub mod state;
 mod stray_stores;

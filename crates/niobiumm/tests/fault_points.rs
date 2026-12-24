@@ -5,8 +5,9 @@
     clippy::arithmetic_side_effects
 )]
 //! Real process aborts: for every crash point `admin` defines (and the journal commit's), the
-//! scripted op runs with `NBM_FAULT` set, admin aborts, a clean restart recovers, and the
-//! root matches an uninterrupted run in a fresh root (random ids, keys and times aside).
+//! scripted op runs with `NBM_FAULT` set, admin aborts, a clean restart recovers (a
+//! restore.finalise with the follow-up call the contract asks for), and the root matches an
+//! uninterrupted run in a fresh root (random ids, keys and times aside).
 mod support;
 use nbm_journal::fault::COMMIT_POINTS;
 use nbm_testkit::view::{assert_root_consistent, normalise, root_view};
@@ -375,6 +376,17 @@ fn crash_and_recover(s: &Scenario, point: &str, reference: &Value) {
     );
 
     h.spawn(Role::Admin, &[]);
+    if op == "restore.finalise" {
+        // Start-up leaves a cut-short finalise open for its next call.
+        let id = std::fs::read_to_string(h.path("realm_id")).unwrap();
+        assert_eq!(
+            nbm_testkit::view::realm_view(&h.root, &id)["intent"],
+            true,
+            "{point}: start-up must leave the finalise for its next call"
+        );
+        h.admin(op, args.clone());
+        h.restart(Role::Admin);
+    }
     assert_root_consistent(&h.root);
     let after = normalise(&root_view(&h.root));
     if s.discarded.contains(&point) {

@@ -2,7 +2,7 @@
 //!
 //! A start is volume-limited per address, then checked against the open-ceremony caps with
 //! reads alone and, if they allow it, inserted under them in one write. A start the caps refuse
-//! takes no write lock, and uses up its address's starts for the minute. A finish is
+//! takes no write lock. A finish is
 //! failure-limited per browser, and per address unless it names a live ceremony of the
 //! browser; in one transaction it consumes the ceremony
 //! row, takes a savepoint and runs the ceremony's own effects (verification included, on the
@@ -161,13 +161,7 @@ pub async fn start(
         Inserted::Ok => Ok(id),
         Inserted::Capped { retry_after, limit } => {
             rate::throttled_by(realm, Some(limit));
-            if limit != "ceremonies_per_ip" {
-                return Err(StartError::Throttled(retry_after));
-            }
-            // A start its own address's cap refuses uses up the address's starts for this
-            // minute, so its next attempts are refused here without reaching the store.
-            let window = starts.use_up(&realm.realm_id, &key, now, per_min);
-            Err(StartError::Throttled(retry_after.max(window)))
+            Err(StartError::Throttled(retry_after))
         }
     }
 }

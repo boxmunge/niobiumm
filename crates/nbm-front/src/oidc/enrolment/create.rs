@@ -45,15 +45,17 @@ pub(super) fn uniform() -> Response {
     ApiError::of(PageCode::EnrolmentInvalid).into_response(StatusCode::BAD_REQUEST)
 }
 
-/// Counts the failure against the browser and its address, then answers the uniform refusal.
+/// Counts the failure against the browser and its address, then answers the uniform refusal;
+/// `429` without counting when either is already over its limit.
 async fn refuse(
     realm: &RealmCtx,
     rid: &RequestId,
     route: &'static str,
     l: &Levels<'_>,
 ) -> Response {
-    match rate::record_levels(realm, l).await {
-        Ok(_) => uniform(),
+    match rate::fail_levels(realm, l).await {
+        Ok(Decision::Allowed) => uniform(),
+        Ok(Decision::Throttled { retry_after }) => api::throttled(retry_after),
         Err(e) => engine::unavailable(realm, route, rid, &e),
     }
 }
@@ -80,9 +82,11 @@ struct StartReq {
     txn: String,
 }
 
-/// A start on the enrolment page, checked: its form token, its failure budget and the live
-/// enrolment its transaction names. Returns that enrolment and the hash of the pre-session
-/// cookie the ceremony is bound to.
+/// A start on the enrolment page, checked: its form token, the browser's failure budget and
+/// the live enrolment its transaction names. The address's failures refuse only a start whose
+/// transaction names no live enrolment, so others failing behind the same address never lock
+/// out a sign-up. Returns that enrolment and the hash of the pre-session cookie the ceremony
+/// is bound to.
 pub(super) async fn opened(
     state: &AppState,
     realm: &RealmCtx,
@@ -101,10 +105,11 @@ pub(super) async fn opened(
         ip: (FailureBucket::InviteInvalidIp, &ip_key),
         browser: &browser_key,
     };
-    match rate::check_levels(realm, &levels).await {
-        Ok(Decision::Allowed) => {}
-        Ok(Decision::Throttled { retry_after }) => return Err(api::throttled(retry_after)),
-        Err(e) => return Err(engine::unavailable(realm, route, rid, &e)),
+    let now = realm.clock.now();
+    if let Decision::Throttled { retry_after } =
+        (realm.browser_failures).check(&realm.realm_id, &browser_key, now)
+    {
+        return Err(api::throttled(retry_after));
     }
     match target(state, realm, headers, &req.txn).await {
         Ok(Some((_, e))) => Ok((e, cookie::hash(pre))),
@@ -140,7 +145,8 @@ async fn start(
 /// `bound`: the pending authorization, its live enrolment and the roles the client may grant
 /// now. A transaction that is gone or replaced, or an enrolment no longer usable, is refused
 /// before the ceremony, so the enrolment is never consumed without the authorization it
-/// completes; the finish checks it all again inside its transaction.
+/// completes, and counted as a failure only while the browser and its address are under their
+/// limits; the finish checks it all again inside its transaction.
 pub(super) async fn claimable(
     state: &AppState,
     realm: &RealmCtx,

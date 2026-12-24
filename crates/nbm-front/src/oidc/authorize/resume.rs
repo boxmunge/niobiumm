@@ -6,7 +6,9 @@
 use super::issue::{self, Lost};
 use super::params::registered;
 use super::txn::{self, Pending};
-use super::{ceremony_page, error, see_other, throttle, unavailable, ACCESS_DENIED};
+use super::{
+    ceremony_page, error, see_other, throttle, throttle_member, unavailable, ACCESS_DENIED,
+};
 use crate::http::state::AppState;
 use crate::mw::request_id::ClientIp;
 use crate::pages::msg::Msg;
@@ -102,6 +104,9 @@ async fn resume(
             }
         }
     };
+    if let Err(r) = throttle_member(&state, &realm, &ctx, s.user_id) {
+        return r;
+    }
     match issue::code(&realm, &s, &p, &s.amr, outcome).await {
         Ok(Ok(code)) => clearing(&realm, issue::success(&realm, &ctx, &p, &code)),
         Ok(Err(Lost::Ended)) => back(&realm, &ctx, &p),

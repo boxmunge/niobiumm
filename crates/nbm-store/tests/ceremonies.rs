@@ -65,7 +65,7 @@ fn fill_ip(s: &mut nbm_store::Store, ip: u8, n: i64, expires: i64) {
 }
 
 #[test]
-fn live_ceremonies_per_ip_200() {
+fn live_ceremonies_per_ip_200_and_a_start_replaces_the_oldest() {
     assert_eq!(Caps::DEFAULT.per_ip, 200);
     let (_d, mut s) = store();
     for i in 0..200u8 {
@@ -75,10 +75,12 @@ fn live_ceremonies_per_ip_200() {
             "start {i}"
         );
     }
-    assert!(matches!(
+    assert_eq!(
         add(&mut s, &new(250, 251, 1, CeremonyKind::Authenticate), 1000),
-        Inserted::Capped { .. }
-    ));
+        Inserted::Ok
+    );
+    assert_eq!(ip_rows(&s, 1), 200);
+    assert_eq!(rows(&s, 0), Vec::<u8>::new(), "the oldest was replaced");
     // Another IP key is unaffected.
     assert_eq!(
         add(&mut s, &new(251, 252, 2, CeremonyKind::Authenticate), 1000),
@@ -87,14 +89,37 @@ fn live_ceremonies_per_ip_200() {
 }
 
 #[test]
-fn ip_and_realm_caps_refuse_and_expired_rows_do_not_count() {
+fn signed_in_starts_are_neither_counted_nor_replaced_by_the_address_cap() {
     let (_d, mut s) = store();
-    // IP cap: filled over distinct cookies, the next start is capped.
     fill_ip(&mut s, 1, Caps::DEFAULT.per_ip, 1300);
-    assert!(matches!(
+    for (i, kind) in [CeremonyKind::Reauthenticate, CeremonyKind::RegisterAdd]
+        .into_iter()
+        .enumerate()
+    {
+        let i = u8::try_from(i).unwrap();
+        assert_eq!(add(&mut s, &new(i, i, 1, kind), 1000), Inserted::Ok);
+    }
+    assert_eq!(ip_rows(&s, 1), Caps::DEFAULT.per_ip + 2);
+    // An anonymous start replaces an anonymous row, never a member's.
+    assert_eq!(
+        add(&mut s, &new(9, 9, 1, CeremonyKind::Authenticate), 1000),
+        Inserted::Ok
+    );
+    assert_eq!(ip_rows(&s, 1), Caps::DEFAULT.per_ip + 2);
+    assert_eq!(rows(&s, 0), [0]);
+    assert_eq!(rows(&s, 1), [1]);
+}
+
+#[test]
+fn realm_cap_refuses_and_expired_rows_do_not_count() {
+    let (_d, mut s) = store();
+    // IP cap: filled over distinct cookies, the next start replaces one.
+    fill_ip(&mut s, 1, Caps::DEFAULT.per_ip, 1300);
+    assert_eq!(
         add(&mut s, &new(50, 150, 1, CeremonyKind::Authenticate), 1000),
-        Inserted::Capped { .. }
-    ));
+        Inserted::Ok
+    );
+    assert_eq!(ip_rows(&s, 1), Caps::DEFAULT.per_ip);
     // Expired rows do not count.
     assert_eq!(
         add(&mut s, &new(51, 151, 1, CeremonyKind::Authenticate), 1300),
@@ -238,31 +263,31 @@ fn eviction_of_a_row_on_the_full_ip_frees_its_slot() {
 }
 
 #[test]
-fn ip_cap_refuses_without_evicting_when_the_victim_is_elsewhere() {
+fn a_full_address_replaces_its_own_oldest_when_the_cookie_row_is_elsewhere() {
     let (_d, mut s) = store();
     for i in 0..3u8 {
         add(&mut s, &new(i, 9, 2, CeremonyKind::Authenticate), 1000);
     }
     fill_ip(&mut s, 1, Caps::DEFAULT.per_ip, 1300);
-    assert!(matches!(
+    assert_eq!(
         add(&mut s, &new(99, 9, 1, CeremonyKind::Authenticate), 1000),
-        Inserted::Capped { .. }
-    ));
-    assert_eq!(rows(&s, 9), [0, 1, 2]);
+        Inserted::Ok
+    );
+    assert_eq!(rows(&s, 9), [1, 2, 99]);
+    assert_eq!(ip_rows(&s, 1), Caps::DEFAULT.per_ip);
 }
 
 #[test]
-fn capped_retry_after_is_oldest_expiry() {
+fn a_full_address_replaces_its_soonest_to_expire() {
     let (_d, mut s) = store();
     add(&mut s, &new(1, 1, 1, CeremonyKind::Authenticate), 1000);
     fill_ip(&mut s, 1, Caps::DEFAULT.per_ip - 1, 1400);
     assert_eq!(
         add(&mut s, &new(50, 50, 1, CeremonyKind::Authenticate), 1100),
-        Inserted::Capped {
-            retry_after: 200,
-            limit: "ceremonies_per_ip"
-        }
+        Inserted::Ok
     );
+    assert_eq!(rows(&s, 1), Vec::<u8>::new());
+    assert_eq!(rows(&s, 50), [50]);
 }
 
 #[test]
@@ -375,22 +400,21 @@ fn raised_ip_cap_admits_more_and_per_cookie_stays_3() {
         ..Caps::DEFAULT
     };
     fill_ip(&mut s, 1, 200, 1300);
-    assert!(matches!(
+    assert_eq!(
         add(&mut s, &new(1, 1, 1, CeremonyKind::Authenticate), 1000),
-        Inserted::Capped {
-            limit: "ceremonies_per_ip",
-            ..
-        }
-    ));
+        Inserted::Ok
+    );
+    assert_eq!(ip_rows(&s, 1), 200);
     assert_eq!(
         add_with(
             &mut s,
-            &new(1, 1, 1, CeremonyKind::Authenticate),
+            &new(200, 200, 1, CeremonyKind::Authenticate),
             1000,
             &caps
         ),
         Inserted::Ok
     );
+    assert_eq!(ip_rows(&s, 1), 201);
     // The per-cookie cap is not a setting: the oldest of a cookie's 3 is evicted.
     for i in 2..6u8 {
         add_with(

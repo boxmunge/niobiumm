@@ -2,8 +2,8 @@
 //! Whether a store's `-wal` is its own is read from the store's main file once per file and
 //! witness generation in a process: routine ops on a ready realm don't read it again, a file
 //! swapped in afterwards is read (and refused when it isn't the store the witness knows), and
-//! a main file that can't be read steadily makes ops wait for a while, then counts as not the
-//! store's.
+//! a store that can't be read for now makes ops wait, is reported as unreadable once that
+//! lasts, and is never taken for another store.
 mod common;
 use common::views::*;
 use common::*;
@@ -126,12 +126,24 @@ async fn a_main_file_that_cannot_be_read_steadily_makes_ops_retry() {
         .all(|w| w["code"] != "admin_starting"));
 }
 
+fn warning_codes(h: &serde_json::Value, slug: &str) -> Vec<String> {
+    health_realm(h, slug)["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["code"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// A main file that stays unreadable is reported as `store_unreadable` while the realm stays
+/// `starting`, never as another store's, and the realm comes back once a read succeeds.
 #[tokio::test]
-async fn a_main_file_that_stays_unreadable_is_reported_as_tampered() {
+async fn a_main_file_that_stays_unreadable_is_reported_as_unreadable() {
     let (env, _s) = two_realms().await;
     let _front = front_with_frames(&env, SHOP);
     let path = env.store_path(SHOP);
-    let mut bytes = std::fs::read(&path).unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let mut bytes = good.clone();
     bytes.iter_mut().skip(4096).for_each(|b| *b = 0xA5);
     std::fs::write(&path, bytes).unwrap();
     let admin = env.start_admin(LONG).await;
@@ -141,18 +153,37 @@ async fn a_main_file_that_stays_unreadable_is_reported_as_tampered() {
     assert_eq!(status_of(&admin, "shop").await["state"], "starting");
     assert_eq!(main_file_reads(&path), read);
     age_failures(&path, UNSETTLED_LIMIT);
-    assert_eq!(
-        status_of(&admin, "shop").await["state"],
-        "awaiting_finalise"
-    );
     let h = ok("health", &admin.call("health", json!({})).await);
-    assert!(
-        health_realm(&h, "shop")["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w["code"] == "store_schema_tampered"),
-        "{h}"
-    );
+    assert_eq!(health_realm(&h, "shop")["state"], "starting", "{h}");
+    let codes = warning_codes(&h, "shop");
+    assert!(codes.contains(&"store_unreadable".to_owned()), "{h}");
+    assert!(!codes.contains(&"store_unsettled".to_owned()), "{h}");
+    assert!(!codes.contains(&"store_schema_tampered".to_owned()), "{h}");
     assert_eq!(status_of(&admin, "blog").await["state"], "ready");
+
+    std::fs::write(&path, good).unwrap();
+    age_failures(&path, UNSETTLED_LIMIT);
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let codes = warning_codes(&h, "shop");
+    assert!(codes.iter().all(|c| !c.starts_with("store_")), "{h}");
+}
+
+/// A store another connection keeps locked can't be read for now: the realm is `starting`
+/// with `store_unsettled`, not awaiting finalise, and is ready once the lock goes.
+#[tokio::test]
+async fn a_store_locked_by_another_connection_reads_as_starting() {
+    let (env, _s) = two_realms().await;
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(health_realm(&h, "shop")["state"], "starting", "{h}");
+    let codes = warning_codes(&h, "shop");
+    assert!(codes.contains(&"store_unsettled".to_owned()), "{h}");
+    assert!(!codes.contains(&"store_schema_tampered".to_owned()), "{h}");
+    drop(lock);
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
 }

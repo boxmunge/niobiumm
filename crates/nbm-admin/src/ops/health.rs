@@ -111,13 +111,21 @@ fn realm_warnings(
             "The realm's store failed its integrity check, so the realm is awaiting finalise.",
         ));
     }
-    if let Some(why) = &f.unsettled {
-        w.push(warning(
+    match (&f.unsettled, f.unreadable) {
+        (Some(why), true) => w.push(warning(
+            "store_unreadable",
+            format!(
+                "Admin has not been able to read the realm's store for over {} s, so the realm reports starting and its ops are refused for a retry. It returns to its usual state by itself once a read succeeds; check the store file and its disk: {why}",
+                crate::wal_verdict::UNSETTLED_LIMIT.as_secs()
+            ),
+        )),
+        (Some(why), false) => w.push(warning(
             "store_unsettled",
             format!(
-                "Admin could not check the realm's store, so the realm reports starting and its ops are refused for a retry until a check succeeds: {why}"
+                "Admin could not read the realm's store for now, so the realm reports starting and its ops are refused for a retry until a read succeeds: {why}"
             ),
-        ));
+        )),
+        (None, _) => {}
     }
     // Start-up migrates the stores: one below the schema before then has not failed.
     if f.state == RealmState::StoreNotMigrated && !starting {

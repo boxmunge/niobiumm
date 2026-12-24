@@ -7,9 +7,10 @@
 //!
 //! A check that fails (the main file can't be read steadily) is answered from memory for
 //! [`RETRY_AFTER`], so a slow file costs one bounded read per period, not one per open. A
-//! failure is transient only for so long: once a store's checks have failed for
-//! [`UNSETTLED_LIMIT`] with no success in between, its main file is treated as not the
-//! store's (`Tampered`), so a file that stays broken is reported as such and can be restored.
+//! failed check is never a finding: only a check that completed and found another generation
+//! is. Reads of a store that keep failing for [`UNSETTLED_LIMIT`] with no success in between
+//! (main-file checks, opens and inspections that could not finish) are reported as
+//! unreadable ([`read_failed`]) until one succeeds.
 use crate::paths::Paths;
 use nbm_journal::witness::read_gen;
 use nbm_store::{open_store, OpenMode, Store, StoreError};
@@ -31,16 +32,15 @@ struct Key {
 
 /// How long a failed check is answered from memory before the main file is read again.
 pub const RETRY_AFTER: Duration = Duration::from_secs(5);
-/// How long a store's checks may keep failing before its main file counts as not the store's.
+/// How long reads of a store may keep failing before it is reported as unreadable.
 pub const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 enum Verdict {
     Owned(Key),
-    /// Checks of this file (device, inode) have failed since `since`; the last one at `last`.
+    /// The last check of this file (device, inode) failed at `last`.
     Failing {
         file: (u64, u64),
-        since: Instant,
         last: Instant,
         why: String,
     },
@@ -68,12 +68,35 @@ pub fn main_file_reads(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Test hook: makes the failed checks of the store at `path` look `by` older.
+/// Since when reads of each store have kept failing, by store path.
+static FAILING_SINCE: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+fn failing_since() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+    FAILING_SINCE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes that a read of the store at `path` could not finish for now, and returns whether
+/// its reads have kept failing for [`UNSETTLED_LIMIT`] (the store reads as unreadable).
+pub(crate) fn read_failed(path: &Path) -> bool {
+    let since = *failing_since()
+        .entry(path.to_path_buf())
+        .or_insert_with(Instant::now);
+    since.elapsed() >= UNSETTLED_LIMIT
+}
+
+/// Notes that a read of the store at `path` finished.
+pub(crate) fn read_finished(path: &Path) {
+    failing_since().remove(path);
+}
+
+/// Test hook: makes the failed checks and reads of the store at `path` look `by` older.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn age_failures(path: &Path, by: Duration) {
-    if let Some(Verdict::Failing { since, last, .. }) = verdicts().get_mut(path) {
-        *since = since.checked_sub(by).unwrap_or(*since);
+    if let Some(Verdict::Failing { last, .. }) = verdicts().get_mut(path) {
         *last = last.checked_sub(by).unwrap_or(*last);
+    }
+    if let Some(since) = failing_since().get_mut(path) {
+        *since = since.checked_sub(by).unwrap_or(*since);
     }
 }
 
@@ -102,15 +125,8 @@ fn has_frames(store: &Path) -> bool {
     }
 }
 
-/// The answer for a store whose checks have failed since `since`.
-fn unsettled(store: &Path, since: Instant, why: &str) -> StoreError {
-    if since.elapsed() >= UNSETTLED_LIMIT {
-        return StoreError::Tampered(format!(
-            "{}: its main file has not been readable for {} s ({why}); it is treated as not this store's",
-            store.display(),
-            UNSETTLED_LIMIT.as_secs()
-        ));
-    }
+/// The answer for a store whose last check failed.
+fn unsettled(store: &Path, why: &str) -> StoreError {
     StoreError::Io {
         path: store.to_path_buf(),
         source: std::io::Error::other(why.to_owned()),
@@ -122,9 +138,8 @@ fn unsettled(store: &Path, since: Instant, why: &str) -> StoreError {
 /// failed check is answered from memory for [`RETRY_AFTER`].
 ///
 /// # Errors
-/// `Tampered` for a `-wal` that isn't the store's own, and for a store whose checks have
-/// failed for [`UNSETTLED_LIMIT`]; `Io` when the main file could not be read steadily (read
-/// again on a later check).
+/// `Tampered` for a `-wal` that isn't the store's own; `Io` when the main file could not be
+/// read steadily (read again on a later check).
 pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), StoreError> {
     let store = paths.store(id);
     if !has_frames(&store) {
@@ -135,21 +150,15 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
     // the next check reads again.
     let key = key(&store, gen);
     let file = key.map(|k| (k.dev, k.ino));
-    let failing_since = match verdicts().get(&store) {
+    match verdicts().get(&store) {
         Some(Verdict::Owned(k)) if !fresh && Some(*k) == key => return Ok(()),
-        Some(Verdict::Failing {
-            file: f,
-            since,
-            last,
-            why,
-        }) if Some(*f) == file => {
-            if !fresh && last.elapsed() < RETRY_AFTER {
-                return Err(unsettled(&store, *since, why));
-            }
-            Some(*since)
+        Some(Verdict::Failing { file: f, last, why })
+            if Some(*f) == file && !fresh && last.elapsed() < RETRY_AFTER =>
+        {
+            return Err(unsettled(&store, why));
         }
-        _ => None,
-    };
+        _ => {}
+    }
     #[cfg(any(test, feature = "test-hooks"))]
     {
         let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -168,16 +177,13 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
         }
         Err(StoreError::Io { .. }) => {
             let why = read.err().map(|e| e.to_string()).unwrap_or_default();
-            let now = Instant::now();
-            let since = failing_since.unwrap_or(now);
-            let answer = unsettled(&store, since, &why);
+            let answer = unsettled(&store, &why);
             match file {
                 Some(file) => v.insert(
                     store,
                     Verdict::Failing {
                         file,
-                        since,
-                        last: now,
+                        last: Instant::now(),
                         why,
                     },
                 ),

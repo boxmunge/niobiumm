@@ -21,9 +21,9 @@ pub enum RealmState {
     /// The store is below this binary's schema: start-up migration failed (health: `migration_failed`).
     StoreNotMigrated,
     JournalTooNew,
-    /// Admin has not yet been able to check that the store's `-wal` is its own in this
-    /// process (its main file could not be read steadily). Reported as `starting`; ops are
-    /// refused with the retryable `admin_starting`.
+    /// Admin could not finish reading the store for now: the check that its `-wal` is its
+    /// own, the open or the inspection could not complete (an unreadable or slow file).
+    /// Reported as `starting`; ops are refused with the retryable `admin_starting`.
     Starting,
 }
 
@@ -54,8 +54,11 @@ pub struct Inspection {
     /// `None` when the journal can't be checked against the witness head.
     pub journal_head_ok: Option<bool>,
     pub intent_open: bool,
-    /// Why the store's main file could not be checked (the realm is then `starting`).
+    /// Why the store could not be read for now (the realm is then `starting`).
     pub unsettled: Option<String>,
+    /// Reads of the store have kept failing for `wal_verdict::UNSETTLED_LIMIT` (health:
+    /// `store_unreadable` instead of `store_unsettled`).
+    pub unreadable: bool,
     pub missing_assets: Vec<String>,
     /// The realm journal's size in bytes; `None` when it can't be read.
     pub journal_bytes: Option<u64>,
@@ -128,8 +131,32 @@ enum StoreRead {
     Unreadable {
         tampered: bool,
     },
-    /// Whether the `-wal` is the store's own could not be read yet.
+    /// The store could not be read for now (see [`not_yet`]).
     Unchecked(String),
+}
+
+/// Why a read of the store failed for now, or `None` when the failure is a finding about
+/// the store (or its absence): an I/O error other than a missing file, a lock or busy wait
+/// that ran out, a statement stopped at its time limit, or a file SQLite can't open or read.
+fn not_yet(e: &StoreError) -> Option<String> {
+    use rusqlite::ErrorCode as C;
+    let transient = match e {
+        StoreError::Io { source, .. } => source.kind() != std::io::ErrorKind::NotFound,
+        StoreError::Sqlite {
+            source: rusqlite::Error::SqliteFailure(f, _),
+            ..
+        } => matches!(
+            f.code,
+            C::DatabaseBusy
+                | C::DatabaseLocked
+                | C::SystemIoFailure
+                | C::OperationInterrupted
+                | C::CannotOpen
+                | C::PermissionDenied
+        ),
+        _ => false,
+    };
+    transient.then(|| e.to_string())
 }
 
 /// A store not in WAL mode is normal only as a put-back snapshot awaiting finalise; in any
@@ -142,7 +169,8 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
         }
         Err(StoreError::TooNew(_)) => StoreRead::TooNew,
         // Switched to WAL mode since the open: read again on the next inspection.
-        Ok(None) | Err(_) => StoreRead::Unreadable { tampered: false },
+        Ok(None) => StoreRead::Unchecked("the store changed journal mode during the check".into()),
+        Err(e) => not_yet(&e).map_or(StoreRead::Unreadable { tampered: false }, StoreRead::Unchecked),
     }
 }
 
@@ -168,18 +196,31 @@ fn log_unsettled(id: &RealmId, why: &str, now: i64) {
     }
 }
 
-fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
+/// [`read_once`], noting for how long reads of the store have kept failing: the flag is
+/// whether that is past `wal_verdict::UNSETTLED_LIMIT`.
+fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> (StoreRead, bool) {
+    let path = paths.store(id);
+    match read_once(paths, id, now, roles) {
+        StoreRead::Unchecked(why) => {
+            log_unsettled(id, &why, now);
+            let long = crate::wal_verdict::read_failed(&path);
+            (StoreRead::Unchecked(why), long)
+        }
+        read => {
+            crate::wal_verdict::read_finished(&path);
+            (read, false)
+        }
+    }
+}
+
+fn read_once(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
     // A `-wal` beside a put-back store is refused before anything opens the store; a check
     // that could not read the main file steadily decides nothing, and the store is not
     // opened until one has.
     match crate::wal_verdict::own_wal(paths, id, false) {
         Ok(()) => {}
         Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
-        Err(e) => {
-            let why = e.to_string();
-            log_unsettled(id, &why, now);
-            return StoreRead::Unchecked(why);
-        }
+        Err(e) => return StoreRead::Unchecked(e.to_string()),
     }
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
@@ -200,13 +241,13 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRea
         Err(StoreError::Tampered(_) | StoreError::SymlinkedPath(_)) => {
             StoreRead::Unreadable { tampered: true }
         }
-        Err(_) => StoreRead::Unreadable { tampered: false },
+        Err(e) => not_yet(&e).map_or(StoreRead::Unreadable { tampered: false }, StoreRead::Unchecked),
     }
 }
 
 /// The most one inspection of a realm may spend on its store, every statement and lock wait
-/// together. An honest store of any supported size is read well within it; past it the store
-/// reads as unreadable for that inspection.
+/// together. An honest store of any supported size is read well within it; past it the
+/// realm reads as `starting` (`store_unsettled`) for that inspection.
 pub const INSPECT_BUDGET: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Reads everything about one realm and derives its state, within [`INSPECT_BUDGET`].
@@ -229,6 +270,7 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
         journal_head_ok: None,
         intent_open: false,
         unsettled: None,
+        unreadable: false,
         missing_assets: Vec::new(),
         journal_bytes: None,
     };
@@ -270,7 +312,8 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
         .iter()
         .flat_map(|c| c.roles.iter().map(|r| r.name.as_str()))
         .collect();
-    match read_store(paths, id, now, &roles) {
+    let (read, unreadable) = read_store(paths, id, now, &roles);
+    match read {
         StoreRead::TooNew => {
             out.state = RealmState::StoreTooNew;
             return out;
@@ -293,6 +336,7 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
         StoreRead::Unchecked(why) => {
             out.state = RealmState::Starting;
             out.unsettled = Some(why);
+            out.unreadable = unreadable;
             return out;
         }
         StoreRead::Unreadable { tampered } => {

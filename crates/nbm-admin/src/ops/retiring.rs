@@ -38,6 +38,21 @@ pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
         Err(e) => format!("operation whose record can't be read ({e})"),
     };
     let to = path(paths, id);
+    if op == "realm.tombstone" {
+        // An earlier tombstone of this live realm never reached its commit point: it is undone
+        // as recovery would undo it, and a record it set aside stays aside for this one.
+        let open = witness_intent_path(&paths.witness_dir(), id);
+        nbm_journal::remove_intent(&paths.witness_dir(), id).map_err(|e| {
+            NbmError::new(
+                ErrorCode::Internal,
+                None,
+                format!("{}: {e}", open.display()),
+                "Check the witness directory permissions; nothing was tombstoned.",
+            )
+        })?;
+        eprintln!("admin: realm.tombstone of {id}: an earlier tombstone that never committed is undone and run again");
+        return Ok(());
+    }
     if to.symlink_metadata().is_ok() {
         return Err(fail(
             &witness_intent_path(&paths.witness_dir(), id),

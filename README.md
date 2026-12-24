@@ -9,7 +9,7 @@ A small, passkey-only OpenID Connect provider written in Rust. It runs as three 
 
 ## Status
 
-Pre-1.0 and under active development. The interface contract is versioned (contract 2.2, in `contract/v2/`) and the OIDC core, gate, snapshots and exports are in place. Expect changes before 1.0; breaking changes to the contract are made by publishing a new contract version.
+Pre-1.0 and under active development. The interface contract is versioned (contract 2.7, in `contract/v2/`) and the OIDC core, gate, snapshots and exports are in place. Expect changes before 1.0; breaking changes to the contract are made by publishing a new contract version.
 
 ## Build and test
 

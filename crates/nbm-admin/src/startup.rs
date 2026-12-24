@@ -108,6 +108,13 @@ impl Starting {
         lock(&self.aside).get(id).map(|h| h.step.clone())
     }
 
+    /// The realms set aside, as admin holds them (also when the set-aside file could not be
+    /// written).
+    #[must_use]
+    pub(crate) fn aside(&self) -> crate::set_aside::Aside {
+        lock(&self.aside).clone()
+    }
+
     /// Whether `realm.retry_start_up` released `id`, set aside, for admin's next start.
     #[must_use]
     pub(crate) fn retry_pending(&self, id: &RealmId) -> bool {

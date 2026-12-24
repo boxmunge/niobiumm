@@ -187,6 +187,55 @@ async fn a_tombstone_cut_short_before_its_commit_gives_the_record_back() {
     );
 }
 
+/// A tombstone of a set-aside realm cut short before its commit, with the run directory kept
+/// (the host's tmpfs survives admin's restarts): the next start keeps the realm set aside (no
+/// witness generation was written) with the unfinished operation's record still aside, and
+/// running realm.tombstone again finishes it.
+#[tokio::test]
+async fn a_tombstone_cut_short_on_a_realm_still_set_aside_runs_again() {
+    let _g = SERIAL.lock().await;
+    let (r, id) = aside_with_an_unfinished_disable().await;
+    let crashed = Env::new();
+    let run = "run/niobiumm/admin/set-aside";
+    std::fs::create_dir_all(crashed.root.join("run/niobiumm/admin")).unwrap();
+    std::fs::copy(r.env.root.join(run), crashed.root.join(run)).unwrap();
+    let fired = arm("tombstone.intent", &r.env, &crashed);
+    let _ = r
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    let s = rs
+        .admin
+        .call("realm.status", json!({"realm": "shop"}))
+        .await;
+    assert_eq!(s["result"]["state"], "start_up_failed", "{s}");
+    assert!(
+        !disabled(&rs.env, &id),
+        "nothing ran the set-aside realm's recovery"
+    );
+    let retiring = rs.env.lib(&format!("witness/{id}.intent.retiring"));
+    assert!(retiring.exists(), "the unfinished member.disable is kept");
+
+    let t = rs
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    ok("realm.tombstone", &t);
+    assert!(!intent_open(&rs.env, &id));
+    assert!(!retiring.exists());
+    assert!(!rs.env.root.join(run).exists());
+}
+
 /// A tombstoned realm set aside while its clean-up ran is no longer listed, so health says so
 /// in an instance warning naming realm.retry_start_up.
 #[tokio::test]

@@ -114,18 +114,32 @@ pub(crate) const KILLED: &str = "If admin was killed (exit 137, usually its memo
 
 const RELEASED: &str = "realm.retry_start_up has released it: its start-up work runs again at admin's next start. Restart admin to run it.";
 
+const RETRY: &str =
+    "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again.";
+
+/// The warning code of a realm set aside at start-up, in a realm's list or the instance's.
+const WARNING: &str = "realm_start_up_failed";
+
 /// The realm warning of a realm set aside at start-up; `retry` when `realm.retry_start_up`
 /// released it for the next start.
 #[must_use]
 pub(crate) fn warning(step: &str, retry: bool) -> serde_json::Value {
-    let way = if retry {
-        RELEASED
-    } else {
-        "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again."
-    };
+    let way = if retry { RELEASED } else { RETRY };
     serde_json::json!({
-        "code": "realm_start_up_failed",
+        "code": WARNING,
         "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {ENDS} {KILLED} {way} {LASTS}"),
+    })
+}
+
+/// The instance warning of a realm set aside at start-up that is no longer live (its
+/// tombstone, or the undoing of its creation, was being finished): it is in no realm's list,
+/// yet the clean-up of its files and keys waits for `realm.retry_start_up`.
+#[must_use]
+pub(crate) fn not_live_warning(id: &RealmId, held: &Held) -> serde_json::Value {
+    let way = if held.retry { RELEASED } else { RETRY };
+    serde_json::json!({
+        "code": WARNING,
+        "message": format!("Realm {id} is no longer live, but two starts of admin in a row ended during its {}, so the clean-up of its files and keys is set aside. {ENDS} {KILLED} {way} {LASTS}", held.step),
     })
 }
 
@@ -139,7 +153,7 @@ pub(crate) fn refusal(slug: &str, step: &str, retry: bool) -> NbmError {
         if retry {
             RELEASED.to_owned()
         } else {
-            format!("{KILLED} Run realm.retry_start_up, then restart admin: the next start runs its start-up work again. restore.finalise and realm.tombstone are also taken.")
+            format!("{KILLED} {RETRY} restore.finalise and realm.tombstone are also taken.")
         },
     )
 }

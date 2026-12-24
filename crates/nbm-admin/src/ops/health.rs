@@ -238,31 +238,13 @@ fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
     out
 }
 
-/// An instance warning `realm_start_up_failed` for each realm set aside at start-up that is
-/// no longer live (its tombstone, or the undoing of its creation, was being finished): it is
-/// in no realm's list, yet its clean-up waits for `realm.retry_start_up`.
-fn aside_not_live(paths: &Paths, live: &BTreeSet<String>) -> Vec<Value> {
-    let aside = match crate::set_aside::load(paths) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("admin: health: the set-aside file: {}", e.message);
-            return Vec::new();
-        }
-    };
+/// An instance warning `realm_start_up_failed` for each realm set aside at start-up (as
+/// admin holds it) that is no longer live.
+fn aside_not_live(aside: &crate::set_aside::Aside, live: &BTreeSet<String>) -> Vec<Value> {
     aside
         .iter()
         .filter(|(id, _)| !live.contains(&id.to_string()))
-        .map(|(id, held)| {
-            let way = if held.retry {
-                "realm.retry_start_up has released it: restart admin, and its next start finishes the clean-up."
-            } else {
-                "Run realm.retry_start_up, then restart admin: the next start finishes the clean-up."
-            };
-            warning(
-                "realm_start_up_failed",
-                format!("Realm {id} is no longer live, but two starts of admin in a row ended during its {}, so the clean-up of its files and keys is set aside. {way}", held.step),
-            )
-        })
+        .map(|(id, held)| crate::set_aside::not_live_warning(id, held))
         .collect()
 }
 
@@ -338,6 +320,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         }));
     }
     let paths = ctx.paths.clone();
+    let aside = ctx.starting.aside();
     let (journal_writable, mut unknown) = ctx
         .pool
         .run(move || {
@@ -346,7 +329,7 @@ pub async fn health(ctx: &Ctx) -> Value {
                 .open(paths.instance_journal())
                 .is_ok();
             let mut warnings = unknown_stores(&paths, &known);
-            warnings.extend(aside_not_live(&paths, &known));
+            warnings.extend(aside_not_live(&aside, &known));
             warnings.extend(space_warning(
                 crate::space::free(&paths),
                 crate::space::reserve_path(&paths).exists(),

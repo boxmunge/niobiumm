@@ -162,6 +162,70 @@ async fn one_realms_admin_pages_from_many_sources_leave_the_total_to_others() {
     assert_eq!(again.status(), StatusCode::OK);
 }
 
+/// An admin page of `realm` that reserves the largest answer and answers 25 bytes.
+fn admin_page_of(realm: RealmId) -> axum::routing::MethodRouter {
+    get(move |Extension(t): Extension<ShareTicket>| async move {
+        if t.reserve_largest_answer(realm).is_err() {
+            return "refused".into_response();
+        }
+        vec![b'p'; 25].into_response()
+    })
+}
+
+#[tokio::test]
+async fn admin_pages_of_every_realm_together_leave_room_for_other_requests() {
+    let (log, cap) = Logger::capture();
+    let limits = ShareLimits {
+        max_response: 25,
+        realm_bytes: 50,
+        admin_bytes: 75,
+        ..LIMITS
+    };
+    let other = RealmId::parse("rlm_01jf0000000000000000000001").unwrap();
+    let app = Router::new()
+        .route("/r/shop/admin", admin_page_of(realm()))
+        .route("/r/other/admin", admin_page_of(other))
+        .route("/n/{n}", get(sized))
+        .layer(layer_with(log, limits));
+    // Two pages of each realm, none read: each realm is within its own cap, but together
+    // they would hold every answer byte, so the last is refused before it is built.
+    let mut unread = Vec::new();
+    for (i, (path, want)) in [
+        ("/r/shop/admin", StatusCode::OK),
+        ("/r/shop/admin", StatusCode::OK),
+        ("/r/other/admin", StatusCode::OK),
+        ("/r/other/admin", StatusCode::SERVICE_UNAVAILABLE),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = app
+            .clone()
+            .oneshot(from(path, &format!("192.0.2.{}", i + 1)))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), want, "page {i}");
+        unread.push(r);
+    }
+    assert!(cap
+        .lines()
+        .iter()
+        .any(|l| l["event"] == "admin_answers_full"));
+    // Requests that reserve nothing are still admitted.
+    let r = app
+        .clone()
+        .oneshot(from("/n/20", "192.0.2.9"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    drop(unread);
+    let again = app
+        .oneshot(from("/r/other/admin", "192.0.2.4"))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn only_the_part_of_an_answer_front_still_holds_is_counted() {
     let (log, _) = Logger::capture();

@@ -14,9 +14,11 @@
 //! lowest count in the window (all of them at that count, in one pass) to make room, so a key
 //! that has been counted up stays counted, and filling the table with fresh keys only replaces
 //! fresh keys. Keys at the lowest cap a caller has given that realm's table in the window are
-//! never dropped: a key that has reached its limit stays at it. Only when the whole budget is
-//! full and the table holds no key of that realm it may drop is a new key not counted; the
-//! callers then refuse the request until the window ends.
+//! never dropped: a key that has reached its limit stays at it. When the realm's keys in the
+//! table are all at that cap, a new key is not counted and the caller lets it through
+//! ([`Added::Full`]): keys that are not held are never refused because others filled the table.
+//! Only when the whole budget is full and the table holds no key of that realm it may drop is a
+//! new key not counted and refused until the window ends ([`Added::Untracked`]).
 use crate::log::{Level, Line, Logger};
 use crate::rate::{lock, window_start};
 use nbm_types::RealmId;
@@ -181,6 +183,9 @@ pub(crate) enum Added {
     /// A new key with the whole budget full and nothing of the realm's in this table it may
     /// drop; not counted. Callers refuse the request.
     Untracked,
+    /// A new key with the realm's keys in this table all at its cap floor; not counted, and
+    /// nothing dropped. Callers let the request through: only keys held are ever refused.
+    Full,
 }
 
 /// Why [`CountTable::make_room`] found no room.
@@ -241,8 +246,7 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
                     self.budget.full();
                     return Added::Untracked;
                 }
-                // The realm's keys here are all at their cap; the caller's own refusal says so.
-                Err(NoRoom::AllCapped) => return Added::Untracked,
+                Err(NoRoom::AllCapped) => return Added::Full,
             }
         }
         let counts = realms.entry(*realm).or_insert_with(|| Counts {
@@ -300,6 +304,22 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         } else {
             Err(NoRoom::Budget)
         }
+    }
+
+    /// Logs, at most once a minute per realm and table, that `realm`'s keys in table `name`
+    /// are all at their limit, so new keys are let through uncounted until the window ends.
+    pub(crate) fn note_full(&self, realm: &RealmId, name: &'static str) {
+        self.budget.logger.emit_coalesced(
+            &format!("rate_table_capped {realm} {name}"),
+            Line::new(
+                Level::Warn,
+                "rate_table_capped",
+                format!(
+                    "realm {realm}: every key the {name} counts hold is at its limit; new keys \
+                     are let through uncounted until the window ends"
+                ),
+            ),
+        );
     }
 
     /// Drops every realm's ended windows and gives their keys back to the budget.

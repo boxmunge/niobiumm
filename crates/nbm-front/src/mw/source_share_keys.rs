@@ -47,6 +47,12 @@ pub const WIDE_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
 /// The bytes one realm's largest answers (its admin pages) may hold, reserved or waiting to be
 /// written, all sources together. A page that would take them past this is refused.
 pub const REALM_RESPONSE_BYTES: usize = RESPONSE_BYTES / 2;
+/// The bytes the largest answers of every realm together may hold, reserved or waiting to be
+/// written: three quarters of [`RESPONSE_BYTES`], so the rest is only ever taken by requests
+/// that reserve nothing, and one realm's cap leaves room for the others' pages.
+pub const ADMIN_RESPONSE_BYTES: usize = RESPONSE_BYTES / 4 * 3;
+const _: () =
+    assert!(REALM_RESPONSE_BYTES < ADMIN_RESPONSE_BYTES && ADMIN_RESPONSE_BYTES < RESPONSE_BYTES);
 
 /// A source: an IPv4 address or an IPv6 `/56` prefix; or, for the limits that add up every
 /// source of one allocation, an IPv6 `/48` prefix.
@@ -129,6 +135,7 @@ pub(crate) struct ShareLimits {
     pub source_bytes: usize,
     pub wide_bytes: usize,
     pub realm_bytes: usize,
+    pub admin_bytes: usize,
     pub max_response: usize,
 }
 
@@ -167,6 +174,7 @@ impl ShareLimits {
         source_bytes: SOURCE_RESPONSE_BYTES,
         wide_bytes: WIDE_RESPONSE_BYTES,
         realm_bytes: REALM_RESPONSE_BYTES,
+        admin_bytes: ADMIN_RESPONSE_BYTES,
         max_response: MAX_RESPONSE,
     };
 

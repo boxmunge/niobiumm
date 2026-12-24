@@ -215,7 +215,8 @@ fn contract_version_notes() {
     for part in [
         "families_revoked",
         "held_user_reinvited",
-        "superseded",
+        "least recently used",
+        "kept for 24 hours",
         "§2.3",
         "§9.2 step 3",
         "sqlite-journal",

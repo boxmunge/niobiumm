@@ -57,8 +57,25 @@ pub fn write_snapshot(
     built
 }
 
-/// The most pages the store's main file and `-wal` together can hold. A store that says it
-/// has more is refused before anything is copied.
+/// How many times its allocated size a file may read as. A file whose length runs past it is
+/// mostly holes, which a store never is; the allowance leaves room for a filesystem that
+/// compresses what it stores.
+const ALLOCATED_ALLOWANCE: u64 = 4;
+
+/// The bytes a file can really hold: its length, but no more than `ALLOCATED_ALLOWANCE`
+/// times the disk space allocated to it, so a file extended with holes counts as what it holds.
+fn held_bytes(m: &fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    m.len().min(
+        m.blocks()
+            .saturating_mul(512)
+            .saturating_mul(ALLOCATED_ALLOWANCE),
+    )
+}
+
+/// The most pages the store's main file and `-wal` together can hold, counted from the disk
+/// space they take, not their length alone. A store that says it has more is refused before
+/// anything is copied.
 fn most_pages(src: &Store) -> Result<u64, StoreError> {
     let conn = src.conn();
     let path = conn
@@ -66,7 +83,7 @@ fn most_pages(src: &Store) -> Result<u64, StoreError> {
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     let len = |p: &Path| match fs::symlink_metadata(p) {
-        Ok(m) => Ok(m.len()),
+        Ok(m) => Ok(held_bytes(&m)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(StoreError::io(p, e)),
     };

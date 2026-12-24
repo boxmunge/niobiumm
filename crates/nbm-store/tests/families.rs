@@ -112,3 +112,60 @@ fn display_name_known_and_unknown() {
     );
     assert_eq!(s.write_tx(|tx| display_name(tx, &other)).unwrap(), None);
 }
+
+/// Past the limit, the families used least recently (earliest idle expiry) are removed with
+/// their tokens, whatever their creation order; other clients' families are left alone.
+#[test]
+fn supersede_removes_least_recently_used_with_tokens() {
+    let (_d, mut s) = store();
+    let user = UserId::parse(USER).unwrap();
+    let client = ClientId::parse("cl_01jf0000000000000000000002").unwrap();
+    s.write_tx(|tx| {
+        // Family i is created at i but last used so that its idle expiry is 1e6 - i: the
+        // newest-created is the least recently used. Plus one of another client.
+        tx.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {lim}) \
+             INSERT INTO families SELECT 'f' || i, 'g' || i, \
+             CASE WHEN i = {lim} THEN 'cl_01jf0000000000000000000099' \
+             ELSE 'cl_01jf0000000000000000000002' END, \
+             '{USER}', zeroblob(32), 1, 1, 'openid', i, 1000000 - i, 2000000, NULL, NULL FROM n; \
+             INSERT INTO refresh_tokens SELECT randomblob(32), family_id, NULL, NULL, 1 \
+             FROM families;",
+            lim = MAX_LIVE_FAMILIES_PER_CLIENT + 3
+        ))
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let n = s
+        .write_tx(|tx| supersede_past_limit(tx, &user, &client, NOW))
+        .unwrap();
+    assert_eq!(n, 3);
+    let gone: String = s
+        .read_tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT group_concat(id) FROM (SELECT 'f' || i AS id FROM \
+                     (SELECT 128 AS i UNION ALL SELECT 129 UNION ALL SELECT 130) \
+                     WHERE id NOT IN (SELECT family_id FROM families) ORDER BY i)",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(gone, "f128,f129,f130");
+    let (families, orphans): (i64, i64) = s
+        .read_tx(|tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT (SELECT COUNT(*) FROM families), (SELECT COUNT(*) FROM refresh_tokens \
+                     WHERE family_id NOT IN (SELECT family_id FROM families))",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!((families, orphans), (MAX_LIVE_FAMILIES_PER_CLIENT, 0));
+}

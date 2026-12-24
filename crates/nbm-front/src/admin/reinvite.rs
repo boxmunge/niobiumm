@@ -65,11 +65,17 @@ pub(super) async fn reinvite(
             let expires_at = now.saturating_add(INVITE_TTL_DEFAULT);
             let expires = format::date_time(expires_at).map_err(StoreError::Refused)?;
             let created_by = format!("admin_page:{}", actor.user_id);
-            // A reinvite makes a page invitation: the same pace and shares as any other.
-            if let Some(deny) = may_make(tx, &created_by, now)? {
-                return Ok(Err(deny));
+            // The new invitation keeps the pace and shares of any other. Past them the
+            // removal of another member's access still happens, with no invitation; an admin
+            // reinviting themself is refused instead, as they would be left with no way back.
+            let deny = may_make(tx, &created_by, now)?;
+            let paced = deny.is_some();
+            if let Some(deny) = deny {
+                if actor.user_id == user {
+                    return Ok(Err(deny));
+                }
             }
-            let invite = NewInvite {
+            let invite = (!paced).then(|| NewInvite {
                 invite_id,
                 token_hash,
                 roles: Vec::new(),
@@ -79,8 +85,8 @@ pub(super) async fn reinvite(
                 created_by,
                 created_at: now,
                 expires_at,
-            };
-            let done = match member_admin::reinvite(tx, &user, &invite, now)? {
+            });
+            let done = match member_admin::reinvite(tx, &user, invite.as_ref(), now)? {
                 Ok(d) => d,
                 Err(r) => return refused(tx, &user, r),
             };
@@ -96,13 +102,13 @@ pub(super) async fn reinvite(
                 vec![FrontEvent::UserReinvited { user_id: user }]
             };
             let details = json!({
-                "invite_id": invite_id.to_string(),
+                "invite_id": invite.as_ref().map(|i| i.invite_id.to_string()),
                 "passkeys_removed": done.passkeys_removed,
                 "sessions_ended": ended.sessions,
                 "families_revoked": ended.families,
             });
             let audit = draft("user.reinvited", &user, details);
-            let mut e = effect(expires, events, vec![audit]);
+            let mut e = effect(invite.is_some().then_some(expires), events, vec![audit]);
             // Every session of the member ended, the actor's own among them when it is theirs.
             e.ended_own_session = actor.user_id == user && ended.sessions > 0;
             Ok(Ok(e))
@@ -112,8 +118,15 @@ pub(super) async fn reinvite(
     match done {
         Ok(e) => {
             let mut body = Map::new();
-            body.insert("url".to_owned(), Value::String(url));
-            body.insert("expires".to_owned(), Value::String(e.value));
+            match e.value {
+                Some(expires) => {
+                    body.insert("url".to_owned(), Value::String(url));
+                    body.insert("expires".to_owned(), Value::String(expires));
+                }
+                None => {
+                    body.insert("withheld".to_owned(), Value::Bool(true));
+                }
+            }
             write::reply_with(
                 &realm,
                 body,

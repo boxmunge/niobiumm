@@ -256,6 +256,15 @@ jobs:
             exit 1
           fi
           rmdir "$planted"
+          # Every ancestor must be root-owned too, not only the parent.
+          above="/tmp/mounts-above-$$"
+          mkdir -m 0755 "$above"
+          sudo -n mkdir -m 0755 "$above/p"
+          if sudo -n sh deploy/prepare-mounts.sh "$above/p/niobiumm"; then
+            echo "FAIL: prepare-mounts accepted a mount root below a directory it does not own" >&2
+            exit 1
+          fi
+          sudo -n rm -rf "$above"
           sudo -n sh deploy/prepare-mounts.sh "$root"
           expect() {
             got=$(sudo stat -c '%a %u:%g' "$root/$2")

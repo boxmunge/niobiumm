@@ -12,20 +12,23 @@ pub const OFFLINE_IDLE: i64 = 2_592_000;
 pub const OFFLINE_ABSOLUTE: i64 = 7_776_000;
 
 /// The most working refresh families one member holds for one client. A code exchange past
-/// it ends their oldest (reason `superseded`), so what a member holds, and what ending it
-/// all costs, stays bounded however often an app exchanges codes.
+/// it removes their least recently used, so what a member holds, and what ending it all
+/// costs, stays bounded however often an app exchanges codes.
 pub const MAX_LIVE_FAMILIES_PER_CLIENT: i64 = 128;
 
 /// The most older families one exchange ends, so its transaction stays small even for a
 /// member who held more than the limit before it applied; later exchanges end the rest.
 const MAX_SUPERSEDED_PER_GRANT: i64 = 16;
 
-/// The `revoke_reason` of a family ended by [`supersede_past_limit`].
-pub const REASON_SUPERSEDED: &str = "superseded";
-
-/// Ends `user`'s oldest working families for `client` (not revoked, neither expiry passed)
-/// beyond the newest `MAX_LIVE_FAMILIES_PER_CLIENT - 1`, at most
-/// `MAX_SUPERSEDED_PER_GRANT` of them, before one more is created. Returns how many ended.
+/// Removes `user`'s least recently used working families for `client` (not revoked, neither
+/// expiry passed) beyond the newest `MAX_LIVE_FAMILIES_PER_CLIENT - 1`, at most
+/// `MAX_SUPERSEDED_PER_GRANT` of them, with their tokens, before one more is created. Returns
+/// how many it removed.
+///
+/// Recency is `idle_expires_at`, which each refresh of an offline family moves forward; a
+/// session-bound family's is its session's absolute expiry. A removed family's tokens are
+/// refused as unknown (`invalid_grant`), as a revoked family's are; nothing needs its row, so
+/// it is deleted at once rather than kept for the purge.
 ///
 /// # Errors
 /// `Sqlite` on failure.
@@ -35,23 +38,31 @@ pub fn supersede_past_limit(
     client: &ClientId,
     now: i64,
 ) -> Result<u64, StoreError> {
+    // Tokens first: the selection reads only `families`, so both statements pick the same rows.
+    let pick = "SELECT family_id FROM families WHERE user_id = ?1 AND client_id = ?2 \
+                AND revoked_at IS NULL AND ?3 < idle_expires_at AND ?3 < absolute_expires_at \
+                ORDER BY idle_expires_at DESC, created_at DESC, family_id DESC \
+                LIMIT ?4 OFFSET ?5";
+    let (user_s, client_s) = (user.to_string(), client.to_string());
+    let args = params![
+        user_s,
+        client_s,
+        now,
+        MAX_SUPERSEDED_PER_GRANT,
+        MAX_LIVE_FAMILIES_PER_CLIENT.saturating_sub(1),
+    ];
+    tx.execute(
+        &format!("DELETE FROM refresh_tokens WHERE family_id IN ({pick})"),
+        args,
+    )
+    .map_err(|e| sql(tx, e))?;
     let n = tx
         .execute(
-            "UPDATE families SET revoked_at = ?3, revoke_reason = ?4 WHERE family_id IN \
-             (SELECT family_id FROM families WHERE user_id = ?1 AND client_id = ?2 \
-              AND revoked_at IS NULL AND ?3 < idle_expires_at AND ?3 < absolute_expires_at \
-              ORDER BY created_at DESC, family_id DESC LIMIT ?5 OFFSET ?6)",
-            params![
-                user.to_string(),
-                client.to_string(),
-                now,
-                REASON_SUPERSEDED,
-                MAX_SUPERSEDED_PER_GRANT,
-                MAX_LIVE_FAMILIES_PER_CLIENT.saturating_sub(1),
-            ],
+            &format!("DELETE FROM families WHERE family_id IN ({pick})"),
+            args,
         )
         .map_err(|e| sql(tx, e))?;
-    u64::try_from(n).map_err(|_| tampered("families", &user.to_string(), "a count is negative"))
+    u64::try_from(n).map_err(|_| tampered("families", &user_s, "a count is negative"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

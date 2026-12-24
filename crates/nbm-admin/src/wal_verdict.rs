@@ -68,20 +68,27 @@ pub fn main_file_reads(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Since when reads of each store have kept failing, by store path.
-static FAILING_SINCE: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+/// Since when reads of each store have kept failing, and when the last one failed, by store
+/// path.
+static FAILING_SINCE: Mutex<BTreeMap<PathBuf, (Instant, Instant)>> = Mutex::new(BTreeMap::new());
 
-fn failing_since() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+fn failing_since() -> MutexGuard<'static, BTreeMap<PathBuf, (Instant, Instant)>> {
     FAILING_SINCE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Notes that a read of the store at `path` could not finish for now, and returns whether
-/// its reads have kept failing for [`UNSETTLED_LIMIT`] (the store reads as unreadable).
+/// its reads have kept failing for [`UNSETTLED_LIMIT`] (the store reads as unreadable). A
+/// failure more than [`UNSETTLED_LIMIT`] after the previous one starts a new run, so two
+/// isolated failures far apart are not taken for one long one.
 pub(crate) fn read_failed(path: &Path) -> bool {
-    let since = *failing_since()
-        .entry(path.to_path_buf())
-        .or_insert_with(Instant::now);
-    since.elapsed() >= UNSETTLED_LIMIT
+    let now = Instant::now();
+    let mut all = failing_since();
+    let run = all.entry(path.to_path_buf()).or_insert((now, now));
+    if now.saturating_duration_since(run.1) > UNSETTLED_LIMIT {
+        run.0 = now;
+    }
+    run.1 = now;
+    now.saturating_duration_since(run.0) >= UNSETTLED_LIMIT
 }
 
 /// Notes that a read of the store at `path` finished.
@@ -89,14 +96,25 @@ pub(crate) fn read_finished(path: &Path) {
     failing_since().remove(path);
 }
 
-/// Test hook: makes the failed checks and reads of the store at `path` look `by` older.
+/// Test hook: makes the failed checks of the store at `path`, and the start of its run of
+/// failed reads, look `by` older, as if its reads had kept failing over that time.
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn age_failures(path: &Path, by: Duration) {
     if let Some(Verdict::Failing { last, .. }) = verdicts().get_mut(path) {
         *last = last.checked_sub(by).unwrap_or(*last);
     }
-    if let Some(since) = failing_since().get_mut(path) {
+    if let Some((since, _)) = failing_since().get_mut(path) {
         *since = since.checked_sub(by).unwrap_or(*since);
+    }
+}
+
+/// Test hook: as [`age_failures`], but as if the store's reads had stopped failing `by` ago
+/// (its last failed read looks `by` older too).
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn quiet_failures(path: &Path, by: Duration) {
+    age_failures(path, by);
+    if let Some((_, last)) = failing_since().get_mut(path) {
+        *last = last.checked_sub(by).unwrap_or(*last);
     }
 }
 
@@ -110,19 +128,51 @@ fn key(store: &Path, gen: Option<[u8; 32]>) -> Option<Key> {
     })
 }
 
-/// The `-wal` beside `store` may hold frames.
-fn has_frames(store: &Path) -> bool {
-    let wal = store.with_file_name(format!(
+fn wal_of(store: &Path) -> PathBuf {
+    store.with_file_name(format!(
         "{}-wal",
         store
             .file_name()
             .map_or_else(Default::default, |n| n.to_string_lossy())
-    ));
+    ))
+}
+
+/// The `-wal` beside `store` may hold frames.
+fn has_frames(store: &Path) -> bool {
     // Anything but an absent or empty regular file goes to the guard, which decides.
-    match std::fs::symlink_metadata(wal) {
+    match std::fs::symlink_metadata(wal_of(store)) {
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
         Ok(m) => !(m.file_type().is_file() && m.len() == 0),
     }
+}
+
+/// The largest `-wal` admin opens a store beside, whatever the store's size: well past what
+/// `front`'s writes between checkpoints leave.
+pub const WAL_CEILING: u64 = 256 << 20;
+
+/// Refuses, for now, a `-wal` larger than [`WAL_CEILING`] and twice the disk space the main
+/// file takes. Opening a store reads every frame of its `-wal` in one step that no deadline
+/// reaches, so the size is checked first; a `-wal` that big only lasts while something keeps
+/// it from being checkpointed.
+fn refuse_oversized_wal(store: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(wal) = std::fs::symlink_metadata(wal_of(store)) else {
+        return Ok(());
+    };
+    let main = std::fs::symlink_metadata(store)
+        .map(|m| m.blocks().saturating_mul(512))
+        .unwrap_or(0);
+    let most = WAL_CEILING.max(main.saturating_mul(2));
+    if wal.len() > most {
+        return Err(unsettled(
+            store,
+            &format!(
+                "its -wal is {} bytes, more than the {most} admin opens a store beside; it is checked again on the next read",
+                wal.len()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// The answer for a store whose last check failed.
@@ -139,12 +189,13 @@ fn unsettled(store: &Path, why: &str) -> StoreError {
 ///
 /// # Errors
 /// `Tampered` for a `-wal` that isn't the store's own; `Io` when the main file could not be
-/// read steadily (read again on a later check).
+/// read steadily or the `-wal` is too large to open (read again on a later check).
 pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), StoreError> {
     let store = paths.store(id);
     if !has_frames(&store) {
         return Ok(());
     }
+    refuse_oversized_wal(&store)?;
     let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
     // Stamped before the read: a file changed after the stamp has another change time, so
     // the next check reads again.

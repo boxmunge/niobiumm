@@ -487,6 +487,39 @@ async fn invites_minted_by_an_admin_end_with_their_removal() {
     }
 }
 
+/// Losing the realm-admin flag voids only the invites still pending: one that has already
+/// expired can't be used, so it is neither voided nor staged.
+#[tokio::test]
+async fn revoking_the_flag_leaves_expired_invites_alone() {
+    let front = Front::new();
+    let mut b = signed_in_as(&front, &user(1), true, 0).await;
+    let other = user(2);
+    seed(&front, &other, "Oz", true, 1);
+    let ids = minted_by(&front, &other);
+    front.sql(&format!(
+        "INSERT INTO invites (invite_id, token_hash, roles, realm_admin, created_by, created_at, \
+         expires_at) VALUES ('inv_01jf0000000000000000000a04', randomblob(32), '[]', 0, \
+         'admin_page:{other}', 1, 2);"
+    ));
+    let body = json!({"user_id": other, "realm_admin": false});
+    let (status, v, _) = act(&front, &mut b, ADMIN, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let events = outbox_events(&front);
+    let voided: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["event"] == "invite.voided")
+        .map(|e| &e["subject"]["invite_id"])
+        .collect();
+    assert_eq!(voided, ids.to_vec());
+    assert_eq!(
+        front.query_i64(
+            "SELECT count(*) FROM invites WHERE invite_id = 'inv_01jf0000000000000000000a04' \
+             AND voided_at IS NULL"
+        ),
+        1
+    );
+}
+
 /// While the journal is held, a page reinvite that removes no passkey stages nothing: its
 /// line would remove nothing on replay. One that removes passkeys still stages its line.
 #[tokio::test]

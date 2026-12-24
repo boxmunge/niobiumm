@@ -1,6 +1,7 @@
 //! The tick's purge of rows nothing can use any more (spec §2.6). Store-only: nothing here
 //! is journaled, and nothing here touches users, credentials, member invites or the audit log.
 use crate::error::StoreError;
+use crate::refresh::USED_TOKEN_KEPT_SECS;
 use rusqlite::Transaction;
 
 /// Ended sessions and dead refresh families are kept this long (seconds) after they die.
@@ -31,7 +32,8 @@ const DEAD_SESSION: &str = "(ended_at < ?1 OR idle_expires_at < ?1 OR absolute_e
 /// buckets whose window has ended; sessions ended or expired more than a day ago that no
 /// family still names unless it is revoked or absolutely expired, and the gate sessions of
 /// every session dead that long; refresh families revoked, idle-expired or absolutely expired
-/// more than a day ago, with their tokens; and app-enrolment invites expired or consumed more
+/// more than a day ago, with their tokens; used refresh tokens of live families rotated more
+/// than `USED_TOKEN_KEPT_SECS` ago; and app-enrolment invites expired or consumed more
 /// than a day ago.
 ///
 /// # Errors
@@ -52,7 +54,11 @@ pub fn purge_expired(tx: &Transaction, now: i64) -> Result<Purged, StoreError> {
         "DELETE FROM refresh_tokens WHERE family_id IN (SELECT family_id FROM families \
          WHERE revoked_at < ?1 OR idle_expires_at < ?1 OR absolute_expires_at < ?1)",
         cut,
-    )?;
+    )?
+    .saturating_add(run(
+        "DELETE FROM refresh_tokens WHERE used_at < ?1",
+        now.saturating_sub(USED_TOKEN_KEPT_SECS),
+    )?);
     Ok(Purged {
         codes: run("DELETE FROM codes WHERE expires_at < ?1", now)?,
         ceremonies: run("DELETE FROM ceremonies WHERE expires_at < ?1", now)?,

@@ -460,7 +460,38 @@ pub fn commit(
     store: &mut Store,
     op: Option<OpCommit<'_>>,
 ) -> Result<Head, NbmError> {
-    commit_ordered(ctx, store, op, Order::AfterEveryStaged, false)
+    commit_ordered(ctx, store, op, Order::AfterEveryStaged, false, None).map(|d| d.head)
+}
+
+/// What a plain flush that may stop between commits ([`flush_while`]) did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drained {
+    pub head: Head,
+    /// It stopped because `go_on` said so, with rows still staged.
+    pub stopped: bool,
+}
+
+/// A plain flush ([`commit`] with no op, or [`flush_coalescing`] with `coalesce`) that asks
+/// `go_on` after each commit that left rows staged whether to carry on. When it answers
+/// `false` the flush ends there, between commits, with every journaled row committed and
+/// the rest still staged.
+///
+/// # Errors
+/// As [`commit`].
+pub fn flush_while(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    coalesce: bool,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<Drained, NbmError> {
+    commit_ordered(
+        ctx,
+        store,
+        None,
+        Order::AfterEveryStaged,
+        coalesce,
+        Some(go_on),
+    )
 }
 
 /// A plain flush ([`commit`] with no op) for the flusher's routine work, which rows `front`
@@ -471,7 +502,7 @@ pub fn commit(
 /// # Errors
 /// As [`commit`].
 pub fn flush_coalescing(ctx: &mut CommitCtx<'_>, store: &mut Store) -> Result<Head, NbmError> {
-    commit_ordered(ctx, store, None, Order::AfterEveryStaged, true)
+    commit_ordered(ctx, store, None, Order::AfterEveryStaged, true, None).map(|d| d.head)
 }
 
 /// [`commit`] for an op whose lines and store effects commute with every event `front` can
@@ -487,7 +518,7 @@ pub fn commit_commuting(
     store: &mut Store,
     op: OpCommit<'_>,
 ) -> Result<Head, NbmError> {
-    commit_ordered(ctx, store, Some(op), Order::MayPrecedeStaged, false)
+    commit_ordered(ctx, store, Some(op), Order::MayPrecedeStaged, false, None).map(|d| d.head)
 }
 
 /// Where an op's lines go relative to the staged rows.
@@ -505,7 +536,8 @@ fn commit_ordered(
     op: Option<OpCommit<'_>>,
     order: Order,
     coalesce: bool,
-) -> Result<Head, NbmError> {
+    mut go_on: Option<&mut dyn FnMut() -> bool>,
+) -> Result<Drained, NbmError> {
     if let Some(r) = ctx.journal.realm_id() {
         if r != ctx.realm_id {
             return Err(internal(
@@ -527,8 +559,20 @@ fn commit_ordered(
     }
     for _ in 0..MAX_COMMITS {
         match commit_once(ctx, store, op.as_ref(), order, coalesce)? {
-            Once::Done { head, more } if !more || op.is_some() => return Ok(head),
-            Once::Done { .. } => {}
+            Once::Done { head, more } if !more || op.is_some() => {
+                return Ok(Drained {
+                    head,
+                    stopped: false,
+                })
+            }
+            Once::Done { head, .. } => {
+                if go_on.as_mut().is_some_and(|g| !g()) {
+                    return Ok(Drained {
+                        head,
+                        stopped: true,
+                    });
+                }
+            }
             Once::Backlog => {
                 refuse_drain_over_own_intent(ctx)?;
                 commit_once(ctx, store, None, order, false)?;

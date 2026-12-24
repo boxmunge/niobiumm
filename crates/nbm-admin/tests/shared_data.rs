@@ -130,7 +130,7 @@ async fn tombstone_drops_the_keys_and_clears_whatever_sits_at_the_store_names() 
         !env.lib(&format!("keys/{SHOP}")).exists(),
         "the keys stayed"
     );
-    for suffix in ["", "-wal", "-shm", "-journal"] {
+    for suffix in ["", "-wal", "-shm"] {
         let p = env.lib(&format!("data/realms/{SHOP}.sqlite{suffix}"));
         assert!(
             std::fs::symlink_metadata(&p).is_err(),
@@ -138,4 +138,45 @@ async fn tombstone_drops_the_keys_and_clears_whatever_sits_at_the_store_names() 
             p.display()
         );
     }
+    // Whatever holds the journal name stays until the next start, which removes it.
+    assert!(journal.exists());
+    let live = std::collections::BTreeSet::new();
+    assert_eq!(
+        nbm_admin::shared_dir::remove_left_placeholders(&ctx.paths, &live),
+        1
+    );
+    assert!(std::fs::symlink_metadata(&journal).is_err());
+}
+
+/// A tombstone leaves admin's placeholder at the journal name while admin runs, so a read
+/// of the realm already under way never finds another file there; the next start removes
+/// it, and leaves a live realm's placeholder, and one beside a store, alone.
+#[tokio::test]
+async fn tombstone_keeps_the_placeholder_until_the_next_start() {
+    let (env, _s, ctx) = shop().await;
+    let journal = env.lib(&format!("data/realms/{SHOP}.sqlite-journal"));
+    assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+    let r = call(
+        &ctx,
+        "realm.tombstone",
+        json!({"realm": "shop", "confirm": "shop"}),
+    )
+    .await;
+    assert!(r["ok"].as_bool().unwrap_or(false), "{r}");
+    assert!(!env.lib(&format!("data/realms/{SHOP}.sqlite")).exists());
+    assert_eq!(std::fs::metadata(&journal).unwrap().len(), 0);
+    let realms = env.lib("data/realms");
+    let other = "rlm_01jf0000000000000000000077";
+    std::fs::write(realms.join(format!("{other}.sqlite")), b"").unwrap();
+    std::fs::write(realms.join(format!("{other}.sqlite-journal")), b"").unwrap();
+    let kept = "rlm_01jf0000000000000000000078";
+    std::fs::write(realms.join(format!("{kept}.sqlite-journal")), b"").unwrap();
+    let live = std::collections::BTreeSet::from([kept.to_owned()]);
+    assert_eq!(
+        nbm_admin::shared_dir::remove_left_placeholders(&ctx.paths, &live),
+        1
+    );
+    assert!(std::fs::symlink_metadata(&journal).is_err());
+    assert!(realms.join(format!("{other}.sqlite-journal")).exists());
+    assert!(realms.join(format!("{kept}.sqlite-journal")).exists());
 }

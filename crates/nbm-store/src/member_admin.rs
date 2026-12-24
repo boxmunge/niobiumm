@@ -288,7 +288,8 @@ pub struct Reinvited {
 
 /// `front`'s reinvite: removes every passkey of `user`, clears their access, ends their
 /// holdings (voiding any earlier bound invite) and inserts `invite`, which must be bound to
-/// `user`. The admin socket deletes an intent-listed set of passkeys instead.
+/// `user`; with no `invite` (the page may make none now) the removal still happens. The
+/// admin socket deletes an intent-listed set of passkeys instead.
 ///
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if a row is malformed.
@@ -298,15 +299,17 @@ pub struct Reinvited {
 pub fn reinvite(
     tx: &Transaction,
     user: &UserId,
-    invite: &NewInvite,
+    invite: Option<&NewInvite>,
     now: i64,
 ) -> Guarded<Reinvited> {
-    assert!(
-        invite.for_user_id.as_ref() == Some(user),
-        "reinvite of {user} was handed invite {} bound to {:?}",
-        invite.invite_id,
-        invite.for_user_id
-    );
+    if let Some(invite) = invite {
+        assert!(
+            invite.for_user_id.as_ref() == Some(user),
+            "reinvite of {user} was handed invite {} bound to {:?}",
+            invite.invite_id,
+            invite.for_user_id
+        );
+    }
     if let Err(r) = may_reinvite(tx, user)? {
         return Ok(Err(r));
     }
@@ -314,7 +317,9 @@ pub fn reinvite(
     let passkeys_removed = delete_credentials(tx, user, &ids)?;
     clear_user_access(tx, user)?;
     let ended = end_live(tx, user, REASON_REINVITED, now)?;
-    insert_invite(tx, invite)?;
+    if let Some(invite) = invite {
+        insert_invite(tx, invite)?;
+    }
     Ok(Ok(Reinvited {
         ended,
         passkeys_removed,
@@ -440,8 +445,8 @@ pub fn set_realm_admin(tx: &Transaction, user: &UserId, on: bool, now: i64) -> G
     Ok(Ok(true))
 }
 
-/// Voids every pending invite `user` created from the admin page (and drops their
-/// ceremonies): a member who stops being a realm admin can no longer stand behind them.
+/// Voids every pending (unexpired) invite `user` created from the admin page (and drops
+/// their ceremonies): a member who stops being a realm admin can no longer stand behind them.
 /// Returns the ids voided, in id order.
 ///
 /// # Errors
@@ -451,7 +456,7 @@ pub fn void_created_invites(
     user: &UserId,
     now: i64,
 ) -> Result<Vec<InviteId>, StoreError> {
-    let ids = pending_invite_ids_created_by(tx, user)?;
+    let ids = pending_invite_ids_created_by(tx, user, now)?;
     for id in &ids {
         void_invite(tx, id, now)?;
     }

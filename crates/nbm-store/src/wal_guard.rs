@@ -16,46 +16,81 @@ use std::path::Path;
 /// a definite answer (a generation, or a `meta` row whose generation isn't 32 bytes) is
 /// returned as such. Any other failure is read again, with a short growing pause, until the
 /// read settles or [`MAIN_FILE_SETTLE`] has passed (a checkpoint rewrites the pages for
-/// moments), and only then returned as an `Io` read error (never `Tampered`, and never a
-/// SQLite verdict such as "malformed" that a caller could take for a finding). The whole
-/// check, retries included, ends within [`MAIN_FILE_LIMIT`]: an honest schema and `meta`
-/// read touches a few pages. Whether a failure that keeps coming back is a finding is the
-/// caller's call (admin's `wal_verdict`).
+/// moments), and only then returned as an `Io` read error (never a SQLite verdict such as
+/// "malformed" that a caller could take for a finding). A schema check that fails is a
+/// finding only once it is stable: the same failure from reads at least [`MAIN_FILE_SETTLE`]
+/// apart, with the file's device, inode, change time and length unchanged across them (a
+/// checkpoint changes the change time). The whole check, retries included, ends within
+/// [`MAIN_FILE_LIMIT`]: an honest schema and `meta` read touches a few pages.
 ///
 /// # Errors
-/// `Tampered` when `meta`'s generation isn't 32 bytes; `Io` when the main file could not be
-/// read steadily.
+/// `Tampered` when `meta`'s generation isn't 32 bytes or the schema check fails stably; `Io`
+/// when the main file could not be read steadily.
 pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     within(MAIN_FILE_LIMIT, || settled_generation(path, realm_id))
+}
+
+/// What a read of the main file was made against: device, inode, change time and length.
+type FileKey = (u64, u64, i64, i64, u64);
+
+fn file_key(path: &Path) -> Option<FileKey> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some((m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len()))
 }
 
 fn settled_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     let since = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(1);
+    // The file a failing schema check was first seen on, and when that read started.
+    let mut mismatch: Option<(FileKey, std::time::Instant)> = None;
     loop {
-        match read_main_generation(path, realm_id) {
-            Err(e)
-                if !matches!(e, StoreError::Tampered(_))
-                    && since.elapsed() < MAIN_FILE_SETTLE
-                    && !call_over() =>
-            {
-                std::thread::sleep(pause);
-                pause = pause
-                    .saturating_mul(2)
-                    .min(std::time::Duration::from_millis(50));
-            }
+        let started = std::time::Instant::now();
+        let before = file_key(path);
+        let failed = match read_main_generation(path, realm_id) {
+            Ok(Ok(g)) => return Ok(g),
             Err(StoreError::Tampered(why)) => return Err(StoreError::Tampered(why)),
-            Err(e) => {
-                return Err(StoreError::io(
-                    path,
-                    std::io::Error::other(format!(
-                        "its main file could not be read steadily for {} ms ({e}); it is read again on the next check",
-                        MAIN_FILE_SETTLE.as_millis()
-                    )),
-                ))
+            Ok(Err(why)) => {
+                let key = before.filter(|b| file_key(path).as_ref() == Some(b));
+                match (key, mismatch) {
+                    (Some(k), Some((first, at))) if k == first => {
+                        if at.elapsed() >= MAIN_FILE_SETTLE {
+                            return Err(StoreError::Tampered(format!(
+                                "{}: the store's schema check failed on reads {} ms apart of an unchanged file ({why})",
+                                path.display(),
+                                MAIN_FILE_SETTLE.as_millis()
+                            )));
+                        }
+                    }
+                    (Some(k), _) => mismatch = Some((k, started)),
+                    (None, _) => mismatch = None,
+                }
+                format!("the store's schema check failed ({why})")
             }
-            Ok(g) => return Ok(g),
+            Err(e) => {
+                mismatch = None;
+                e.to_string()
+            }
+        };
+        // A failing schema check on an unchanged file is read once more after the settle time.
+        let limit = if mismatch.is_some() {
+            MAIN_FILE_SETTLE.saturating_mul(2)
+        } else {
+            MAIN_FILE_SETTLE
+        };
+        if since.elapsed() >= limit || call_over() {
+            return Err(StoreError::io(
+                path,
+                std::io::Error::other(format!(
+                    "its main file could not be read steadily for {} ms ({failed}); it is read again on the next check",
+                    MAIN_FILE_SETTLE.as_millis()
+                )),
+            ));
         }
+        std::thread::sleep(pause);
+        pause = pause
+            .saturating_mul(2)
+            .min(std::time::Duration::from_millis(50));
     }
 }
 
@@ -65,7 +100,11 @@ pub const MAIN_FILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 /// How long an unreadable main file is read again before the failure is returned.
 pub const MAIN_FILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
-fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
+/// One read of the main file: the generation, or (inner `Err`) why its schema check failed.
+fn read_main_generation(
+    path: &Path,
+    realm_id: &RealmId,
+) -> Result<Result<[u8; 32], String>, StoreError> {
     let mut uri = String::from("file:");
     for c in path.to_string_lossy().chars() {
         match c {
@@ -88,15 +127,10 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;
-        verify(&tx, &realm_id.to_string(), &[]).map_err(|e| match e {
-            StoreError::Tampered(why) => StoreError::io(
-                path,
-                std::io::Error::other(format!(
-                    "the store's schema check failed ({why}); it is checked again on the next inspection"
-                )),
-            ),
-            e => e,
-        })?;
+        match verify(&tx, &realm_id.to_string(), &[]) {
+            Err(StoreError::Tampered(why)) => return Ok(Err(why)),
+            r => r?,
+        }
         // `verify` saw exactly one row; a generation that isn't a 32-byte blob reads as none.
         tx.query_row(
             "SELECT data_generation FROM meta \
@@ -105,17 +139,20 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
             |r| r.get::<_, Vec<u8>>(0),
         )
         .optional()
+        .map(Ok)
         .map_err(err)
     })();
-    let gen = read
-        .map_err(|e| explain_interrupt(path, e))?
-        .ok_or_else(|| {
-            StoreError::Tampered(format!(
-                "{}: its main file holds a malformed generation",
-                path.display()
-            ))
-        })?;
-    gen.try_into().map_err(|_| {
+    let gen = match read.map_err(|e| explain_interrupt(path, e))? {
+        Ok(gen) => gen,
+        Err(why) => return Ok(Err(why)),
+    };
+    let gen = gen.ok_or_else(|| {
+        StoreError::Tampered(format!(
+            "{}: its main file holds a malformed generation",
+            path.display()
+        ))
+    })?;
+    gen.try_into().map(Ok).map_err(|_| {
         StoreError::Tampered(format!(
             "{}: its main file holds a malformed generation",
             path.display()
@@ -143,8 +180,12 @@ pub fn refuse_foreign_wal(
     }
     match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),
-        Ok(_) | Err(StoreError::Tampered(_)) => Err(StoreError::Tampered(format!(
+        Ok(_) => Err(StoreError::Tampered(format!(
             "{} holds changes that don't belong to this store (its main file doesn't carry the generation the witness recorded); it was left as it is. Put the snapshot back without that -wal and run restore.finalise",
+            wal.display()
+        ))),
+        Err(StoreError::Tampered(why)) => Err(StoreError::Tampered(format!(
+            "{} was left as it is: the store's main file is not one this realm wrote ({why}). Put the snapshot back without that -wal and run restore.finalise",
             wal.display()
         ))),
         Err(e) => Err(e),

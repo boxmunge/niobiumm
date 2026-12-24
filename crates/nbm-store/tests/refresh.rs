@@ -385,3 +385,57 @@ fn credential_alive_needs_the_users_row() {
     .unwrap();
     assert!(!alive(&s, &user(), 1), "removed");
 }
+
+/// A used token stays findable (so reuse is still seen) for `USED_TOKEN_KEPT_SECS` after its
+/// rotation; a later rotation removes it, and the family's newer tokens stay.
+#[test]
+fn rotation_keeps_used_tokens_only_for_the_window() {
+    let (_d, mut s) = with_family(true);
+    let fam = ulid(FAMILY);
+    let t = |i: u8| [100 + i; 32];
+    // OLD -> t0 at NOW+1, t0 -> t1 at NOW+2: two used tokens from the start.
+    s.write_tx(|tx| rotate(tx, &OLD, &t(0), &fam, NOW + 1, None))
+        .unwrap();
+    s.write_tx(|tx| rotate(tx, &t(0), &t(1), &fam, NOW + 2, None))
+        .unwrap();
+    // Just inside the window both are kept and read as used.
+    let inside = NOW + 1 + USED_TOKEN_KEPT_SECS;
+    s.write_tx(|tx| rotate(tx, &t(1), &t(2), &fam, inside, None))
+        .unwrap();
+    assert!(find_at(&s, &OLD, None).unwrap().used);
+    assert!(find_at(&s, &t(0), None).unwrap().used);
+    // Past it, the next rotation removes the ones rotated more than the window ago.
+    let past = NOW + 3 + USED_TOKEN_KEPT_SECS;
+    s.write_tx(|tx| rotate(tx, &t(2), &t(3), &fam, past, None))
+        .unwrap();
+    assert_eq!(find_at(&s, &OLD, None), None);
+    assert_eq!(find_at(&s, &t(0), None), None);
+    assert!(find_at(&s, &t(1), None).unwrap().used);
+    assert!(find_at(&s, &t(2), None).unwrap().used);
+    assert!(!find_at(&s, &t(3), None).unwrap().used);
+}
+
+/// However many used tokens a family built up, each rotation removes several of its old ones,
+/// so the tail shrinks rather than growing by one per rotation.
+#[test]
+fn rotation_shrinks_a_long_tail_of_old_tokens() {
+    let (_d, mut s) = with_family(true);
+    s.write_tx(|tx| {
+        tx.execute_batch(&format!(
+            "DELETE FROM refresh_tokens; \
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
+             INSERT INTO refresh_tokens (token_hash, family_id, parent_hash, used_at, created_at) \
+             SELECT randomblob(32), '{FAMILY}', NULL, {NOW}, {NOW} FROM n;"
+        ))
+        .unwrap();
+        tx.execute(
+            "INSERT INTO refresh_tokens VALUES (?1, ?2, NULL, NULL, ?3)",
+            rusqlite::params![OLD.as_slice(), FAMILY, NOW],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(rotate_at(&mut s, NOW + USED_TOKEN_KEPT_SECS + 10, None));
+    assert_eq!(token_rows(&s).len(), 102 - 16);
+}

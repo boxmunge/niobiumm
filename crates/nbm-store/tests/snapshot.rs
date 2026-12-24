@@ -216,3 +216,42 @@ fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
     assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
     assert!(!dest.exists());
 }
+
+/// The same claim backed by a `-wal` extended with holes to the claimed size: the bound
+/// counts the space the files take on disk, so the store is still refused before any copy.
+#[test]
+fn snapshot_bound_counts_allocated_space_not_length() {
+    let (d, live) = fresh();
+    let path = d.path().join("copy.sqlite");
+    let side = |p: &std::path::Path, s: &str| {
+        let mut o = p.as_os_str().to_owned();
+        o.push(s);
+        std::path::PathBuf::from(o)
+    };
+    {
+        let c = rusqlite::Connection::open(&live).unwrap();
+        c.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE meta SET journal_head_seq = 1;")
+            .unwrap();
+        std::fs::copy(&live, &path).unwrap();
+        std::fs::copy(side(&live, "-wal"), side(&path, "-wal")).unwrap();
+    }
+    claim_pages(&side(&path, "-wal"), 20_000);
+    let mut main = std::fs::read(&path).unwrap();
+    main[28..32].fill(0);
+    std::fs::write(&path, main).unwrap();
+    // Holes past the -wal's frames: they read as zeros and take no disk space.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(20_001 * 4096)
+        .unwrap();
+    let src = admin(&path);
+    let dest = d.path().join("snap.sqlite");
+    let r = write_snapshot(&src, &dest, NEW_G, None);
+    assert!(
+        matches!(&r, Err(StoreError::Tampered(m)) if m.contains("more than its files hold")),
+        "{r:?}"
+    );
+    assert!(!dest.exists());
+}

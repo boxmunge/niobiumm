@@ -267,6 +267,19 @@ async fn a_set_aside_realm_that_is_no_longer_live_is_named_in_health() {
                 .contains("realm.retry_start_up")
     });
     assert!(named, "{h}");
+    // Reported once: as an instance warning carrying its id, and in no realm's list.
+    let reports: Vec<&serde_json::Value> = h["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["code"] == "realm_start_up_failed")
+        .collect();
+    assert_eq!(reports.len(), 1, "{h}");
+    assert_eq!(reports[0]["realm_id"], id.as_str(), "{h}");
+    assert!(
+        !h["realms"].to_string().contains("realm_start_up_failed"),
+        "{h}"
+    );
 }
 
 /// restore.finalise on a set-aside realm whose open finalise stopped before its seal, with no

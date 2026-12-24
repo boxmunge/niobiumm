@@ -7,8 +7,9 @@
 //! start-up work and drops the line). It is written to a new file and renamed into place;
 //! with no realm set aside there is no file. `restore.finalise` and `realm.tombstone` take
 //! realms out of it, and a start drops a realm they ended when admin ended before it could
-//! (`crate::startup::begin`). The registry reads it too
-//! (`crate::registry`), so front treats a realm set aside as not ready.
+//! (`crate::startup::begin`). The registry is built from the realms admin holds aside
+//! (`crate::startup::Starting::aside`), which include those the file could not record, so
+//! front treats a realm set aside as not ready.
 use crate::paths::Paths;
 use crate::server::io_fail;
 use nbm_types::{ErrorCode, NbmError, RealmId};
@@ -133,12 +134,14 @@ pub(crate) fn warning(step: &str, retry: bool) -> serde_json::Value {
 
 /// The instance warning of a realm set aside at start-up that is no longer live (its
 /// tombstone, or the undoing of its creation, was being finished): it is in no realm's list,
-/// yet the clean-up of its files and keys waits for `realm.retry_start_up`.
+/// yet the clean-up of its files and keys waits for `realm.retry_start_up`. It carries the
+/// realm's id in `realm_id`, the one instance warning that does.
 #[must_use]
 pub(crate) fn not_live_warning(id: &RealmId, held: &Held) -> serde_json::Value {
     let way = if held.retry { RELEASED } else { RETRY };
     serde_json::json!({
         "code": WARNING,
+        "realm_id": id,
         "message": format!("Realm {id} is no longer live, but two starts of admin in a row ended during its {}, so the clean-up of its files and keys is set aside. {ENDS} {KILLED} {way} {LASTS}", held.step),
     })
 }

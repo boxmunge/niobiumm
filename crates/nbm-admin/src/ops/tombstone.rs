@@ -104,8 +104,8 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     ctx.parked.unpark(&id);
     let mut realms = held.realms.clone();
     realms.remove(&id);
-    let (p, r) = (paths.clone(), realms.clone());
-    ctx.pool.run(move || cut_off(&p, &id, &r, now)).await;
+    let (p, r, a) = (paths.clone(), realms.clone(), ctx.starting.aside());
+    ctx.pool.run(move || cut_off(&p, &id, &r, &a, now)).await;
     // The keys go next: nothing in the shared data directory can hold them back.
     ctx.signer
         .call(SignerRequest::RealmDrop { realm_id: id })
@@ -140,7 +140,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                 "Restart admin: start-up recovery repeats the clean-up.",
             )
         })?;
-    crate::registry::rebuild_logged(&paths, &realms);
+    crate::registry::rebuild_logged(&paths, &realms, &ctx.starting.aside());
     Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?,
         "instance_journal_head": head_to_value(instance_head)}))
 }
@@ -154,9 +154,10 @@ pub(crate) fn cut_off(
     paths: &Paths,
     id: &RealmId,
     others: &BTreeMap<RealmId, RealmEntry>,
+    aside: &crate::set_aside::Aside,
     now: i64,
 ) {
-    crate::registry::rebuild_logged(paths, others);
+    crate::registry::rebuild_logged(paths, others, aside);
     match std::fs::remove_file(paths.config(id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             eprintln!("admin: {}: {e}", paths.config(id).display());

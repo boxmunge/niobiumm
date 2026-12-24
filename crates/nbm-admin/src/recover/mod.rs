@@ -282,9 +282,9 @@ pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> 
             Outcome::Discarded
         }
     };
-    let (paths, realms) = (ctx.paths.clone(), ctx.realms.all().0);
+    let (paths, realms, aside) = (ctx.paths.clone(), ctx.realms.all().0, ctx.starting.aside());
     ctx.pool
-        .run(move || crate::registry::rebuild_logged(&paths, &realms))
+        .run(move || crate::registry::rebuild_logged(&paths, &realms, &aside))
         .await;
     Some((op, outcome))
 }

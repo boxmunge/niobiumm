@@ -209,8 +209,8 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     // op that ran during this tick is never replaced with an older one.
     let rebuilt = {
         let _config = ctx.config_lock.lock().await;
-        let (p, r) = (paths.clone(), ctx.realms.all().0);
-        ctx.pool.run(move || registry::refresh(&p, &r)).await
+        let (p, r, a) = (paths.clone(), ctx.realms.all().0, ctx.starting.aside());
+        ctx.pool.run(move || registry::refresh(&p, &r, &a)).await
     };
     match rebuilt {
         Ok(changed) => report.registry_rebuilt = changed,

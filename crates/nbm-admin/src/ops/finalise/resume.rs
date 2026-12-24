@@ -43,10 +43,11 @@ async fn finish(
     ctx.signer.call(SignerRequest::Ping {}).await?;
     redo_keys(ctx, &target).await?;
     let (clock, realms) = (Arc::clone(&ctx.clock), ctx.realms.all().0);
+    let aside = ctx.starting.aside();
     ctx.pool
         .run(move || {
             finish_recorded(&paths, &id, &slug, &rec, clock.now())?;
-            crate::registry::rebuild_logged(&paths, &realms);
+            crate::registry::rebuild_logged(&paths, &realms, &aside);
             Ok((state_of(&rec)?, target))
         })
         .await

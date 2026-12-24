@@ -423,11 +423,12 @@ pub(super) async fn drive(
     }
     bound(ctx, id, slug, &rec, &st, Step::Anchored, true).await?;
     let (clock, slug, paths) = (Arc::clone(&ctx.clock), slug.to_owned(), ctx.paths.clone());
+    let aside = ctx.starting.aside();
     ctx.pool
         .run(move || {
             let p = &paths;
             seal(p, &*clock, &id, &slug, &rec, &st, &target)?;
-            crate::registry::rebuild_logged(p, &realms);
+            crate::registry::rebuild_logged(p, &realms, &aside);
             remove_rec(p, &id)?;
             Ok((st, target))
         })

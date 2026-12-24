@@ -3,19 +3,24 @@
 //! realm without a configuration file contributes the gate hosts of its journal's last
 //! `realm.applied`.
 use crate::paths::Paths;
+use crate::set_aside::Aside;
 use nbm_journal::{JournalFile, RealmEntry};
 use nbm_store::{read_config, PendingRealm, RealmConfig, Registry, RegistryState};
 use nbm_types::{ErrorCode, Host, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
 
 /// The registry for the known realms: configured realms take the state
-/// [`crate::state::registry_state`] derives, the others their pending state. A realm set
-/// aside at start-up (`crate::set_aside`) reads `awaiting_finalise`, so front serves its
-/// maintenance page and stages nothing for it.
-fn derive(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<Registry, NbmError> {
+/// [`crate::state::registry_state`] derives, the others their pending state. A realm in
+/// `aside`, the realms admin holds aside at start-up (`crate::startup::Starting::aside`, not
+/// the set-aside file, which may not have been written), reads `awaiting_finalise`, so front
+/// serves its maintenance page and stages nothing for it.
+fn derive(
+    paths: &Paths,
+    realms: &BTreeMap<RealmId, RealmEntry>,
+    aside: &Aside,
+) -> Result<Registry, NbmError> {
     let (configs, pending) = known(paths, realms, None)?;
     let mut reg = Registry::build(&configs, &pending)?;
-    let aside = crate::set_aside::load(paths)?;
     for c in &configs {
         let id = c.realm.realm_id;
         let state = if aside.contains_key(&id) {
@@ -171,13 +176,18 @@ fn add_config(claims: &mut Claims, c: &RealmConfig) {
         .extend(c.gate_routes.iter().map(|r| (r.host.clone(), slug.clone())));
 }
 
-/// Rebuilds and writes `config/registry.json` for the known realms.
+/// Rebuilds and writes `config/registry.json` for the known realms, with those in `aside`
+/// held aside.
 ///
 /// # Errors
 /// `conflict` when two realms claim a slug or gate host (the old registry is kept), or
 /// `internal` when the file can't be written.
-pub fn rebuild(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<(), NbmError> {
-    write(paths, &derive(paths, realms)?)
+pub(crate) fn rebuild(
+    paths: &Paths,
+    realms: &BTreeMap<RealmId, RealmEntry>,
+    aside: &Aside,
+) -> Result<(), NbmError> {
+    write(paths, &derive(paths, realms, aside)?)
 }
 
 fn write(paths: &Paths, reg: &Registry) -> Result<(), NbmError> {
@@ -212,8 +222,12 @@ pub fn mark_all_too_new(paths: &Paths) -> Result<(), NbmError> {
 ///
 /// # Errors
 /// As [`rebuild`].
-pub fn refresh(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<bool, NbmError> {
-    let want = derive(paths, realms)?;
+pub(crate) fn refresh(
+    paths: &Paths,
+    realms: &BTreeMap<RealmId, RealmEntry>,
+    aside: &Aside,
+) -> Result<bool, NbmError> {
+    let want = derive(paths, realms, aside)?;
     if nbm_store::read_registry(&paths.config_dir()).is_ok_and(|have| have == want) {
         return Ok(false);
     }
@@ -222,8 +236,8 @@ pub fn refresh(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) -> Result<
 
 /// Rebuilds the registry after an op that already happened: a failure is logged, never
 /// returned, because the op stands (spec §2.2 keeps the old registry).
-pub fn rebuild_logged(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>) {
-    if let Err(e) = rebuild(paths, realms) {
+pub(crate) fn rebuild_logged(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>, aside: &Aside) {
+    if let Err(e) = rebuild(paths, realms, aside) {
         eprintln!("admin: registry not rebuilt, the previous one is kept: {e}");
     }
 }

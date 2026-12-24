@@ -42,9 +42,9 @@ pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Resul
     }
     // As in the op: front stops serving the realm first, then the keys go; the intent
     // stays until the clean-up is done too, so a failure of either is retried.
-    let (p, others) = (paths.clone(), ctx.realms.all().0);
+    let (p, others, aside) = (paths.clone(), ctx.realms.all().0, ctx.starting.aside());
     ctx.pool
-        .run(move || crate::ops::tombstone::cut_off(&p, &id, &others, now))
+        .run(move || crate::ops::tombstone::cut_off(&p, &id, &others, &aside, now))
         .await;
     ctx.signer
         .call(SignerRequest::RealmDrop { realm_id: id })

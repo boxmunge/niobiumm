@@ -268,6 +268,7 @@ pub async fn create(
         who.clone(),
         args.clone(),
     );
+    let aside = ctx.starting.aside();
     let kids: Vec<String> = plan.target.keys.iter().map(|k| k.kid.clone()).collect();
     let plan = ctx
         .pool
@@ -278,7 +279,7 @@ pub async fn create(
             fault_point!("create.realm_journal");
             let gc = effects::collect_assets(&paths, &id, &plan.target);
             effects::audit_cleanup_failure(&paths, &id, &who, now_i, &gc);
-            crate::registry::rebuild_logged(&paths, &realms);
+            crate::registry::rebuild_logged(&paths, &realms, &aside);
             Ok::<_, NbmError>(plan)
         })
         .await?;

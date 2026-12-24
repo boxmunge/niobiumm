@@ -98,6 +98,25 @@ fn registry_state(env: &Env, id: &str) -> String {
     entry["state"].as_str().unwrap().to_owned()
 }
 
+/// The realm ids `health` reports `realm_start_up_failed` for, one entry per report: a realm's
+/// own warning, or an instance warning's `realm_id`.
+fn start_up_failed_reports(h: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for r in h["result"]["realms"].as_array().unwrap() {
+        for w in r["warnings"].as_array().unwrap() {
+            if w["code"] == "realm_start_up_failed" {
+                out.push(r["realm_id"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    for w in h["result"]["warnings"].as_array().unwrap() {
+        if w["code"] == "realm_start_up_failed" {
+            out.push(w["realm_id"].as_str().unwrap().to_owned());
+        }
+    }
+    out
+}
+
 fn set_note(env: &Env, text: &str) {
     std::fs::create_dir_all(admin_dir(env)).unwrap();
     std::fs::write(note(env), text).unwrap();
@@ -239,6 +258,9 @@ async fn retry_start_up_brings_a_realm_set_aside_back() {
     let (admin, rt) = env.start_killable_admin().await;
     assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
     let h = admin.call("health", json!({})).await;
+    assert_success_envelope("health", &h);
+    // A live realm set aside is reported once, in its own warnings.
+    assert_eq!(start_up_failed_reports(&h), vec![SHOP.to_owned()], "{h}");
     let w = h["result"]["realms"].to_string();
     assert!(w.contains("realm_start_up_failed"), "{w}");
     assert!(w.contains("realm.retry_start_up"), "{w}");
@@ -277,6 +299,36 @@ async fn retry_start_up_brings_a_realm_set_aside_back() {
     assert_eq!(registry_state(&env, SHOP), "ready");
     let again = admin.call("realm.retry_start_up", json!({})).await;
     assert_eq!(again["result"]["retried"], json!([]), "{again}");
+}
+
+/// A realm held aside while nothing new can be written in admin's run directory, so the
+/// set-aside file is never written: front still learns from the registry that the realm is
+/// not ready, and health reports it once.
+#[tokio::test]
+async fn a_realm_held_aside_without_its_file_is_not_ready_for_front() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    env.make_realm(&mut signer, BLOG, "blog", RealmOpts::default())
+        .await;
+    set_note(&env, &format!("doing flush {BLOG} 1\n"));
+    // Directories where admin writes its run-directory files before renaming them.
+    for name in ["starting.new", "set-aside.new"] {
+        std::fs::create_dir_all(admin_dir(&env).join(name)).unwrap();
+    }
+    let admin = env.start_admin(LONG).await;
+    let end = Instant::now().checked_add(Duration::from_secs(20)).unwrap();
+    while admin.ctx.starting.is_on() {
+        assert!(Instant::now() < end, "start-up work never ended");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state_of(&admin, "blog").await, "start_up_failed");
+    assert!(!aside_file(&env).exists());
+    assert_eq!(registry_state(&env, BLOG), "awaiting_finalise");
+    assert_eq!(registry_state(&env, SHOP), "ready");
+    let h = admin.call("health", json!({})).await;
+    assert_eq!(start_up_failed_reports(&h), vec![BLOG.to_owned()], "{h}");
 }
 
 /// A start of admin on its own runtime that stops when the returned sender fires, as on

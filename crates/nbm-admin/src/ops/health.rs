@@ -239,7 +239,9 @@ fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
 }
 
 /// An instance warning `realm_start_up_failed` for each realm set aside at start-up (as
-/// admin holds it) that is no longer live.
+/// admin holds it) that is no longer live, that is, not among the realms `health` (and
+/// `realm.list`) reports. A live one carries the warning in its own realm warnings only, so
+/// each realm set aside is reported exactly once.
 fn aside_not_live(aside: &crate::set_aside::Aside, live: &BTreeSet<String>) -> Vec<Value> {
     aside
         .iter()
@@ -283,6 +285,8 @@ pub async fn health(ctx: &Ctx) -> Value {
     let found = inspect_all(ctx, starting).await;
     let now = ctx.clock.now();
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
+    // One read of the realms admin holds aside for both the realm and the instance warnings.
+    let aside = ctx.starting.aside();
     let mut realms = Vec::new();
     for (id, entry, f) in &found {
         let keys = f.config.as_ref().and_then(|c| key_info(c).ok());
@@ -300,9 +304,9 @@ pub async fn health(ctx: &Ctx) -> Value {
             parked_text(&mut warnings, &why);
         }
         warnings.extend(
-            ctx.starting
-                .set_aside(id)
-                .map(|s| crate::set_aside::warning(&s, ctx.starting.retry_pending(id))),
+            aside
+                .get(id)
+                .map(|h| crate::set_aside::warning(&h.step, h.retry)),
         );
         realms.push(json!({
             "realm": entry.slug, "realm_id": id,
@@ -320,7 +324,6 @@ pub async fn health(ctx: &Ctx) -> Value {
         }));
     }
     let paths = ctx.paths.clone();
-    let aside = ctx.starting.aside();
     let (journal_writable, mut unknown) = ctx
         .pool
         .run(move || {
@@ -374,6 +377,21 @@ mod tests {
         assert_eq!(audit_warning()["code"], "signer_audit_counts_only");
         // An answer without the field is malformed: signer and admin ship together.
         assert!(parse_ping(&json!({"throttled": false, "throttled_realms": []})).is_none());
+    }
+
+    #[test]
+    fn only_a_set_aside_realm_that_is_not_live_is_an_instance_warning() {
+        let id = |n: u8| RealmId::parse(&format!("rlm_01jf000000000000000000000{n}")).unwrap();
+        let held = crate::set_aside::Held {
+            step: "flush".into(),
+            retry: false,
+        };
+        let aside = crate::set_aside::Aside::from([(id(1), held.clone()), (id(2), held)]);
+        let live = BTreeSet::from([id(1).to_string()]);
+        let w = aside_not_live(&aside, &live);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0]["code"], "realm_start_up_failed");
+        assert_eq!(w[0]["realm_id"], id(2).to_string());
     }
 
     #[test]

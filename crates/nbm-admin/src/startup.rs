@@ -238,9 +238,10 @@ pub(crate) async fn release_after(ctx: &Ctx, id: RealmId) {
 async fn rebuild_registry(ctx: &Ctx) {
     let _config = ctx.config_lock.lock().await;
     let (paths, (realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
+    let aside = ctx.starting.aside();
     if !too_new {
         ctx.pool
-            .run(move || crate::registry::rebuild_logged(&paths, &realms))
+            .run(move || crate::registry::rebuild_logged(&paths, &realms, &aside))
             .await;
     }
 }
@@ -546,8 +547,9 @@ async fn registry_after_recovery(ctx: &Ctx) -> bool {
             eprintln!("admin: the registry could not mark every realm journal_too_new: {e}");
         }
     } else if !reg_realms.is_empty() || has_registry {
+        let aside = ctx.starting.aside();
         ctx.pool
-            .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms))
+            .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms, &aside))
             .await;
     }
     too_new

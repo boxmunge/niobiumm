@@ -245,6 +245,8 @@ fn contract_version_notes() {
         "realm_start_up_failed",
         "retry window",
         "formats are unchanged",
+        "store_settling",
+        "realm_id",
     ] {
         assert!(s27.contains(part), "Changes in 2.7 names {part}");
     }

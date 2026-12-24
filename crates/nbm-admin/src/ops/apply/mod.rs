@@ -118,6 +118,7 @@ pub async fn realm_apply(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
                 a,
                 realm_id: id,
                 realms,
+                aside: ctx.starting.aside(),
             };
             ctx.pool.run(move || job.run()).await
         }
@@ -133,6 +134,7 @@ struct Update {
     a: ApplyArgs,
     realm_id: RealmId,
     realms: BTreeMap<RealmId, RealmEntry>,
+    aside: crate::set_aside::Aside,
 }
 
 /// Admin's clock as unsigned seconds; a clock before 1970 is refused, never guessed.
@@ -241,7 +243,7 @@ impl Update {
         }
         let gc = effects::collect_assets(paths, id, &plan.target);
         effects::audit_cleanup_failure(paths, id, &self.who, now, &gc);
-        crate::registry::rebuild_logged(paths, &self.realms);
+        crate::registry::rebuild_logged(paths, &self.realms, &self.aside);
         Ok(result(id, false, &plan, gc.removed.len()))
     }
 }

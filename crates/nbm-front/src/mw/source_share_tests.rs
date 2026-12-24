@@ -412,6 +412,44 @@ async fn answers_are_handed_over_in_pieces() {
 }
 
 #[tokio::test]
+async fn an_answers_write_watch_ends_once_the_answer_is_taken() {
+    let (log, _) = Logger::capture();
+    let limits = ShareLimits {
+        response_bytes: 1 << 20,
+        source_bytes: 1 << 20,
+        max_response: 1 << 20,
+        ..LIMITS
+    };
+    let app = Router::new()
+        .route("/big", get(|| async { vec![b'z'; 20_000].into_response() }))
+        .layer(layer_with(log, limits));
+    let tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let before = tasks();
+    let resp = app.oneshot(from("/big", "192.0.2.1")).await.unwrap();
+    // The watch starts before the connection takes the answer.
+    tokio::task::yield_now().await;
+    assert_eq!(tasks(), before + 1, "no watch started");
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(body.len(), 20_000);
+    for _ in 0..20 {
+        if tasks() == before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "the write watch outlived its answer: {} tasks, {before} before",
+        tasks()
+    );
+}
+
+#[tokio::test]
 async fn an_answer_over_the_largest_size_is_a_logged_500() {
     let (log, cap) = Logger::capture();
     let app = app(log, &Arc::new(Release::new()));

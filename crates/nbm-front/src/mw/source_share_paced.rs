@@ -10,6 +10,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
 /// The least an answer's buffer must have given to the connection before what is left is
@@ -47,22 +48,24 @@ pub(super) async fn count_answer(
         return wiring_bug(shares, head, Some(&resp), what);
     };
     let watched = held.realm.is_some() || whole.len() > CHUNK;
+    let done = Arc::new(Notify::new());
     let paced = Paced(Arc::new(Mutex::new(Left {
         backing: whole.len(),
         rest: whole,
         held: Some(held),
         taken: Instant::now(),
         stalled: false,
+        done: Arc::clone(&done),
     })));
     if watched {
-        watch(Arc::downgrade(&paced.0), shares.log.clone());
+        watch(Arc::downgrade(&paced.0), done, shares.log.clone());
     }
     Response::from_parts(parts, Body::new(paced))
 }
 
-/// Lets an answer go once its connection has taken no piece for [`WRITE_IDLE`]. Ends when the
-/// answer is done or dropped.
-fn watch(left: Weak<Mutex<Left>>, log: Logger) {
+/// Lets an answer go once its connection has taken no piece for [`WRITE_IDLE`]. Ends as soon
+/// as the answer is done or dropped (`done`).
+fn watch(left: Weak<Mutex<Left>>, done: Arc<Notify>, log: Logger) {
     tokio::spawn(async move {
         loop {
             let Some(wait) = left.upgrade().and_then(|l| {
@@ -73,7 +76,10 @@ fn watch(left: Weak<Mutex<Left>>, log: Logger) {
             }) else {
                 return;
             };
-            tokio::time::sleep(wait).await;
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = done.notified() => return,
+            }
             let Some(l) = left.upgrade() else { return };
             let mut g = lock(&l);
             if g.held.is_none() {
@@ -120,6 +126,14 @@ struct Left {
     taken: Instant,
     /// Let go by [`watch`]: the next poll ends the connection.
     stalled: bool,
+    /// Told when the answer is done or dropped, which ends its [`watch`].
+    done: Arc<Notify>,
+}
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        self.done.notify_one();
+    }
 }
 
 impl Left {
@@ -153,6 +167,7 @@ impl HttpBody for Paced {
         }
         if g.rest.is_empty() {
             let held = g.held.take();
+            g.done.notify_one();
             drop(g);
             drop(held);
             return Poll::Ready(None);

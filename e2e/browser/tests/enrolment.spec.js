@@ -100,13 +100,16 @@ test("signed out, an existing member claims a second enrolment by signing in", a
   const { client, token } = await box.enrolment();
   const before = captured.length;
   const { url, state } = authorizeUrl(client, token);
-  // The sign-in's ceremony starts with the page; a press before it is ready only readies it.
-  const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/claim/start`);
   await page.goto(url);
   await page.waitForURL(`${ORIGIN}${PAGE}`);
-  expect((await started).status()).toBe(200);
   const claim = page.locator("button[data-claim-start]");
   await expect(claim).toBeVisible();
+  // The sign-in's ceremony starts only when the button is pressed, never with the page; the
+  // first press readies it and asks for another press.
+  const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/claim/start`);
+  await claim.click();
+  expect((await started).status()).toBe(200);
+  await expect(claim).toBeEnabled();
   // The passkey the first test created answers the page's sign-in.
   await claim.click();
   await page.waitForURL(isCallback, { timeout: 30000, waitUntil: "commit" });

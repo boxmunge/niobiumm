@@ -115,9 +115,6 @@ const RELEASED: &str = "realm.retry_start_up has released it: its start-up work 
 const RETRY: &str =
     "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again.";
 
-/// The step a realm set aside by ends outside any realm's step is held with.
-pub(crate) const OUTSIDE: &str = "start-up";
-
 /// Why a realm held at `step` is set aside, as a clause ("two starts of admin ended ...").
 fn capital(s: &str) -> String {
     let mut c = s.chars();
@@ -127,11 +124,7 @@ fn capital(s: &str) -> String {
 }
 
 fn why(step: &str) -> String {
-    if step == OUTSIDE {
-        "two starts of admin ended during the start-up work outside any realm's own step before it finished".to_owned()
-    } else {
-        format!("two starts of admin ended during this realm's start-up work before it finished, the last during its {step}")
-    }
+    format!("two starts of admin ended during this realm's start-up work before it finished, the last during its {step}")
 }
 
 /// The warning code of a realm set aside at start-up, in a realm's list or the instance's.

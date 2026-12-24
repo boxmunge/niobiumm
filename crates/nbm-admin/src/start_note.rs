@@ -49,7 +49,7 @@ fn doing(step: &str, id: &str, ends: &str) -> Option<Doing> {
 }
 
 /// What the note says; `None` for an empty note or one it can't read (logged): a start that
-/// ended there is counted as an end outside any realm's step.
+/// ended there is taken as an end outside any realm's step, which charges no realm.
 pub(crate) fn parse(text: &str) -> Option<Note> {
     let line = text.lines().next()?;
     let parts: Vec<&str> = line.split(' ').collect();

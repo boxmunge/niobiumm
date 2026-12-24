@@ -336,8 +336,8 @@ pub(crate) fn warning(failed: Option<&str>) -> serde_json::Value {
 
 /// Reads admin's run directory at start: returns whether this start must serve first (the
 /// last start-up ended before its work was done), counts the end the note names (a realm's
-/// count reaching two sets it aside; so do two ends outside any realm's step, for every realm
-/// not already aside), keeps aside those set aside earlier except those `realm.retry_start_up`
+/// count reaching two sets it aside; an end outside any realm's step charges no realm), keeps
+/// aside those set aside earlier except those `realm.retry_start_up`
 /// released (their start-up work runs now, with a fresh count) and those a finalise or a
 /// tombstone has ended ([`ended_since`]). It leaves the note as it found it and writes the
 /// count only as the work begins, so a start that ends before then (exit 1) changes nothing
@@ -373,7 +373,7 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
     let (serve_first, counted) = match crate::run_files::read(&start_note::path(paths)) {
         Ok(Some(text)) => (
             true,
-            start_ends::count_end(start_note::parse(&text), &mut ends, &mut aside, &live),
+            start_ends::count_end(start_note::parse(&text), &mut ends, &mut aside),
         ),
         Ok(None) => (false, false),
         Err(e) => {

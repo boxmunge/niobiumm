@@ -1,6 +1,6 @@
 //! Ends of admin during its start-up work are counted per realm, whichever of the realm's
 //! steps and whatever ended in between, until that realm's start-up work finishes; ends
-//! outside any realm's step are bounded too. Admin's run directory files are taken only as
+//! outside any realm's step charge no realm. Admin's run directory files are taken only as
 //! admin's own regular files.
 #![allow(
     clippy::unwrap_used,
@@ -117,28 +117,20 @@ async fn a_count_ends_when_the_realm_start_up_work_finishes() {
 }
 
 #[tokio::test]
-async fn two_ends_outside_any_realm_step_set_every_realm_aside() {
+async fn ends_outside_any_realm_step_set_no_realm_aside() {
     let env = two_realms().await;
     // Held where the work has begun and no realm step runs: an end there is outside any step.
     end_at(&env, "start-up", "").await;
-    // The second start counts the first end as its work begins, then ends there too.
-    let held = hold(&env, "start-up");
-    let rt = start_killable(&env);
-    let ends = ends_file(&env);
-    wait_until("the first end is counted", || {
-        std::fs::read_to_string(&ends).is_ok_and(|t| t == "outside 1\n")
-    })
-    .await;
-    kill(rt).await;
-    std::fs::remove_file(&held).unwrap();
+    // A note it can't read is taken as such an end too; the next start blanking it shows it
+    // has counted the end and reached the hold.
+    set_note(&env, "unreadable\n");
+    end_at(&env, "start-up", "").await;
+    assert!(!ends_file(&env).exists(), "nothing is counted");
     let admin = env.start_admin(LONG).await;
     wait_started(&admin.ctx).await;
-    assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
-    assert_eq!(state_of(&admin, "blog").await, "start_up_failed");
-    let h = admin.call("health", json!({})).await;
-    assert!(h["result"]["realms"]
-        .to_string()
-        .contains("outside any realm's own step"));
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+    assert_eq!(state_of(&admin, "blog").await, "ready");
+    assert!(!aside_file(&env).exists());
 }
 
 #[tokio::test]

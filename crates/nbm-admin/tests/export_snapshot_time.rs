@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 //! `export.snapshot`'s one deadline, the realm's lock during the copy, and how an export
 //! ends when it runs out of time, when admin stops and when its client leaves.
 mod common;
@@ -135,11 +140,8 @@ async fn a_copy_out_of_time_answers_export_too_slow_until_one_finishes() {
     assert!(m.contains("MB/s") && m.contains("bytes"), "{m}");
     assert!(export_names(&env).is_empty(), "{:?}", export_names(&env));
     assert!(!events(&env, SHOP).contains(&"snapshot.taken".to_owned()));
-    let warned = |h: &Value| {
-        codes(&health_realm(h, "shop")["warnings"])
-            .iter()
-            .any(|c| *c == "store_export_slow")
-    };
+    let warned =
+        |h: &Value| codes(&health_realm(h, "shop")["warnings"]).contains(&"store_export_slow");
     assert!(warned(&ok(
         "health",
         &call(&ctx, "health", json!({})).await

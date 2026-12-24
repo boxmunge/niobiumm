@@ -112,7 +112,7 @@ impl Exports {
     /// slow, otherwise the realm's slow record goes.
     pub fn finished(&self, id: RealmId, bytes: u64, took: Duration, deadline: Duration) {
         let mut map = self.map();
-        if took > deadline / 2 {
+        if took.saturating_mul(2) > deadline {
             map.insert(
                 id,
                 Slow {

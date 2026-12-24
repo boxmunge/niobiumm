@@ -1,4 +1,9 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 //! Rows staged while `export.snapshot` copies are journaled ahead of `snapshot.taken` only
 //! while free space for the journal stays at or above the space reserve's size, measured
 //! again before each batch. Alone in its binary: it sets the process's free-space hook.

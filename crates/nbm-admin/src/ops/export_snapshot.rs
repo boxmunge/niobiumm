@@ -135,7 +135,7 @@ impl Job {
 
     /// Whether `e` (an interrupted statement, a stopped copy step, no time left) came from
     /// the deadline or a stop. Other refusals pass through as they are.
-    fn from_end(&self, e: &NbmError) -> bool {
+    fn came_from_end(&self, e: &NbmError) -> bool {
         matches!(e.code, ErrorCode::Internal | ErrorCode::StoreSettling)
             && (self.stopping() || self.left() <= SLACK)
     }
@@ -143,7 +143,7 @@ impl Job {
     /// `e` from work that waits on others (a flush, a store that would not open): past the
     /// deadline `store_settling` naming `what`, during a stop the stop's refusal.
     pub fn late(&self, e: NbmError, what: &str) -> NbmError {
-        if !self.from_end(&e) {
+        if !self.came_from_end(&e) {
             e
         } else if self.stopping() {
             self.stopped()
@@ -156,7 +156,7 @@ impl Job {
     /// of `snapshot.taken`): past the deadline `export_too_slow`, naming the store's `size`
     /// and the rate reached since `since` with `done` bytes; during a stop the stop's refusal.
     pub fn bound(&self, e: NbmError, size: u64, done: u64, since: Instant) -> NbmError {
-        if !self.from_end(&e) {
+        if !self.came_from_end(&e) {
             e
         } else if self.stopping() {
             self.stopped()

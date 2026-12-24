@@ -94,6 +94,7 @@ pub(crate) const JS_ALLOWED: &[&str] = &[
     "confirm",
     "visibilitychange",
     "visible",
+    "pointerdown",
     "[data-step]",
     "[data-passkey]",
     "[data-claim-start]",
@@ -419,13 +420,22 @@ fn enrolment_claim_script_lint() {
         sign_in.contains("return again.ok ? finished : again;"),
         "{sign_in}"
     );
+    // The claim's ceremony starts when the person starts pressing, never with the page: the
+    // only starts are in the pointerdown listener, the press and a refused finish's retry.
     let head = "const claim = (ui, button, named) => {";
     let claim = block(CLIENT_JS, CLIENT_JS.find(head).unwrap() + head.len() - 1);
+    assert_eq!(claim.matches("ceremony.begin()").count(), 3, "{claim}");
+    let listener = "button.addEventListener(\"pointerdown\", () => {";
+    let at = claim.find(listener).expect("starts on pointerdown");
+    assert!(block(claim, at + listener.len() - 1).contains("starting = ceremony.begin();"));
+    let press = press_handlers(claim).pop().expect("the claim press");
     assert!(
-        claim.contains(
-            "ceremony.begin().then((first) => {\n    if (!first.ok) ui.showError(first);"
-        ),
-        "{claim}"
+        press.contains("ui.ready(pending || ceremony.begin())"),
+        "{press}"
+    );
+    assert!(
+        !claim.contains(".then("),
+        "nothing starts with the page: {claim}"
     );
     let onward = &CLIENT_JS[CLIENT_JS.find("const continueAs = ").unwrap()..];
     let onward = &onward[..onward.find("\n};").unwrap()];

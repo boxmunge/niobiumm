@@ -1,6 +1,6 @@
 # SHA-256 of every file under contract/v2 (sha256sum format; check with: cd contract && sha256sum -c FROZEN.sha256).
 # The contract_vectors test fails on any difference. Changing a file is a new contract version.
-1edde85f0b6aa6d761a470a14f8341b56a9974c0acb75eff7dde22964ee68f0f  v2/CONTRACT.md
+e36cfe9bbf1fad66d753277e129533f0acbd7bb5feb91d8a1b303e93f1ba6c90  v2/CONTRACT.md
 3f75a722fa24c48f6826eb1701b93732ed0c5f29191b11eee3062729552726f5  v2/resource-budget.json
 a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-budget.schema.json
 9adadb5036506f021dc3e89bc8f5d52206900c86f4304a3021680a96de1de7dc  v2/schemas/asset.put.args.json
@@ -43,7 +43,7 @@ b7832cd418dfde503f9462ba1fc3d93a34fb1c91e1831325553f9bafbd8d8d61  v2/schemas/rea
 ce49f5497fa132a8899adac9a05febb026bf0882fcfa91315f6f09abe2f4d5a1  v2/schemas/realm.prune.args.json
 e1b0f4a1efa10e52e5a958ae580970cfa31d149c633528329e25721d2ac28ce5  v2/schemas/realm.prune.result.json
 c8f103c357d54cf58687b5a2ee31af849dee7b1f1f80b6530cbe503893acd478  v2/schemas/realm.retry_start_up.args.json
-504bd97ed260891b26423b00941fb9e2da762f99ef2931b0bf6dfeeaeb628724  v2/schemas/realm.retry_start_up.result.json
+fe69a23a2e697dadcc2f2395d2c0c05dea387811a1404c4763865db0936b9608  v2/schemas/realm.retry_start_up.result.json
 f220422e8a27b9fbcca2b517412007a6661cf94155c117cb0e7c80c2bca0d62a  v2/schemas/realm.status.args.json
 fad413faff099338444b4262f5acc3b984272506989fee7a992577c7c05c4954  v2/schemas/realm.status.result.json
 66bf09c27caeca2184df2cb695a15ca09614e973986c0c3dda45c462c9454580  v2/schemas/realm.tombstone.args.json

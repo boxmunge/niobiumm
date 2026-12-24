@@ -228,6 +228,8 @@ fn contract_version_notes() {
         "snapshot_changed",
         "set-aside",
         "realm.retry_start_up",
+        "stopping <step> <realm_id> <ends>",
+        "retry <step> <realm_id>",
     ] {
         assert!(s26.contains(part), "Changes in 2.6 names {part}");
     }

@@ -209,6 +209,15 @@ async fn a_tombstone_cut_short_on_a_realm_still_set_aside_runs_again() {
         .await;
     disarm();
     assert!(fired.load(Ordering::SeqCst));
+    // The kept run directory's file is older than nothing the crash copy holds: a plain copy
+    // stamps the copy's time on Linux (and keeps the original's on macOS), so the copied
+    // witness files would otherwise read as written after the realm was set aside.
+    std::fs::File::options()
+        .write(true)
+        .open(crashed.root.join(run))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
     let rs = restart(crashed).await;
     started(&rs.env).await;
     let s = rs

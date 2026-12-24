@@ -1,6 +1,6 @@
 # niobiumm contract v2
 
-Status: Contract 2.5. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
+Status: Contract 2.6. Additive schema changes and store schema 4 (see "Changes in 2.3" and "Changes in 2.4"). Every file in this directory is frozen: `contract/FROZEN.sha256` holds each file's SHA-256, and a test fails on any difference. Any change is a new contract version.
 
 Contract 2.1: an additive erratum to contract 2 (see "Changes in 2.1"). It changes no schema; the image label and `health.contract` stay `2`.
 
@@ -11,6 +11,8 @@ Contract 2.3: a clarification of the cookie-strip vector 9 and the text rule, an
 Contract 2.4: restore refinements; gate cookies hidden by quoting, enrolment cancel and replacement, `max_age` at completion, and client-authentication counters (see "Changes in 2.4"). Schema changes are additive: `export.snapshot` gains `taken_seq`, `realm.tombstone` gains `instance_journal_head`, and `restore.finalise` gains the optional argument `expected_instance_head`. The store, journal and witness formats are unchanged. The image label and `health.contract` stay `2`.
 
 Contract 2.5: the store check behind `starting` and the realm warning `store_unsettled` (see "Changes in 2.5"). Additive; the image label and `health.contract` stay `2`.
+
+Contract 2.6: restore and role-lifecycle refinements and the realm state `start_up_failed` (see "Changes in 2.6"). Schema changes are additive: the realm state `start_up_failed` and the realm warning `realm_start_up_failed`. The store, journal and witness formats are unchanged (`snapshot.taken` gains a `details` member). The image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -645,7 +647,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 
 `field` points at the offending member.
 
-**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated` or `journal_too_new`. While every realm is `starting` (§9.1), an op other than `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting` instead. `restore.finalise` on a `ready` realm is refused with `conflict`.
+**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `start_up_failed` (where only `restore.finalise` and `realm.tombstone` are taken). While every realm is `starting` (§9.1), an op other than `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting` instead. `restore.finalise` on a `ready` realm is refused with `conflict`.
 
 ### 6.4 Ops
 
@@ -820,7 +822,7 @@ Fixed, and not settings: three open ceremonies per browser cookie, ten failures 
 }
 ```
 
-`state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `starting` (§9.1).
+`state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new`, `starting` or `start_up_failed` (§9.1).
 - `realm_id`, `realm`, `state`, `issuer` and `auth_host` are never null.
 - In any state other than `ready`, every other field may be `null` when the store can't be read.
 - In `ready`, only these may be null: `disabled_at` (an active role), `secret_rotated_at` (a client that never had a secret), `previous_secret_valid_until` (no previous secret valid), `finalised_at` (never restored).
@@ -961,7 +963,7 @@ Journaled as a detection-only `keys.rotated` entry.
 }
 ```
 
-`signer` is `ok`, `throttled` or `unreachable`. `state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `starting` (§9.1).
+`signer` is `ok`, `throttled` or `unreachable`. `state` is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new`, `starting` or `start_up_failed` (§9.1).
 - `journal_last_seq` is `0` for an empty journal. `journal_last_at` is then `null`.
 - `store_schema`, `active_kid` and `key_rotation_due_at` are `null` when the store can't be read.
 - `journal_pending` is the number of journal lines staged in the store but not yet appended. It should be `0` within seconds.
@@ -979,6 +981,7 @@ Journaled as a detection-only `keys.rotated` entry.
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
   - `journal_near_quota`: the realm journal holds three quarters or more of its quota (`journal_quota_mib`, §6.5; 1 GiB by default);
   - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work. A journal never shrinks, so the remedy is to raise `journal_quota_mib` with `realm.apply`, after checking what grew it (`journal.export`).
+  - `realm_start_up_failed`: the last start of `admin` ended during this realm's start-up work, so this start set the realm aside (`start_up_failed`, §9.1); the message names the step.
   - `store_unsettled`: `admin` could not check the realm's store (its main file could not be read steadily), so the realm is also `starting` and its ops are refused with `admin_starting` until a check succeeds; the message gives the reason.
 
   The list may be empty. Unknown codes are a contract change.
@@ -998,7 +1001,7 @@ The IdP writes a consistent online backup, made with SQLite's backup API, to `/v
 
 **The copy's `data_generation` is then overwritten with a fresh random value that is never written to any witness.** A snapshot placed back into the data directory is therefore always detected as a restore (§9.1), even on the box that took it.
 
-Before copying, `admin` flushes the journal. After copying, it writes into the copy, alongside the fresh generation, the **journal head it attests**: the `seq` and `hash` of the realm journal's last line at the moment of the copy. `admin` also journals `snapshot.taken {generation_sha256, head}`, where `generation_sha256` is the hash of the copy's fresh generation. Finalise trusts a snapshot's attested head **only** if the journal holds a `snapshot.taken` entry with the hash of that snapshot's generation and the same head. A head that `front` wrote into a live store, which then reached a raw copy, is never trusted.
+Before copying, `admin` flushes the journal. After copying, it writes into the copy, alongside the fresh generation, the **journal head it attests**: the `seq` and `hash` of the realm journal's last line at the moment of the copy. `admin` also journals `snapshot.taken {generation_sha256, head}`, where `generation_sha256` is the hash of the copy's fresh generation; its `details.content` records a digest of the copy's members, passkeys and role assignments. Finalise trusts a snapshot's attested head **only** if the journal holds a `snapshot.taken` entry with the hash of that snapshot's generation and the same head. A head that `front` wrote into a live store, which then reached a raw copy, is never trusted.
 
 `result: {"file", "bytes", "sha256", "realm_id", "realm", "store_schema", "journal_head": {"seq", "hash"}, "taken_at"}`. `file` is the name relative to the export directory, and `sha256` is the hash of the final file.
 
@@ -1250,7 +1253,7 @@ Journal entries are never rewritten. A change to the journal format therefore ca
 
 `admin` normally does its start-up work on the stores (migrations, interrupted operations, the journal flush) before it binds its socket. When the previous start-up ended before that work was done without being stopped (`/run/niobiumm/admin/starting` is still there, §2.3), it binds first and does the work afterwards. Until the work is done, every realm reports **`starting`** in `realm.status`, `realm.list` and `health`, `health` carries the instance warning `admin_starting`, and every op except `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting`. `starting` is not a failure: wait for it to pass (it lasts as long as the start-up work, normally seconds), then read the state again. How `front` serves a realm does not depend on it.
 
-Wherever this contract lists realm states (`realm.status`, `realm.list`, `health`), the full set is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` and `starting`.
+Wherever this contract lists realm states (`realm.status`, `realm.list`, `health`), the full set is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new`, `starting` and `start_up_failed`.
 
 ### 9.2 How the control plane restores a realm
 
@@ -1278,8 +1281,8 @@ Wherever this contract lists realm states (`realm.status`, `realm.list`, `health
 **Then, in order:**
 5. Run forward schema migrations if the snapshot's store is older than the binary.
 6. Set `restore_epoch` to now. Delete every realm session, refresh family, authorization code, gate session, ceremony and pending invite (pending invites are voided; reinvite as needed). Clear the store's staged journal lines.
-7. **Replay the realm journal**: the entries after the snapshot's attested journal head, in order, reading superseded journal files where the history continues in them, and applying `replay_until_seq` as §6.20 says. Each entry applies if its subject exists; otherwise it is skipped and counted. `realm.applied` entries restore the configuration as journaled, including clients created after the snapshot, which keep their `client_id`. The entry types and their effects are in the spec. With `replay_until_seq`, a `journal.rejected {after_seq, rejected: [seq…]}` entry is prepared; it is appended in step 11, and every later replay skips exactly those entries.
-8. **Rebuild the realm's configuration** from the last replayed `realm.applied` entry, or else the last one at or before the attested head. If the journal holds none (only possible with a gap or missing journal), the configuration starts empty and the result says `requires_apply`. Role assignments are kept, and they attach again when the control plane's `realm.apply` re-creates the roles. A `realm.applied` entry for the rebuilt configuration is prepared; it is appended in step 11. **Every client secret is invalidated**, current and previous. Each client needs `client.rotate` or `mint_for` before OIDC works again.
+7. **Replay the realm journal**: the entries after the snapshot's attested journal head, in order, reading superseded journal files where the history continues in them, and applying `replay_until_seq` as §6.20 says. Each entry applies if its subject exists; otherwise it is skipped and counted. `realm.applied` entries restore the configuration as journaled, including clients created after the snapshot, which keep their `client_id`. The entry types and their effects are in the spec. With `replay_until_seq`, a `journal.rejected {after_seq, rejected: [seq…]}` entry is prepared; it is appended in step 11. Every later replay skips the listed entries and every `front`-origin access-granting entry after `after_seq` and before the `journal.rejected` entry itself.
+8. **Rebuild the realm's configuration** from the last replayed `realm.applied` entry, or else the last one at or before the attested head. If the journal holds none (only possible with a gap or missing journal), the configuration starts empty and the result says `requires_apply`. Role assignments stay in the store, but a role the control plane's `realm.apply` creates starts with no assignments (§6.5), so members are given those roles again. A `realm.applied` entry for the rebuilt configuration is prepared; it is appended in step 11. **Every client secret is invalidated**, current and previous. Each client needs `client.rotate` or `mint_for` before OIDC works again.
 9. **Replace every key.** Every key named in the restored data is retired at once and removed from JWKS. The signer generates a new `active` key and a new `next` key, and deletes every private key it holds for this realm that is not one of the new two.
 10. **Re-anchor the journal.**
    - If the journal was complete, it simply continues.
@@ -1333,3 +1336,16 @@ Contract 2.5 adds to 2.4 and removes no field or shape.
 
 - §6.16, §9.1: `admin` reads a store's main file to check that a `-wal` with frames beside it is the store's own (§9.2 step 3) at start-up, in `restore.finalise`, and whenever the store file or its witness generation has changed since its last successful check in this process; routine ops on a checked realm do not read it again. Until a check succeeds (the main file can't be read steadily, for example while `front` checkpoints), the realm reports `starting` and its ops are refused with the retryable `admin_starting`. Only a main file that doesn't carry the witness generation makes the realm `awaiting_finalise`.
 - §6.16: a realm that is `starting` because `admin` could not check its store carries the new realm warning `store_unsettled`, whose message gives the reason (the file and the error).
+
+## Changes in 2.6
+
+Contract 2.6 adds to 2.5 and removes no field or shape.
+
+- §6.16, §9.1, §2.3: when a start of `admin` ended during one realm's start-up work (`/run/niobiumm/admin/starting` now names the realm and step in progress), the next start sets that realm aside. It reports the new state `start_up_failed` and the new realm warning `realm_start_up_failed`, which names the step; its start-up work, the tick and recovery's retry skip it; its ops other than `restore.finalise` and `realm.tombstone` are refused with `realm_not_ready`; and `restore.finalise` on it ends an interrupted finalise left open there and starts from the checks. `start_up_failed` is final for that run of `admin`, not a passing state: the other realms come up as usual, `starting` ends once their work is done, and a later start of `admin` tries the realm again.
+- §6.17, §9.3 check 3: `snapshot.taken` records in its `details.content` a digest of the copy's members (id, user handle, state, realm-admin flag), passkeys (owner, credential id, key) and role assignments. Finalise places a store at such an entry only while the store holds those rows; otherwise the store can't be placed (a gap; a cut is refused on it). Entries without `details.content` place a store by generation and head as before.
+- §9.3 step 6: the reset also clears the store's attested head, so a store an interrupted finalise has reset is never placed again by a later one; put the snapshot back to finalise again.
+- §9.3 step 7: every replay skips each `front`-origin access-granting entry inside an earlier cut's window (after its `after_seq`, before its `journal.rejected` entry), listed or not. A cut lists at most 65,536 seqs explicitly.
+- §9.3 steps 5–7: a finalise interrupted at or before `replayed` resumes from its recorded step also when its own changes are still in the store's `-wal`.
+- §9.3 step 8: a rebuilt configuration that names a gate host another realm holds, or whose auth host another realm uses as a gate host, is not written: `restore.finalise` refuses with `conflict` at `/args/realm`, naming the host and the realm, and the finalise stays open to resume once that realm lets the host go.
+- §6.5, §9.3 steps 7–8: a role that a replayed `realm.applied` creates starts with no assignments, as in the live apply and in the recovery of an apply interrupted before its commit. The 2.4 rule holds after a `requires_apply` finalise as well.
+- §6.8, §6.11, §6.5: purging a role (`realm.prune`, and its replay and recovery) also removes it from every pending invite and enrolment, which keep their other roles. `realm.apply` that creates a role is refused with `conflict` at `/args/spec/roles` while the host clock reads earlier than the realm journal's last entry.

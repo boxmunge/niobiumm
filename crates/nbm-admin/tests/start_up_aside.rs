@@ -73,6 +73,14 @@ fn start_killable(env: &Env) -> tokio::runtime::Runtime {
     rt
 }
 
+/// Ends that admin as a kill would, and waits until its tasks (and the locks they hold)
+/// are gone.
+async fn kill(rt: tokio::runtime::Runtime) {
+    tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+}
+
 async fn state_of(admin: &Admin, slug: &str) -> String {
     let s = admin.call("realm.status", json!({"realm": slug})).await;
     s["result"]["state"].as_str().unwrap().to_owned()
@@ -107,11 +115,11 @@ async fn a_realm_is_set_aside_only_after_two_starts_in_a_row_end_in_its_step() {
     // First start: ends (as a kill would) during shop's flush.
     let rt = start_killable(&env);
     wait_note(&env, &format!("doing flush {SHOP} 0\n")).await;
-    rt.shutdown_background();
+    kill(rt).await;
     // Second start: serves first, runs the step again, and ends there again.
     let rt = start_killable(&env);
     wait_note(&env, &format!("doing flush {SHOP} 1\n")).await;
-    rt.shutdown_background();
+    kill(rt).await;
     assert!(!aside_file(&env).exists());
     std::fs::remove_file(&held).unwrap();
 
@@ -155,7 +163,7 @@ async fn an_end_outside_any_realm_step_leaves_the_note_empty_and_sets_nothing_as
     // Held between the migrations and recovery: the note names no realm.
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(note_text(&env).as_deref(), Some(""));
-    rt.shutdown_background();
+    kill(rt).await;
     std::fs::remove_file(&between).unwrap();
 
     let admin = env.start_admin(LONG).await;
@@ -225,7 +233,7 @@ async fn retry_start_up_brings_a_realm_set_aside_back() {
     wait_gone(&note(&env)).await;
     assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
     drop(admin);
-    rt.shutdown_background();
+    kill(rt).await;
 
     // Kept across restarts while the file stays.
     let admin = env.start_admin(LONG).await;

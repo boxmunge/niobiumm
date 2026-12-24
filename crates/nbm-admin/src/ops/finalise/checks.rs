@@ -217,6 +217,29 @@ fn content_changed(slug: &str, recorded: &Value, digest: &[u8; 32]) -> Result<bo
     }
 }
 
+/// Whether plain flushes are stopped for low free space on the journal filesystem (or space
+/// that can't be measured), which keeps a realm's unflushed record in place.
+fn flush_stopped(paths: &Paths) -> bool {
+    !matches!(crate::space::free(paths), Ok(free) if free >= crate::space::FLUSH_STOP_BYTES)
+}
+
+/// The refusal of a complete journal while the replaced store's staged changes may not have
+/// reached it; `space` when flushing is stopped for free space, which is then the remedy.
+fn unflushed_refusal(slug: &str, space: bool) -> NbmError {
+    let message = format!("Changes made in {slug} shortly before its store was put back may not have reached the revocation journal, so they can't be re-applied.");
+    let fix = if space {
+        format!("Flushing to the journal is stopped because its filesystem has under {} MiB free (health: journal_space_low). Free space there first and let admin flush; if the store that was replaced still exists, put it back and start the identity service until health shows journal_pending 0 for this realm, then restore again. Otherwise confirm that those changes are lost and run finalise with accept_journal_gap.", crate::space::FLUSH_STOP_BYTES / (1024 * 1024))
+    } else {
+        "If the store that was replaced still exists, put it back and start the identity service until health shows journal_pending 0 for this realm, then restore again; otherwise confirm that those changes are lost and run finalise with accept_journal_gap.".to_owned()
+    };
+    refuse(
+        ErrorCode::Conflict,
+        "/args/accept_journal_gap",
+        message,
+        &fix,
+    )
+}
+
 /// Why the journal doesn't cover the restored store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Why {
@@ -444,12 +467,7 @@ pub(crate) fn check(
     }
     let unflushed = crate::unflushed::pending(paths, id);
     if mode == Mode::Complete && unflushed && !a.accept_journal_gap {
-        return Err(refuse(
-            ErrorCode::Conflict,
-            "/args/accept_journal_gap",
-            format!("Changes made in {slug} shortly before its store was put back may not have reached the revocation journal, so they can't be re-applied."),
-            "If the store that was replaced still exists, put it back and start the identity service until health shows journal_pending 0 for this realm, then restore again; otherwise confirm that those changes are lost and run finalise with accept_journal_gap.",
-        ));
+        return Err(unflushed_refusal(slug, flush_stopped(paths)));
     }
     let start = start.and(m.attested_head);
     Ok(Coverage {

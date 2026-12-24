@@ -404,3 +404,13 @@ fn recorded_members_compare_only_at_this_digest_version() {
     assert_eq!(e.code, ErrorCode::Conflict);
     assert!(e.message.contains("can't check"), "{}", e.message);
 }
+
+#[test]
+fn an_unflushed_refusal_names_free_space_when_flushing_is_stopped_for_it() {
+    let stopped = unflushed_refusal("shop", true);
+    assert_eq!(stopped.field.as_deref(), Some("/args/accept_journal_gap"));
+    assert!(stopped.fix.contains("Free space"), "{}", stopped.fix);
+    assert!(stopped.fix.contains("128 MiB"), "{}", stopped.fix);
+    let plain = unflushed_refusal("shop", false);
+    assert!(!plain.fix.contains("Free space"), "{}", plain.fix);
+}

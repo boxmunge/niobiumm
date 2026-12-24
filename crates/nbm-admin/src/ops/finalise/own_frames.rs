@@ -3,8 +3,9 @@
 //! checkpoint, so frames they leave in its `-wal` (admin stopped before its checkpoint, or
 //! another connection kept the `-wal` from being emptied) would read as another store's. On
 //! a resume up to `replayed`, and when a sealing commit is finished, the store is opened in
-//! place only while its main file still carries the generation this finalise checked
-//! (`wal_verdict::open_resuming_finalise`), and its frames are checkpointed only when the
+//! place only while its main file's `meta` row carries the generation this finalise checked,
+//! or G′ once the seal's checkpoint was cut short (`wal_verdict::open_resuming_finalise`), and
+//! its frames are checkpointed only when the
 //! state they hold carries that generation or the one the seal writes (G′); anything else is
 //! left as it is for the store check that follows, which refuses it. No copy of the store or
 //! its `-wal` is made.
@@ -26,7 +27,8 @@ pub(super) fn take_own_frames(p: &Paths, id: &RealmId, st: &FinaliseState) -> Re
         Err(StoreError::Tampered(_)) => {}
         Err(e) => return Err(Fail::Retry(e.into())),
     }
-    let store = match crate::wal_verdict::open_resuming_finalise(p, id, &st.store_generation) {
+    let generations = [st.store_generation.as_str(), st.generation.as_str()];
+    let store = match crate::wal_verdict::open_resuming_finalise(p, id, generations) {
         Ok(Some(store)) => store,
         Ok(None) | Err(StoreError::Tampered(_)) => return Ok(()),
         Err(e) => return Err(Fail::Retry(e.into())),

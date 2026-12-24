@@ -247,6 +247,7 @@ fn scenarios() -> Vec<Scenario> {
                 "finalise.keys_made",
                 "finalise.keys_set",
                 "finalise.anchored",
+                "finalise.sealing",
                 "finalise.sealed",
                 "finalise.gen_written",
             ]),

@@ -80,3 +80,21 @@ async fn rows_added_after_the_replay_are_never_sealed() {
     assert_ne!(state(&r).await, "ready");
     assert!(has_member(&r, &id));
 }
+
+/// Rows added between the last check and the seal's own store transaction end the finalise
+/// with `snapshot_changed`, and its intent goes.
+#[tokio::test]
+async fn rows_added_just_before_the_seal_end_it_with_snapshot_changed() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    let fired = add_member_at("finalise.sealing", r.env.store_path(&id));
+    let f = finalise(&r.admin, json!({"realm": "shop"})).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(f["error"]["code"], "snapshot_changed", "{f}");
+    assert!(!r.env.lib(&format!("witness/{id}.intent")).exists());
+    assert_ne!(state(&r).await, "ready");
+}

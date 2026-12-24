@@ -90,6 +90,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "finalise.anchor_aside",
     "finalise.anchor_swapped",
     "finalise.anchored",
+    "finalise.sealing",
     "finalise.sealed",
     "finalise.gen_written",
     "admin.before_reply",

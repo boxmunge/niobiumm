@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 const MODE: u32 = 0o600;
 
-fn path(paths: &Paths, id: &RealmId) -> PathBuf {
+pub(crate) fn path(paths: &Paths, id: &RealmId) -> PathBuf {
     paths.witness_dir().join(format!("{id}.finalise-members"))
 }
 

@@ -1,8 +1,8 @@
 //! Finalise step 11: one sealing journal commit, then the new
 //! generation; or, on a resume, the commit an intent with lines records, finished.
 use super::{
-    bad_intent, journal_changed, members, remove_rec, seal_abandoned, state_of, store_changed,
-    FinaliseState, ZERO_HEAD,
+    bad_intent, journal_changed, members, members_changed, remove_rec, seal_abandoned, state_of,
+    store_changed, FinaliseState, ZERO_HEAD,
 };
 use crate::fault_point;
 use crate::ops::commit_op::{entry, internal, write_config_copy};
@@ -19,7 +19,7 @@ use nbm_journal::{
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::witness::{head_to_value, hex32, parse_hex32};
 use nbm_store::{meta, ClientKind, Head, RealmConfig, StoreError};
-use nbm_types::{Clock, NbmError, RealmId};
+use nbm_types::{Clock, ErrorCode, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
 
@@ -35,21 +35,43 @@ fn replayed_members(
         .map(|(_, d)| d))
 }
 
+/// Whether the store under a seal is still the one this finalise bound.
+#[derive(PartialEq, Eq)]
+enum Bound {
+    Yes,
+    /// The store checks 1–3 passed and steps 6–7 reset, with other member rows than they left.
+    MembersChanged,
+    /// Another store (another generation or restore epoch), or no member digest recorded.
+    Other,
+}
+
+impl Bound {
+    /// The error that ends the finalise; `None` while bound.
+    fn error(&self, slug: &str, other: fn(&str) -> NbmError) -> Option<NbmError> {
+        match self {
+            Bound::Yes => None,
+            Bound::MembersChanged => Some(members_changed(slug)),
+            Bound::Other => Some(other(slug)),
+        }
+    }
+}
+
 /// Whether this is still the store checks 1–3 passed and steps 6–7 reset, holding the member
 /// rows they left (`left`; none recorded is never bound).
 fn bound(
     tx: &Transaction,
     st: &FinaliseState,
     left: Option<&[u8; 32]>,
-) -> Result<bool, StoreError> {
+) -> Result<Bound, StoreError> {
     let m = meta::get(tx)?;
     if hex32(&m.data_generation) != st.store_generation || m.restore_epoch != Some(st.restore_epoch)
     {
-        return Ok(false);
+        return Ok(Bound::Other);
     }
     match left {
-        Some(d) => Ok(nbm_store::content::member_digest(tx)? == *d),
-        None => Ok(false),
+        Some(d) if nbm_store::content::member_digest(tx)? == *d => Ok(Bound::Yes),
+        Some(_) => Ok(Bound::MembersChanged),
+        None => Ok(Bound::Other),
     }
 }
 
@@ -72,11 +94,17 @@ pub(super) fn check_bound(
     super::own_frames::take_own_frames(paths, id, &st)?;
     let left = replayed_members(paths, id, &st)?;
     let store = crate::wal_verdict::open_checked(paths, id)?;
-    if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st, left.as_ref())?))? {
+    let found = store.read_tx(|tx| {
+        if committed(tx, last)? {
+            return Ok(Bound::Yes);
+        }
+        bound(tx, &st, left.as_ref())
+    })?;
+    let Some(e) = found.error(slug, seal_abandoned) else {
         return Ok(());
-    }
+    };
     remove_rec(paths, id)?;
-    Err(Fail::Ended(seal_abandoned(slug)))
+    Err(Fail::Ended(e))
 }
 
 /// The store effects of sealing, behind the store check.
@@ -89,8 +117,8 @@ fn effects(
     record: &AuditEntry,
     left: Option<&[u8; 32]>,
 ) -> Result<(), StoreError> {
-    if !bound(tx, st, left)? {
-        return Err(StoreError::Refused(store_changed(slug)));
+    if let Some(e) = bound(tx, st, left)?.error(slug, store_changed) {
+        return Err(StoreError::Refused(e));
     }
     tx.execute("DELETE FROM journal_outbox", [])
         .map_err(|e| sq(tx, e))?;
@@ -136,9 +164,15 @@ pub(crate) fn finish_recorded(
         meta::set_journal_head(tx, last)
     });
     match done {
-        Err(StoreError::Refused(_)) => {
+        Err(StoreError::Refused(e)) => {
             remove_rec(paths, id)?;
-            return Err(Fail::Ended(seal_abandoned(slug)));
+            // A digest difference keeps its own code; any other store is abandoned.
+            let ended = if e.code == ErrorCode::SnapshotChanged {
+                e
+            } else {
+                seal_abandoned(slug)
+            };
+            return Err(Fail::Ended(ended));
         }
         done => done?,
     }
@@ -167,6 +201,7 @@ pub(crate) fn seal(
     st: &FinaliseState,
     target: &RealmConfig,
 ) -> Result<Head, Fail> {
+    fault_point!("finalise.sealing");
     let generation = parse_hex32(&st.generation).ok_or_else(|| bad_intent("generation"))?;
     let snapshot_head = st.start.clone().unwrap_or_else(|| head_to_value(ZERO_HEAD));
     let mut lines = rejected_lines(st);
@@ -225,7 +260,17 @@ pub(crate) fn seal(
         clock,
         actor: st.requester.journal_actor(),
     };
-    let head = commit(&mut ctx, &mut store, Some(op))?;
+    let head = match commit(&mut ctx, &mut store, Some(op)) {
+        Ok(head) => head,
+        Err(e) => {
+            // Rows changed under the seal end it: its intent goes, as the contract says.
+            if e.code == ErrorCode::SnapshotChanged {
+                remove_rec(paths, id)?;
+                return Err(Fail::Ended(e));
+            }
+            return Err(Fail::Retry(e));
+        }
+    };
     fault_point!("finalise.sealed");
     // The main file must hold G′ before the witness does (`nbm_store::wal_guard`).
     store.checkpoint_truncate()?;

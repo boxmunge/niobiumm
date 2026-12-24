@@ -260,3 +260,54 @@ async fn running_out_of_time_in_the_flush_leaves_no_open_record() {
         &call(&ctx, "export.snapshot", shop()).await,
     );
 }
+
+/// Out of time after the copy (the realm's lock taken by other work meanwhile): a copy that
+/// used most of the time answers `export_too_slow`, a short one `store_settling`; either way
+/// `health` warns that the export ran out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_out_of_time_after_the_copy_is_judged_by_the_copys_share() {
+    for (pause, deadline, want) in [
+        (700, 3000, "export_too_slow"),
+        (100, 10_000, "store_settling"),
+    ] {
+        let (env, _signer) = two_realms().await;
+        fatten(&env, SHOP);
+        hook(&env, "test-export-deadline-ms", deadline);
+        hook(&env, "test-copy-step-pause-ms", pause);
+        let ctx = Arc::new(ctx_for(&env, Moving::at(NOW)).await);
+        let c = Arc::clone(&ctx);
+        let export = tokio::spawn(async move { call(&c, "export.snapshot", shop()).await });
+        wait_for_partial(&env).await;
+        let held = ctx.locks.lock(&common::rid(SHOP)).await;
+        let v = export.await.unwrap();
+        drop(held);
+        assert_eq!(v["error"]["code"], want, "{v}");
+        let h = ok("health", &call(&ctx, "health", json!({})).await);
+        let shop = health_realm(&h, "shop");
+        assert!(
+            codes(&shop["warnings"]).contains(&"store_export_slow"),
+            "{shop}"
+        );
+    }
+}
+
+/// On a realm awaiting finalise the copy holds the realm's lock throughout, so a finalise or
+/// another export of the realm waits for it rather than meeting the store mid-copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_copy_of_a_realm_awaiting_finalise_keeps_the_realms_lock() {
+    let (env, _signer) = two_realms().await;
+    fatten(&env, SHOP);
+    let gen = env.lib(&format!("witness/{SHOP}.gen"));
+    std::fs::rename(&gen, gen.with_extension("aside")).unwrap();
+    hook(&env, "test-copy-step-pause-ms", 500);
+    let ctx = Arc::new(ctx_for(&env, Moving::at(NOW)).await);
+    let c = Arc::clone(&ctx);
+    let export = tokio::spawn(async move { call(&c, "export.snapshot", shop()).await });
+    wait_for_partial(&env).await;
+    let id = common::rid(SHOP);
+    let early = tokio::time::timeout(Duration::from_millis(300), ctx.locks.lock(&id)).await;
+    assert!(early.is_err(), "the realm's lock was free during the copy");
+    let r = ok("export.snapshot", &export.await.unwrap());
+    assert!(r.get("taken_seq").is_none(), "{r}");
+    drop(ctx.locks.lock(&id).await);
+}

@@ -3,8 +3,8 @@
 use super::replay::{replay, walk, Pass1, Plan};
 use super::seal::{seal, summary};
 use super::{
-    bad_intent, journal_changed, members, members_changed, pool, refuse, remove_rec, stamp_state,
-    state_of, store_changed, to_value, write_rec, FinaliseState, Step, ZERO_HEAD,
+    bad_intent, go_on, journal_changed, members, members_changed, pool, refuse, remove_rec, run,
+    stamp_state, state_of, store_changed, to_value, write_rec, FinaliseState, Step, ZERO_HEAD,
 };
 use crate::ctx::Ctx;
 use crate::fault_point;
@@ -104,11 +104,10 @@ async fn bound(
     // From `keys_set`, a planned re-anchor pins the head itself: it sets aside only a file
     // that ends at the recorded link, `head_before` (and may have done so already).
     let journal = recorded < Step::KeysSet || recorded == Step::KeysSet && st.anchor.is_none();
-    let (paths, want, s) = (ctx.paths.clone(), rec.head_before, slug.to_owned());
+    let (want, s) = (rec.head_before, slug.to_owned());
     let (generation, epoch) = (st.store_generation.clone(), st.restore_epoch);
     let st = st.clone();
-    let verdict = ctx.pool.run(move || {
-        let p = &paths;
+    let verdict = run(ctx, move |p| {
         if !checked_now && journal {
             let head = match History::open(&p.journal_dir(), &id) {
                 Ok(h) => Some(h.map_or(ZERO_HEAD, |h| h.head())),
@@ -346,6 +345,7 @@ pub(super) async fn drive(
     let epoch = bound(ctx, id, slug, &rec, &st, recorded, checked_now).await?;
     let step = resume_point(recorded, epoch, &st)?;
     if step == Step::Checked {
+        go_on(ctx)?;
         let s = slug.to_owned();
         if let Err(e) = pool(ctx, move |p| migrate(p, &id, &s)).await? {
             // On every path a failed migration ends this finalise; the store is unchanged.
@@ -355,6 +355,7 @@ pub(super) async fn drive(
     }
     let mut fresh = None;
     if step <= Step::Migrated {
+        go_on(ctx)?;
         let s = slug.to_owned();
         let (r, s, f) = match pool(ctx, move |p| reset_and_replay(p, &id, &s, rec, st)).await {
             // The store is unchanged; this finalise can't place it.
@@ -378,6 +379,7 @@ pub(super) async fn drive(
         // The replay, or the wait before a resume, may outlast the signer's idle connection.
         ctx.signer.call(SignerRequest::Ping {}).await?;
     }
+    go_on(ctx)?;
     if step <= Step::Replayed {
         let cfg = base_config(ctx, id, &st, entry, fresh).await?;
         let issuer = cfg.realm.issuer.clone();
@@ -416,23 +418,26 @@ pub(super) async fn drive(
         redo_keys(ctx, &target).await?;
         record(ctx, id, &mut rec, &st, Step::KeysSet).await?;
     }
+    go_on(ctx)?;
     if step <= Step::KeysSet {
         let (plan, verified) = (st.anchor.clone(), rec.head_before);
         pool(ctx, move |p| anchor(p, &id, plan.as_ref(), verified)).await?;
         record(ctx, id, &mut rec, &st, Step::Anchored).await?;
     }
     bound(ctx, id, slug, &rec, &st, Step::Anchored, true).await?;
-    let (clock, slug, paths) = (Arc::clone(&ctx.clock), slug.to_owned(), ctx.paths.clone());
-    let aside = ctx.starting.aside();
-    ctx.pool
-        .run(move || {
-            let p = &paths;
-            seal(p, &*clock, &id, &slug, &rec, &st, &target)?;
-            crate::registry::rebuild_logged(p, &realms, &aside);
-            remove_rec(p, &id)?;
-            Ok((st, target))
-        })
-        .await
+    go_on(ctx)?;
+    let (clock, slug, aside) = (
+        Arc::clone(&ctx.clock),
+        slug.to_owned(),
+        ctx.starting.aside(),
+    );
+    run(ctx, move |p| {
+        seal(p, &*clock, &id, &slug, &rec, &st, &target)?;
+        crate::registry::rebuild_logged(p, &realms, &aside);
+        remove_rec(p, &id)?;
+        Ok((st, target))
+    })
+    .await
 }
 
 #[cfg(test)]

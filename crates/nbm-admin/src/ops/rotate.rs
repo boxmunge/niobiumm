@@ -37,11 +37,7 @@ pub async fn client_rotate(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> 
     let job = Job {
         paths: ctx.paths.clone(),
         clock: Arc::clone(&ctx.clock),
-        who: Requester {
-            actor: req.actor.clone(),
-            request_id: req.id.clone(),
-            system: false,
-        },
+        who: Requester::of(req),
         args: req.args.clone(),
         a,
         realm_id: held.id,

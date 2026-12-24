@@ -307,7 +307,7 @@ impl ReadGuard {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let counted = crate::open_conns::Held::new(path);
+        let counted = crate::open_conns::Held::new(path)?;
         let conn = Connection::open_with_flags(path, flags).map_err(sq(path))?;
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
@@ -401,7 +401,7 @@ pub(crate) mod tests {
     fn the_header_is_read_only_while_no_connection_on_the_store_is_open() {
         let (_d, path, _target) = setup();
         std::fs::write(sidecar(&path, "-wal"), b"").unwrap();
-        let held = crate::open_conns::Held::new(&path);
+        let held = crate::open_conns::Held::new(&path).unwrap();
         let r = refuse_wal_beside_rollback(&path);
         assert!(r.as_ref().is_err_and(crate::open_conns::is_busy), "{r:?}");
         drop(held);
@@ -413,7 +413,7 @@ pub(crate) mod tests {
         let (d, path, _target) = setup();
         let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
         let mut dest = std::fs::File::create(d.path().join("copy")).unwrap();
-        let held = crate::open_conns::Held::new(&path);
+        let held = crate::open_conns::Held::new(&path).unwrap();
         let r = crate::to_wal::copy_unless_wal(&path, &id, &mut dest);
         assert!(r.as_ref().is_err_and(crate::open_conns::is_busy), "{r:?}");
         drop(held);

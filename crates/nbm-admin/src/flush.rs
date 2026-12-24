@@ -119,7 +119,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
 }
 
 /// The realm's open intent is a `restore.finalise`.
-fn finalise_open(paths: &Paths, id: &RealmId) -> bool {
+pub(crate) fn finalise_open(paths: &Paths, id: &RealmId) -> bool {
     matches!(nbm_journal::read_intent(&paths.witness_dir(), id), Ok(Some(r)) if r.op == "restore.finalise")
 }
 

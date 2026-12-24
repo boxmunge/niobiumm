@@ -49,9 +49,17 @@ fn hold_with_frames(env: &Env, id: &str, sql: &str) -> rusqlite::Connection {
     c
 }
 
-fn recovered(r: &Restarted, id: &str, outcome: &str) {
-    let want = vec![(id.to_owned(), "restore.finalise".into(), outcome.into())];
-    assert_eq!(r.admin.recovery, want);
+/// Restarts the copy, which leaves the finalise open, then resumes it with the next call.
+async fn resumed(copy: Env, id: &str) -> (Restarted, serde_json::Value) {
+    let rs = restart(copy).await;
+    let want = vec![(
+        id.to_owned(),
+        "restore.finalise".into(),
+        "unresolved".into(),
+    )];
+    assert_eq!(rs.admin.recovery, want);
+    let v = finalise(&rs.admin, json!({"realm": "shop"})).await;
+    (rs, v)
 }
 
 #[tokio::test]
@@ -63,8 +71,8 @@ async fn resume_takes_its_own_wal_frames_on_a_store_held_open() {
         &id,
         "INSERT INTO deny_jti VALUES ('jx', 1); DELETE FROM deny_jti WHERE jti = 'jx';",
     );
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "rolled_forward");
+    let (rs, v) = resumed(copy, &id).await;
+    ok("restore.finalise", &v);
     drop(held);
     assert_same_normalised(&r.env, &rs.env, &id);
 }
@@ -78,8 +86,9 @@ async fn resume_still_ends_on_frames_of_another_store() {
         &id,
         "UPDATE meta SET data_generation = randomblob(32);",
     );
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "discarded");
+    let (rs, v) = resumed(copy, &id).await;
+    assert!(v["error"].is_object(), "{v}");
+    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
     drop(held);
 }
 

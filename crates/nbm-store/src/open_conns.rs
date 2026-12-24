@@ -39,19 +39,28 @@ fn wait(
 
 /// Kept for as long as a connection on its path may be open: taken before the connection
 /// opens and dropped after it closes. Taking it waits while another thread reads the file
-/// outside SQLite.
+/// outside SQLite, up to [`WAIT_FOR_CLOSE`].
 #[derive(Debug)]
 pub(crate) struct Held(PathBuf, ThreadId);
 
 impl Held {
-    pub(crate) fn new(path: &Path) -> Self {
+    /// # Errors
+    /// [`busy`] when another thread still reads the file outside SQLite after the wait.
+    pub(crate) fn new(path: &Path) -> Result<Self, StoreError> {
         let me = std::thread::current().id();
+        let end = Instant::now().checked_add(WAIT_FOR_CLOSE);
         let mut o = open();
         while o.get(path).and_then(|e| e.reader).is_some_and(|r| r != me) {
-            o = CHANGED.wait(o).unwrap_or_else(PoisonError::into_inner);
+            let left = end.map_or(Duration::ZERO, |e| {
+                e.saturating_duration_since(Instant::now())
+            });
+            if left.is_zero() {
+                return Err(busy(path));
+            }
+            o = wait(o, left);
         }
         o.entry(path.to_path_buf()).or_default().holders.push(me);
-        Self(path.to_path_buf(), me)
+        Ok(Self(path.to_path_buf(), me))
     }
 }
 
@@ -114,14 +123,14 @@ pub(crate) fn without_connections<T>(path: &Path, f: impl FnOnce() -> T) -> Opti
     Some(out)
 }
 
-/// The refusal of a read outside SQLite while a connection on `path` stays open (kind
-/// `WouldBlock`: read again shortly).
+/// The refusal of a read outside SQLite while a connection on `path` stays open, or of a
+/// connection while a read outside SQLite goes on (kind `WouldBlock`: read again shortly).
 pub(crate) fn busy(path: &Path) -> StoreError {
     StoreError::io(
         path,
         std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
-            "a connection on the store is open in admin, so its main file is not read outside SQLite now; it is read again on the next check",
+            "admin is reading the store, so it is not read now; it is read again on the next check",
         ),
     )
 }
@@ -150,8 +159,8 @@ mod tests {
     fn a_read_waits_for_no_connection_on_the_path() {
         let d = tempfile::tempdir().unwrap();
         let (a, b) = (d.path().join("a"), d.path().join("b"));
-        let held = Held::new(&a);
-        let second = Held::new(&a);
+        let held = Held::new(&a).unwrap();
+        let second = Held::new(&a).unwrap();
         assert!(without_connections(&a, || ()).is_none());
         assert!(without_connections(&b, || ()).is_some());
         drop(held);
@@ -175,11 +184,36 @@ mod tests {
             .unwrap()
         });
         rx.recv().unwrap();
-        let held = Held::new(&a);
+        let held = Held::new(&a).unwrap();
         let opened = Instant::now();
         let read_ended = reader.join().unwrap();
         assert!(opened > read_ended, "the connection opened during the read");
         drop(held);
+    }
+
+    #[test]
+    fn a_connection_gives_up_after_two_seconds_while_a_long_read_outside_sqlite_runs() {
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("a");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = a.clone();
+        let reader = std::thread::spawn(move || {
+            without_connections(&path, || {
+                tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(4));
+            })
+        });
+        rx.recv().unwrap();
+        let started = Instant::now();
+        let r = Held::new(&a);
+        let waited = started.elapsed();
+        assert!(r.as_ref().is_err_and(is_busy), "{r:?}");
+        assert!(
+            waited >= WAIT_FOR_CLOSE && waited < Duration::from_secs(3),
+            "{waited:?}"
+        );
+        reader.join().unwrap().unwrap();
+        Held::new(&a).unwrap();
     }
 
     #[test]
@@ -189,7 +223,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let path = a.clone();
         let holder = std::thread::spawn(move || {
-            let held = Held::new(&path);
+            let held = Held::new(&path).unwrap();
             tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(200));
             drop(held);
@@ -198,7 +232,7 @@ mod tests {
         assert!(without_connections(&a, || ()).is_some());
         holder.join().unwrap();
         // The reading thread may open a connection inside its own read.
-        assert!(without_connections(&a, || drop(Held::new(&a))).is_some());
+        assert!(without_connections(&a, || drop(Held::new(&a).unwrap())).is_some());
     }
 
     /// A store's main file is opened outside SQLite only in the files listed here (each for a

@@ -413,7 +413,7 @@ fn open_store_with(
     #[cfg(test)]
     BEFORE_CONNECT.with(|h| h.borrow_mut().take().map(|f| f(path)));
     // Taken before the connection opens and dropped after it closes, on every outcome.
-    let held = crate::open_conns::Held::new(path);
+    let held = crate::open_conns::Held::new(path)?;
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;

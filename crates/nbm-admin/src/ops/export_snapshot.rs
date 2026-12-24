@@ -261,6 +261,13 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     if job.stopping() {
         return Err(job.stopped());
     }
+    // At most two copies run at once, so exports never take every store thread.
+    let _turn = tokio::select! {
+        t = tokio::time::timeout(job.left(), ctx.exports.turn()) => {
+            t.map_err(|_| job.settling("other exports' copies did not end in time"))?
+        }
+        () = job.exports.until_stopped() => return Err(job.stopped()),
+    };
     let realm = lock(ctx, &job).await?;
     no_open_intent(&ctx.paths, &id, slug)?;
     not_taken(&staged)?;
@@ -325,12 +332,26 @@ async fn taken_commit(
     copied: super::export_copy::Copied,
     staged: &crate::export_file::Staged,
 ) -> Result<Made, NbmError> {
-    let _realm = lock(ctx, job).await?;
+    // Out of time here: the copy's share of the time says whether the disk was too slow.
+    let (bytes, since) = (copied.bytes, copied.since);
+    let slow = since.elapsed().as_millis().saturating_mul(2) >= job.deadline.as_millis();
+    let late = |e: NbmError| {
+        if !job.left().is_zero() || job.stopping() {
+            return e;
+        }
+        if slow {
+            return job.too_slow(bytes, bytes, since);
+        }
+        job.exports
+            .ran_out(job.id, bytes, job.started.elapsed(), job.deadline);
+        e
+    };
+    let _realm = lock(ctx, job).await.map_err(late)?;
     match resolve(ctx, slug) {
         Ok((id, _, false)) if id == job.id => {}
         _ => return Err(job.settling("the realm changed while its store was copied")),
     }
-    match checked(ctx, job).await? {
+    match checked(ctx, job).await.map_err(late)? {
         None => {}
         Some(Flush::Refused) => return Err(integrity(&job.slug)),
         Some(_) => return Err(job.settling("the realm changed while its store was copied")),

@@ -119,6 +119,12 @@ impl From<StoreError> for NbmError {
                 "Report this: the store stays at its previous schema; check the health warning.",
             ),
             StoreError::Witness(w) => w.into(),
+            StoreError::Io { .. } if crate::open_conns::is_busy(&e) => NbmError::new(
+                ErrorCode::RealmNotReady,
+                None,
+                msg,
+                "Retry in a few seconds: admin is reading the store for another operation.",
+            ),
             StoreError::Io { .. } | StoreError::Sqlite { .. } => NbmError::internal(
                 msg,
                 "Check the data directory permissions and disk space, then retry.",
@@ -136,6 +142,15 @@ mod tests {
     fn store_text_in_an_error_stays_on_one_line() {
         let e = StoreError::Tampered("meta.realm_id is x\nadmin: done".into());
         assert!(!e.to_string().contains('\n'));
+    }
+
+    #[test]
+    fn a_store_admin_is_reading_is_a_retryable_refusal() {
+        let busy: NbmError = crate::open_conns::busy(std::path::Path::new("/s")).into();
+        assert_eq!(busy.code, ErrorCode::RealmNotReady, "{busy:?}");
+        assert!(busy.fix.starts_with("Retry in a few seconds"), "{busy:?}");
+        let other = StoreError::io(std::path::Path::new("/s"), std::io::Error::other("x"));
+        assert_eq!(NbmError::from(other).code, ErrorCode::Internal);
     }
 
     #[test]

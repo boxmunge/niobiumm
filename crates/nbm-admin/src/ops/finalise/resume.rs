@@ -1,13 +1,13 @@
-//! Resuming an interrupted `restore.finalise`: by start-up recovery, or by the next
-//! call with the same arguments. The actor is whoever finishes it. A reply lost to
+//! Resuming an interrupted `restore.finalise` by the next call with the same arguments
+//! (admin never resumes one by itself). The actor is whoever finishes it. A reply lost to
 //! a crash stays lost: `realm.status` and the audit record carry the outcome.
 use super::seal::{check_bound, finish_recorded};
 use super::steps::{drive, reply};
-use super::{bad_intent, pool, refuse, state_of, to_value, Args, FinaliseState};
+use super::{bad_intent, go_on, pool, refuse, run, state_of, to_value, Args, FinaliseState};
 use crate::ctx::Ctx;
 use crate::ops::commit_op::Requester;
 use crate::recover::forward::{redo_keys, target_config};
-use crate::recover::{Fail, Outcome};
+use crate::recover::Fail;
 use nbm_journal::IntentRecord;
 use nbm_proto::SignerRequest;
 use nbm_store::RealmConfig;
@@ -35,32 +35,22 @@ async fn finish(
     if rec.lines.is_empty() {
         return drive(ctx, id, slug, rec, false).await;
     }
-    let (paths, slug, r) = (ctx.paths.clone(), slug.to_owned(), rec.clone());
-    let (p, s) = (paths.clone(), slug.clone());
-    ctx.pool.run(move || check_bound(&p, &id, &s, &r)).await?;
+    let (slug, r) = (slug.to_owned(), rec.clone());
+    let s = slug.clone();
+    run(ctx, move |p| check_bound(p, &id, &s, &r)).await?;
     let target = target_config(&id, &rec)?.ok_or_else(|| bad_intent("target configuration"))?;
     // A resume may find the signer's idle connection closed.
     ctx.signer.call(SignerRequest::Ping {}).await?;
     redo_keys(ctx, &target).await?;
+    go_on(ctx)?;
     let (clock, realms) = (Arc::clone(&ctx.clock), ctx.realms.all().0);
     let aside = ctx.starting.aside();
-    ctx.pool
-        .run(move || {
-            finish_recorded(&paths, &id, &slug, &rec, clock.now())?;
-            crate::registry::rebuild_logged(&paths, &realms, &aside);
-            Ok((state_of(&rec)?, target))
-        })
-        .await
-}
-
-/// Start-up recovery's first arm, finished as `system`; the reply is not built.
-/// A resume that ends the finalise instead returns `Fail::Ended` or `Tamper`.
-pub(crate) async fn resume(ctx: &Ctx, id: RealmId, rec: IntentRecord) -> Result<Outcome, Fail> {
-    let rec = finished_by(rec, Requester::system())?;
-    let entry = ctx.realms.all().0.get(&id).cloned();
-    let slug = entry.ok_or_else(|| bad_intent("realm"))?.slug.to_string();
-    finish(ctx, id, &slug, rec).await?;
-    Ok(Outcome::RolledForward)
+    run(ctx, move |p| {
+        finish_recorded(p, &id, &slug, &rec, clock.now())?;
+        crate::registry::rebuild_logged(p, &realms, &aside);
+        Ok((state_of(&rec)?, target))
+    })
+    .await
 }
 
 /// The next call on an open finalise intent: equal parsed arguments resume it, others are

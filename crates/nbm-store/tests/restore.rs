@@ -328,7 +328,7 @@ fn effects_are_idempotent() {
 #[test]
 fn integrity_check_passes_clean_store() {
     let (_d, _p, s) = seeded();
-    restore::integrity_check(&s).unwrap();
+    restore::integrity_check(&s, restore::INTEGRITY_LIMIT).unwrap();
 }
 
 #[test]
@@ -377,7 +377,7 @@ fn integrity_check_finds_damaged_page() {
     f.sync_all().unwrap();
     drop(f);
     let s = open_store(&path, &realm(), OpenMode::Admin).unwrap();
-    match restore::integrity_check(&s) {
+    match restore::integrity_check(&s, restore::INTEGRITY_LIMIT) {
         Err(StoreError::Tampered(m)) => assert!(m.starts_with("integrity_check: "), "{m}"),
         other => panic!("expected Tampered, got {other:?}"),
     }

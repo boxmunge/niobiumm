@@ -414,3 +414,33 @@ fn an_unflushed_refusal_names_free_space_when_flushing_is_stopped_for_it() {
     let plain = unflushed_refusal("shop", false);
     assert!(!plain.fix.contains("Free space"), "{}", plain.fix);
 }
+
+#[test]
+fn an_integrity_check_out_of_time_blames_the_disk_not_the_store() {
+    let r = root(true);
+    let c = rusqlite::Connection::open(r.paths.store(&r.id)).unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    for n in 0..3000u32 {
+        tx.execute(
+            "INSERT INTO users VALUES (?1, ?2, ?3, 'active', 0, 1, 1)",
+            rusqlite::params![
+                format!("fat{n:023}"),
+                (u128::from(n) | (1 << 120)).to_be_bytes().to_vec(),
+                "n".repeat(1200)
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(c);
+    let e = store_read(&r.paths, &r.id, "shop", false, Duration::from_nanos(1)).unwrap_err();
+    assert_eq!(e.code, ErrorCode::ExportTooSlow, "{e:?}");
+    assert_eq!(e.field.as_deref(), Some("/args/realm"));
+    assert!(e.message.contains("bytes"), "{}", e.message);
+    assert!(
+        e.message.contains("does not mean the store is damaged"),
+        "{}",
+        e.message
+    );
+    store_meta(&r.paths, &r.id, "shop").unwrap();
+}

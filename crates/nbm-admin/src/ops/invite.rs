@@ -70,11 +70,7 @@ pub async fn invite_create(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> 
     let roles = a.roles.unwrap_or_default();
     let realm_admin = a.realm_admin.unwrap_or(false);
     let held = hold(ctx, &a.realm).await?;
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     let (paths, clock, id) = (ctx.paths.clone(), ctx.clock.clone(), held.id);
     let out = ctx
         .pool

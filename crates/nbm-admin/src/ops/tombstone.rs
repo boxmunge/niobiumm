@@ -39,11 +39,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     }
     let held = hold_config_retiring(ctx, &a.realm).await?;
     let (id, paths) = (held.id, ctx.paths.clone());
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     let now = ctx.clock.now();
     let (p, args) = (paths.clone(), req.args.clone());
     let intent = ctx

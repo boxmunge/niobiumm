@@ -22,9 +22,9 @@
 //! - `realm.create` without lines is decided by its commit point, `realm.created` in the
 //!   instance journal. Present: the realm journal's first commit is run from the recorded
 //!   target. Absent: `realm.drop`, then the configuration, store and witness files go.
-//! - `restore.finalise` is resumed, with or without lines (`ops::finalise::resume`), and
-//!   finished as `system`; one that ends the finalise instead (its intent removed) is
-//!   `Discarded`, or `Refused` when the journal was changed under it.
+//! - `restore.finalise` is left open, with or without lines: its checks read the whole
+//!   store, so it waits for its next call (`ops::finalise::resume`), which resumes it, and
+//!   the realm stays `awaiting_finalise` meanwhile. It is parked ([`Parked`]) as `Unresolved`.
 //! - `realm.tombstone` is decided by the tombstone in the instance journal. Present: the
 //!   clean-up and `realm.drop` are repeated. Absent: the intent is dropped. The intent goes
 //!   only after `realm.drop` succeeds, so a failed drop is retried at the next start.
@@ -268,6 +268,7 @@ pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> 
             return Some((op, Outcome::Refused(e)));
         }
         Err(Fail::Parked(e)) => {
+            ctx.parked.park(id, e.clone());
             eprintln!(
                 "admin: the interrupted {op} of {id} waits until it is called again: {} ({})",
                 e.message, e.fix
@@ -317,7 +318,7 @@ async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, 
     let live = realms.contains_key(&id);
     let done = match (op.as_str(), rec.lines.is_empty()) {
         // Never `roll_forward` (its rollback guard) or `discard` (its keep_only).
-        ("restore.finalise", _) if live => crate::ops::finalise::resume(ctx, id, rec).await,
+        ("restore.finalise", _) if live => Err(Fail::Parked(finalise_waits())),
         ("realm.tombstone", _) => lifecycle::tombstone(ctx, id, tombstoned).await,
         ("realm.create", true) => lifecycle::create(ctx, id, rec, live).await,
         (_, false) if live => forward::roll_forward(ctx, id, rec).await,
@@ -331,6 +332,16 @@ async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, 
         ))),
     };
     Some((op, done))
+}
+
+/// Why an interrupted `restore.finalise` is not finished by admin itself.
+fn finalise_waits() -> NbmError {
+    NbmError::new(
+        ErrorCode::Conflict,
+        Some("/args/realm".into()),
+        "It is a restore.finalise, which resumes only when it is called again.",
+        "Run restore.finalise again with the same arguments; it resumes where it stopped.",
+    )
 }
 
 /// Logs the evidence and, for a live realm, takes it to `awaiting_finalise`.

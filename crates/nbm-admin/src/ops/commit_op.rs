@@ -32,6 +32,15 @@ impl Requester {
         }
     }
 
+    /// The socket client that sent `req`.
+    pub(crate) fn of(req: &crate::envelope::Request) -> Self {
+        Self {
+            actor: req.actor.clone(),
+            request_id: req.id.clone(),
+            system: false,
+        }
+    }
+
     pub(crate) fn journal_actor(&self) -> Actor<'_> {
         if self.system {
             Actor::System

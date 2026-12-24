@@ -4,9 +4,9 @@
 //! Each realm is flushed on its own, under its own lock and its own time budget, so a realm
 //! that is slow, not ready or failing never keeps the others from being flushed. A realm
 //! whose flush doesn't finish keeps its `witness/<realm_id>.unflushed` record: only a flush
-//! that empties the outbox clears it.
+//! that empties the outbox clears it. A realm with an open `restore.finalise` is left alone.
 use crate::ctx::Ctx;
-use crate::flush::{flush_realm, log_flush, Flush};
+use crate::flush::{finalise_open, flush_realm, log_flush, Flush};
 use crate::state::RealmState;
 use nbm_types::RealmId;
 use std::time::Duration;
@@ -36,6 +36,12 @@ pub async fn shutdown_flush(
         if instance_too_new {
             // Every realm is `journal_too_new` (contract §9.1): none is ready to flush.
             log_flush(id, Ok(Flush::NotReady(RealmState::JournalTooNew)));
+            continue;
+        }
+        // An open finalise owns the store until it seals, and nothing is staged for it.
+        let p = ctx.paths.clone();
+        if ctx.pool.run(move || finalise_open(&p, &id)).await {
+            eprintln!("admin: the final flush leaves {id} alone: its restore.finalise is open");
             continue;
         }
         let budget = per_realm.min(total.saturating_sub(started.elapsed()));

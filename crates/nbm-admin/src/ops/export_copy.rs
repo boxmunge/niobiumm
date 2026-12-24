@@ -28,9 +28,9 @@ pub(super) struct Copied {
     copy: SnapshotCopy,
     content: [u8; 32],
     sha256: [u8; 32],
-    bytes: u64,
+    pub bytes: u64,
     /// When the copy began.
-    since: Instant,
+    pub since: Instant,
 }
 
 /// A published copy.
@@ -238,9 +238,9 @@ fn ctx_of<'a>(j: &'a Job, witness_dir: &'a Path, journal: &'a mut JournalFile) -
 /// for a store that was put back: one that still carries the witness's generation reads
 /// as awaiting finalise for another reason (a journal head the witness never recorded, a
 /// store that could not be read), and a copy of it is refused rather than left unattested.
-/// A store past the cap is refused before anything converts it; the realm's lock goes once
-/// the copy's store is fixed.
-pub(super) fn awaiting_copy(j: &Job, realm: Guard, staged: &Staged) -> Result<Made, NbmError> {
+/// A store past the cap is refused before anything converts it. The realm's lock is held
+/// throughout, so a finalise or another export of the realm waits for the copy.
+pub(super) fn awaiting_copy(j: &Job, _realm: Guard, staged: &Staged) -> Result<Made, NbmError> {
     pause_steps(j);
     let since = Instant::now();
     let path = j.paths.store(&j.id);
@@ -263,11 +263,7 @@ pub(super) fn awaiting_copy(j: &Job, realm: Guard, staged: &Staged) -> Result<Ma
     if let Ok(gen) = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation)) {
         refuse_witnessed(j, witness, gen)?;
     }
-    let copy = {
-        let mut held = Some(realm);
-        let mut let_go = || drop(held.take());
-        copy_store(j, &store, None, &mut let_go, since)?
-    };
+    let copy = copy_store(j, &store, None, &mut || {}, since)?;
     drop(store);
     let (sha256, bytes) = hash(j, &staged.tmp, copy.bytes, since)?;
     publish(staged)?;

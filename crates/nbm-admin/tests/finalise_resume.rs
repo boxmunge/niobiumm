@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
-//! Resuming an interrupted `restore.finalise` : start-up
-//! recovery finishes it as `system`, the next call with the same arguments finishes what
-//! start-up couldn't, and a store put back under the open intent is never sealed.
+//! Resuming an interrupted `restore.finalise`: start-up leaves it open (the realm awaiting
+//! finalise) and the next call with the same arguments finishes it, and a store put back
+//! under the open intent is never sealed.
 mod common;
 use common::apply::*;
 use common::crash::{arm, assert_same_normalised, disarm, restart, Restarted, SERIAL};
@@ -53,9 +53,37 @@ async fn crash_with(r: &Restored, point: &'static str, args: Value) -> Env {
     copy
 }
 
-fn recovered(r: &Restarted, id: &str, outcome: &str) {
-    let want = vec![(id.to_owned(), "restore.finalise".into(), outcome.into())];
-    assert_eq!(r.admin.recovery, want);
+/// Restarts the crashed copy: start-up leaves the finalise open, the realm reads awaiting
+/// finalise, and the next call with `args` resumes it. Returns the copy and that answer.
+async fn resumed_with(copy: Env, id: &str, args: Value) -> (Restarted, Value) {
+    let rs = restart(copy).await;
+    let want = vec![(
+        id.to_owned(),
+        "restore.finalise".into(),
+        "unresolved".into(),
+    )];
+    assert_eq!(rs.admin.recovery, want);
+    let s = rs
+        .admin
+        .call("realm.status", json!({"realm": "shop"}))
+        .await;
+    assert_eq!(s["result"]["state"], "awaiting_finalise", "{s}");
+    let v = finalise(&rs.admin, args).await;
+    (rs, v)
+}
+
+async fn resumed(copy: Env, id: &str) -> Restarted {
+    let (rs, v) = resumed_with(copy, id, json!({"realm": "shop"})).await;
+    ok("restore.finalise", &v);
+    rs
+}
+
+/// [`resumed_with`] for a resume that ends the finalise: refused, its intent gone.
+async fn ended(copy: Env, id: &str, args: Value) -> (Restarted, Value) {
+    let (rs, v) = resumed_with(copy, id, args).await;
+    assert!(v["error"].is_object(), "{v}");
+    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    (rs, v)
 }
 
 /// The `restore.finalised` audit record: `(actor_kind, details)`.
@@ -97,17 +125,16 @@ async fn resume_after_replayed_keeps_counts() {
     let _g = SERIAL.lock().await;
     let (_l, r, id, _) = setup().await;
     let copy = crash_at(&r, "finalise.replayed").await;
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "rolled_forward");
+    let rs = resumed(copy, &id).await;
     assert_same_normalised(&r.env, &rs.env, &id);
     let (live_actor, live) = audit(&r.env, &id);
     let (actor, got) = audit(&rs.env, &id);
     assert_eq!(got, live);
     assert_eq!(got["users_disabled_by_replay"], 1, "{got}");
-    // Recovery finished it, so the actor is `system`.
+    // A call finished it, so the actor is the socket's.
     assert_eq!(
         (live_actor.as_str(), actor.as_str()),
-        ("admin_socket", "system")
+        ("admin_socket", "admin_socket")
     );
 }
 
@@ -130,8 +157,7 @@ async fn resume_across_replayed_window_never_recounts() {
             rec.step = "migrated".into();
             write_intent(&w, &rid(&id), &rec).unwrap();
         }
-        let rs = restart(copy).await;
-        recovered(&rs, &id, "rolled_forward");
+        let rs = resumed(copy, &id).await;
         let (live, got) = (audit(&r.env, &id).1, audit(&rs.env, &id).1);
         assert_eq!(got, live, "put back: {put_back}");
         assert_eq!(got["users_disabled_by_replay"], 1, "{got}");
@@ -149,8 +175,7 @@ async fn resume_after_keys_made_uses_recorded_kids() {
         .kids;
     kids.sort();
     assert_eq!(kids.len(), 2);
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "rolled_forward");
+    let rs = resumed(copy, &id).await;
     let cfg: Value =
         serde_json::from_slice(&std::fs::read(rs.env.lib(&format!("config/{id}.json"))).unwrap())
             .unwrap();
@@ -172,8 +197,7 @@ async fn resume_mid_seal_commit_never_doubles_lines() {
     for point in COMMIT_POINTS {
         let (_l, r, id, _) = setup().await;
         let copy = crash_at(&r, point).await;
-        let rs = restart(copy).await;
-        recovered(&rs, &id, "rolled_forward");
+        let rs = resumed(copy, &id).await;
         assert_eq!(events(&rs.env, &id, "restore.finalised"), 1, "{point}");
         assert_eq!(events(&rs.env, &id, "realm.applied"), 2, "{point}");
         assert_same_normalised(&r.env, &rs.env, &id);
@@ -185,8 +209,7 @@ async fn resume_after_sealed_writes_generation() {
     let _g = SERIAL.lock().await;
     let (_l, r, id, _) = setup().await;
     let copy = crash_at(&r, "finalise.sealed").await;
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "rolled_forward");
+    let rs = resumed(copy, &id).await;
     let s = ok(
         "realm.status",
         &rs.admin
@@ -198,18 +221,17 @@ async fn resume_after_sealed_writes_generation() {
     assert_same_normalised(&r.env, &rs.env, &id);
 }
 
-/// A store put back, with a real crash: past `replayed`, the snapshot is put back; recovery refuses to seal
-/// it and removes the intent; a fresh finalise then starts from the checks.
+/// A store put back, with a real crash: past `replayed`, the snapshot is put back; the
+/// resuming call refuses to seal it and removes the intent; a fresh finalise then starts
+/// from the checks.
 #[tokio::test]
-async fn store_put_back_under_open_intent_is_discarded_at_recovery() {
+async fn store_put_back_under_open_intent_is_ended_by_the_next_call() {
     let _g = SERIAL.lock().await;
     let (_l, r, id, snap) = setup().await;
     let copy = crash_at(&r, "finalise.keys_set").await;
     std::fs::copy(&snap, copy.store_path(&id)).unwrap();
     let _ = std::fs::remove_file(copy.store_path(&id).with_extension("sqlite-wal"));
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "discarded");
-    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    let (rs, _) = ended(copy, &id, json!({"realm": "shop"})).await;
     let res = ok(
         "restore.finalise",
         &finalise(&rs.admin, json!({"realm": "shop"})).await,
@@ -223,7 +245,7 @@ async fn store_put_back_under_open_intent_is_discarded_at_recovery() {
 }
 
 /// A store put back before any append: crashed with the seal's lines only in the intent, the snapshot put
-/// back; recovery ends the finalise without writing a seal line.
+/// back; the resuming call ends the finalise without writing a seal line.
 #[tokio::test]
 async fn seal_intent_over_put_back_store_appends_nothing() {
     let _g = SERIAL.lock().await;
@@ -231,15 +253,13 @@ async fn seal_intent_over_put_back_store_appends_nothing() {
     let copy = crash_at(&r, COMMIT_POINTS[0]).await;
     std::fs::copy(&snap, copy.store_path(&id)).unwrap();
     let _ = std::fs::remove_file(copy.store_path(&id).with_extension("sqlite-wal"));
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "discarded");
-    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    let (rs, _) = ended(copy, &id, json!({"realm": "shop"})).await;
     assert_eq!(events(&rs.env, &id, "restore.finalised"), 0);
     assert_eq!(events(&rs.env, &id, "realm.applied"), 1);
 }
 
 /// A journal rewritten under an open intent (a valid chain that drops the
-/// revocation) is never replayed and re-witnessed: recovery ends the finalise.
+/// revocation) is never replayed and re-witnessed: the resuming call ends the finalise.
 #[tokio::test]
 async fn journal_rewritten_under_open_intent_is_refused() {
     let _g = SERIAL.lock().await;
@@ -253,9 +273,7 @@ async fn journal_rewritten_under_open_intent_is_refused() {
         .collect();
     assert!(kept.len() < text.len(), "no revocation to drop");
     std::fs::write(copy.journal_path(&id), kept).unwrap();
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "refused");
-    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    let (rs, _) = ended(copy, &id, json!({"realm": "shop"})).await;
     let s = rs
         .admin
         .call("realm.status", json!({"realm": "shop"}))
@@ -276,8 +294,7 @@ async fn put_back_v1_snapshot_after_migrated_is_migrated_again() {
     let copy = crash_at(&r, "finalise.migrated").await;
     std::fs::copy(&snap, copy.store_path(&id)).unwrap();
     let _ = std::fs::remove_file(copy.store_path(&id).with_extension("sqlite-wal"));
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "rolled_forward");
+    let rs = resumed(copy, &id).await;
     let s = rs
         .admin
         .call("realm.status", json!({"realm": "shop"}))
@@ -311,7 +328,7 @@ async fn call(ctx: &Ctx, op: &str, args: Value) -> Value {
     dispatch(ctx, req).await
 }
 
-/// Crashed at `keys_listed`, then start-up recovery with the signer down.
+/// Crashed at `keys_listed`, then start-up recovery, which leaves the finalise open.
 async fn unresolved_at_keys_listed() -> (Live, Restored, String, Env, Ctx) {
     let (l, r, id, _) = setup().await;
     let copy = crash_at(&r, "finalise.keys_listed").await;
@@ -381,8 +398,8 @@ async fn call_with_other_args_conflicts() {
     assert!(copy.lib(&format!("witness/{id}.intent")).exists());
 }
 
-/// A failed migration on the resume path: crashed at `intent` over an older-schema snapshot, recovery's
-/// migration fails. It ends `discarded`, the intent is gone and the store is as it was.
+/// A failed migration on the resume path: crashed at `intent` over an older-schema snapshot,
+/// the resuming call's migration fails. The finalise ends, its intent gone, the store as it was.
 #[tokio::test]
 async fn resumed_migration_failure_ends_discarded_with_the_store_unchanged() {
     let _g = SERIAL.lock().await;
@@ -395,10 +412,9 @@ async fn resumed_migration_failure_ends_discarded_with_the_store_unchanged() {
     let store = copy.store_path(&id);
     let before = StoreSnapshot::take(&store);
     std::env::set_var("NBM_TEST_FAIL_MIGRATION", "1");
-    let rs = restart(copy).await;
+    let (rs, v) = ended(copy, &id, json!({"realm": "shop"})).await;
     std::env::remove_var("NBM_TEST_FAIL_MIGRATION");
-    recovered(&rs, &id, "discarded");
-    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    assert_eq!(v["error"]["code"], "realm_not_ready", "{v}");
     assert_eq!(StoreSnapshot::take(&store), before);
     let version: i64 = rusqlite::Connection::open(&store)
         .unwrap()
@@ -415,7 +431,7 @@ async fn resumed_migration_failure_ends_discarded_with_the_store_unchanged() {
 }
 
 /// A rebuilt box's finalise crashes after its seal's journal
-/// appends, then the backup is put back. Recovery refuses the seal, so the abandoned
+/// appends, then the backup is put back. The resuming call refuses the seal, so the abandoned
 /// skeleton `realm.applied` stays in the journal. It is marked, so the next
 /// finalise rebuilds the skeleton again and reports `requires_apply`.
 #[tokio::test]
@@ -432,8 +448,7 @@ async fn abandoned_skeleton_seal_is_what_the_next_finalise_reads() {
         .unwrap();
     std::fs::copy(&snap, copy.store_path(&id)).unwrap();
     let _ = std::fs::remove_file(copy.store_path(&id).with_extension("sqlite-wal"));
-    let rs = restart(copy).await;
-    recovered(&rs, &id, "discarded");
+    let (rs, _) = ended(copy, &id, args.clone()).await;
     assert_eq!(events(&rs.env, &id, "realm.applied"), 1, "abandoned, kept");
     let res = ok("restore.finalise", &finalise(&rs.admin, args).await);
     // The abandoned skeleton is marked, so it reads as no configuration: `requires_apply`
@@ -444,5 +459,125 @@ async fn abandoned_skeleton_seal_is_what_the_next_finalise_reads() {
         "{res}"
     );
     assert_eq!(res["secrets_invalidated"], 0, "{res}");
+    common::crash::assert_consistent(&rs.env, &id);
+}
+
+/// Start-up leaves an open finalise for its next call: admin serves at once, health says the
+/// finalise waits for its call, the realm reads awaiting finalise, and the call finishes it.
+#[tokio::test]
+async fn start_up_leaves_an_open_finalise_for_its_next_call() {
+    let _g = SERIAL.lock().await;
+    let (_l, r, id, _) = setup().await;
+    let copy = crash_at(&r, "finalise.migrated").await;
+    let rs = restart(copy).await;
+    let rec = read_intent(&rs.env.lib("witness"), &rid(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.step, "migrated", "start-up did not resume it");
+    let h = ok("health", &rs.admin.call("health", json!({})).await);
+    let open = h["realms"][0]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "intent_open")
+        .cloned()
+        .unwrap_or_else(|| panic!("{h}"));
+    assert!(
+        open["message"].as_str().unwrap().contains("called again"),
+        "{open}"
+    );
+    let s = ok(
+        "realm.status",
+        &rs.admin
+            .call("realm.status", json!({"realm": "shop"}))
+            .await,
+    );
+    assert_eq!(s["state"], "awaiting_finalise", "{s}");
+    ok(
+        "restore.finalise",
+        &finalise(&rs.admin, json!({"realm": "shop"})).await,
+    );
+    let s = ok(
+        "realm.status",
+        &rs.admin
+            .call("realm.status", json!({"realm": "shop"}))
+            .await,
+    );
+    assert_eq!(s["state"], "ready", "{s}");
+    assert_same_normalised(&r.env, &rs.env, &id);
+}
+
+/// A stop while a finalise runs: admin ends at once and cleanly (no false missed flush),
+/// charges nothing, and the finalise stops between steps with its intent kept; the realm
+/// reads awaiting finalise until the next call finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_during_a_finalise_ends_admin_cleanly_and_keeps_its_intent() {
+    use common::run_dir::{ends_file, note, wait_started};
+    let _g = SERIAL.lock().await;
+    let (_l, r, id, _) = setup().await;
+    let env = Env::new();
+    common::crash::copy_root(&r.env, &env);
+    let _signer = env.start_signer().await;
+    let server = nbm_admin::Server::bind(nbm_admin::AdminConfig::new(env.root.clone(), env.uid))
+        .await
+        .unwrap();
+    let admin = common::Admin {
+        sock: env.root.join("run/niobiumm/admin/admin.sock"),
+        ctx: server.ctx(),
+        recovery: Vec::new(),
+    };
+    wait_started(&admin.ctx).await;
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(server.serve_until(async {
+        let _ = stopped.await;
+    }));
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&reached);
+    nbm_journal::fault::set_observer(Some(Box::new(move |name| {
+        if name == "finalise.migrated" && !flag.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    })));
+    let mut conn = admin.connect().await;
+    conn.send(&common::req("restore.finalise", json!({"realm": "shop"})))
+        .await;
+    let until = std::time::Instant::now() + Duration::from_secs(30);
+    while !reached.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < until,
+            "the finalise never migrated"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    stop.send(()).unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(10), serving)
+        .await
+        .expect("admin ended within its stop time")
+        .unwrap();
+    served.unwrap();
+    let v = conn.recv().await;
+    disarm();
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("stopping"),
+        "{v}"
+    );
+    let rec = read_intent(&env.lib("witness"), &rid(&id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.step, "migrated");
+    assert!(
+        !note(&env).exists() && !ends_file(&env).exists(),
+        "a stop charges nothing"
+    );
+    let copy = Env::new();
+    common::crash::copy_root(&env, &copy);
+    let rs = resumed(copy, &id).await;
+    let s = ok(
+        "realm.status",
+        &rs.admin
+            .call("realm.status", json!({"realm": "shop"}))
+            .await,
+    );
+    assert_eq!(s["state"], "ready", "{s}");
     common::crash::assert_consistent(&rs.env, &id);
 }

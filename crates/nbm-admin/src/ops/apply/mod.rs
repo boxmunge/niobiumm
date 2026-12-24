@@ -78,11 +78,7 @@ pub async fn realm_apply(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
         ));
     }
     let a: ApplyArgs = parse_args(&req.args)?;
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     let _config = ctx.config_lock.lock().await;
     let (realms, too_new) = ctx.realms.all();
     if too_new {

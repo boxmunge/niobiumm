@@ -217,16 +217,7 @@ pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
     let checked = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         verify(&conn, &realm_id.to_string(), &[])?;
-        let rows: Vec<String> = conn
-            .prepare("PRAGMA integrity_check(1)")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-            .map_err(err)?;
-        if !matches!(rows.as_slice(), [only] if only == "ok") {
-            return Err(StoreError::Tampered(format!(
-                "integrity_check: {}",
-                rows.into_iter().next().unwrap_or_default()
-            )));
-        }
+        crate::restore::check_integrity(&conn, crate::restore::INTEGRITY_LIMIT)?;
         let mode: String = conn
             .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .map_err(err)?;

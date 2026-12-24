@@ -40,11 +40,7 @@ impl MemberOp {
         Self {
             paths: ctx.paths.clone(),
             clock: Arc::clone(&ctx.clock),
-            who: Requester {
-                actor: req.actor.clone(),
-                request_id: req.id.clone(),
-                system: false,
-            },
+            who: Requester::of(req),
             args: req.args.clone(),
             realm_id,
             user,

@@ -37,11 +37,7 @@ pub async fn realm_prune(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     let job = Job {
         paths: ctx.paths.clone(),
         clock: Arc::clone(&ctx.clock),
-        who: Requester {
-            actor: req.actor.clone(),
-            request_id: req.id.clone(),
-            system: false,
-        },
+        who: Requester::of(req),
         args: req.args.clone(),
         named: a.roles,
         realm_id: held.id,

@@ -3,26 +3,41 @@
 use crate::error::StoreError;
 use crate::meta;
 use crate::open::Store;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
     StoreError::sqlite(tx, e)
 }
 
-/// Runs `PRAGMA integrity_check`.
+/// How long one `PRAGMA integrity_check` may run: it reads the whole store, so it gets far
+/// more than the statement limit (a store at the 4 GiB cap needs about 7 MB/s).
+pub const INTEGRITY_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Runs `PRAGMA integrity_check` on `store`, allowed `limit` (see [`check_integrity`]).
+///
+/// # Errors
+/// As [`check_integrity`].
+pub fn integrity_check(store: &Store, limit: std::time::Duration) -> Result<(), StoreError> {
+    check_integrity(store.conn(), limit)
+}
+
+/// Runs `PRAGMA integrity_check(1)` with a statement limit of `limit`.
 ///
 /// # Errors
 /// `Tampered("integrity_check: <first message>")` unless the single row `ok` comes back, or
-/// SQLite reports corruption while running it; `Sqlite` on other failures.
-pub fn integrity_check(store: &Store) -> Result<(), StoreError> {
-    let conn = store.conn();
+/// SQLite reports corruption while running it; `Sqlite` on other failures, an interrupted
+/// statement (out of time, or stopped) included.
+pub(crate) fn check_integrity(
+    conn: &Connection,
+    limit: std::time::Duration,
+) -> Result<(), StoreError> {
     let tampered = |m: String| StoreError::Tampered(format!("integrity_check: {m}"));
     let run = || -> rusqlite::Result<Vec<String>> {
-        let mut stmt = conn.prepare("PRAGMA integrity_check")?;
+        let mut stmt = conn.prepare("PRAGMA integrity_check(1)")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         rows.collect()
     };
-    match run() {
+    match crate::admin_conn::long_statements(limit, run) {
         Ok(rows) if matches!(rows.as_slice(), [only] if only == "ok") => Ok(()),
         Ok(rows) => Err(tampered(rows.into_iter().next().unwrap_or_default())),
         Err(rusqlite::Error::SqliteFailure(f, m))

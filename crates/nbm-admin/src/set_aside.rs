@@ -182,7 +182,10 @@ pub(crate) fn intent_refusal(slug: &str, step: &str, op: &str) -> NbmError {
         ErrorCode::Conflict,
         Some("/args/realm".into()),
         format!("Realm {slug} is set aside ({}) with an unfinished {op}, which is not retried while the realm is set aside.", why(step)),
-        format!("Run realm.retry_start_up and restart admin: the next start's recovery finishes the {op}. Or tombstone the realm."),
+        match op {
+            "restore.finalise" => "Run realm.retry_start_up and restart admin, then run restore.finalise again with the same arguments: it resumes where it stopped. Or tombstone the realm.".to_owned(),
+            _ => format!("Run realm.retry_start_up and restart admin: the next start's recovery finishes the {op}. Or tombstone the realm."),
+        },
     )
 }
 

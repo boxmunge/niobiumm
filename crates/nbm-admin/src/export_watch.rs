@@ -12,6 +12,9 @@ use std::time::Duration;
 /// How long a stop waits for running exports to end before the final flush.
 pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
+/// How many exports may copy at once, each on one store thread.
+const COPIES: usize = 2;
+
 /// A realm's last export that ran out of time or used more than half of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Slow {
@@ -27,6 +30,7 @@ pub struct Exports {
     stopping: Arc<tokio::sync::watch::Sender<bool>>,
     running: Arc<AtomicUsize>,
     slow: Arc<Mutex<BTreeMap<RealmId, Slow>>>,
+    turns: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for Exports {
@@ -35,6 +39,7 @@ impl Default for Exports {
             stopping: Arc::new(tokio::sync::watch::Sender::new(false)),
             running: Arc::default(),
             slow: Arc::default(),
+            turns: Arc::new(tokio::sync::Semaphore::new(COPIES)),
         }
     }
 }
@@ -73,6 +78,14 @@ impl Exports {
         let mut rx = self.stopping.subscribe();
         // The sender lives as long as `self`, so the wait ends only with a stop.
         let _ = rx.wait_for(|s| *s).await;
+    }
+
+    /// Waits for one of the [`COPIES`] turns; the export holds it until it ends.
+    pub async fn turn(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let Ok(t) = Arc::clone(&self.turns).acquire_owned().await else {
+            std::panic::resume_unwind(Box::new("export semaphore closed"));
+        };
+        t
     }
 
     #[must_use]
@@ -160,6 +173,17 @@ mod tests {
 
     fn id() -> RealmId {
         RealmId::parse("rlm_01jf0000000000000000000000").unwrap()
+    }
+
+    #[tokio::test]
+    async fn at_most_two_exports_copy_at_once() {
+        let e = Exports::default();
+        let (first, _second) = (e.turn().await, e.turn().await);
+        let third = tokio::time::timeout(Duration::from_millis(50), e.turn()).await;
+        assert!(third.is_err(), "a third copy got a turn");
+        drop(first);
+        let fourth = tokio::time::timeout(Duration::from_secs(5), e.turn()).await;
+        drop(fourth.unwrap());
     }
 
     #[test]

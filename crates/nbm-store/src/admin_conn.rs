@@ -20,9 +20,11 @@ use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::Connection;
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::thread::LocalKey;
 use std::time::{Duration, Instant};
 
 /// The largest value, in bytes, `admin` reads from a store.
@@ -37,29 +39,67 @@ const CHECK_EVERY: i32 = 10_000;
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 
+/// Asked by admin's store work whether admin is stopping (see [`stoppable`]).
+pub type StopAsked = Arc<dyn Fn() -> bool + Send + Sync>;
+
 thread_local! {
     /// When the call running on this thread must end (`u64::MAX`: no budget).
-    static CALL_END: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    static CALL_END: Cell<u64> = const { Cell::new(u64::MAX) };
+    /// Whether the call running on this thread is to stop now.
+    static STOP: Cell<Option<StopAsked>> = const { Cell::new(None) };
+    /// The statement limit this thread's statements get instead of their connection's.
+    static SPAN: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Runs `f` with `key` set to `value`, and puts the earlier value back however `f` ends.
+fn scoped<V: 'static, T>(key: &'static LocalKey<Cell<V>>, value: V, f: impl FnOnce() -> T) -> T {
+    struct Back<V: 'static>(&'static LocalKey<Cell<V>>, Option<V>);
+    impl<V> Drop for Back<V> {
+        fn drop(&mut self) {
+            if let Some(v) = self.1.take() {
+                self.0.with(|c| c.set(v));
+            }
+        }
+    }
+    let _back = Back(key, Some(key.with(|c| c.replace(value))));
+    f()
 }
 
 /// Runs `f` with a budget of `limit` for all of admin's store work on this thread: a
 /// statement, lock wait or stepped copy still running past it is stopped, and the store
 /// call fails as if its statement had run too long. Nested budgets keep the earlier end.
 pub fn within<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
-    struct Restore(u64);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            CALL_END.with(|c| c.set(self.0));
-        }
-    }
     let end = now_ms().saturating_add(limit_ms(limit));
-    let _restore = Restore(CALL_END.with(|c| c.replace(c.get().min(end))));
-    f()
+    scoped(&CALL_END, CALL_END.with(Cell::get).min(end), f)
 }
 
-/// The budget of the call running on this thread (see [`within`]) has run out.
+/// Runs `f` so that its statements, lock waits and stepped copies also stop once `stop`
+/// answers `true`, as when its budget runs out.
+pub fn stoppable<T>(stop: StopAsked, f: impl FnOnce() -> T) -> T {
+    scoped(&STOP, Some(stop), f)
+}
+
+/// Runs `f` with every statement it starts allowed `limit` instead of its connection's
+/// statement limit (a call budget and a stop still end it).
+pub fn long_statements<T>(limit: Duration, f: impl FnOnce() -> T) -> T {
+    scoped(&SPAN, Some(limit_ms(limit)), f)
+}
+
+/// The call running on this thread is to stop ([`stoppable`]).
+#[must_use]
+pub fn stop_asked() -> bool {
+    STOP.with(|c| {
+        let stop = c.take();
+        let asked = stop.as_ref().is_some_and(|f| f());
+        c.set(stop);
+        asked
+    })
+}
+
+/// The budget of the call running on this thread (see [`within`]) has run out, or the call
+/// is to stop.
 pub(crate) fn call_over() -> bool {
-    now_ms() > CALL_END.with(std::cell::Cell::get)
+    now_ms() > CALL_END.with(Cell::get) || stop_asked()
 }
 
 fn now_ms() -> u64 {
@@ -108,6 +148,7 @@ fn bound_statements(conn: &mut Connection, limit: Duration) -> rusqlite::Result<
         TraceEventCodes::SQLITE_TRACE_STMT,
         Some(move |e: TraceEvent<'_>| {
             if let TraceEvent::Stmt(..) = e {
+                let span = SPAN.with(Cell::get).unwrap_or(span);
                 set.store(now_ms().saturating_add(span), Ordering::Relaxed);
             }
         }),
@@ -189,6 +230,44 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(10));
         assert!(!call_over());
         c.query_row(slow, [], |r| r.get::<_, i64>(0)).unwrap();
+    }
+
+    const ENDLESS: &str = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n) \
+                           SELECT count(*) FROM n";
+
+    #[test]
+    fn a_stop_ends_a_running_statement_and_only_inside_its_scope() {
+        let c = configured(ADMIN_STATEMENT_LIMIT);
+        let started = Instant::now();
+        let stop: StopAsked = Arc::new(move || started.elapsed() > Duration::from_millis(200));
+        let r = stoppable(stop, || c.query_row(ENDLESS, [], |r| r.get::<_, i64>(0)));
+        assert_eq!(
+            r.unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::OperationInterrupted)
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!stop_asked());
+    }
+
+    #[test]
+    fn long_statements_run_past_the_connections_limit() {
+        let c = configured(Duration::from_millis(100));
+        let slow = "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n LIMIT 3000000) \
+                    SELECT count(x) FROM n";
+        let started = Instant::now();
+        let n: i64 = long_statements(Duration::from_secs(60), || {
+            c.query_row(slow, [], |r| r.get(0))
+        })
+        .unwrap();
+        assert_eq!(n, 3_000_000);
+        assert!(
+            started.elapsed() > Duration::from_millis(100),
+            "too fast to tell"
+        );
+        let short = long_statements(Duration::from_millis(1), || {
+            c.query_row(ENDLESS, [], |r| r.get::<_, i64>(0))
+        });
+        assert!(short.is_err());
     }
 
     #[test]

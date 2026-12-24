@@ -112,11 +112,7 @@ pub(crate) fn scheduled(current: &RealmConfig, fresh: Vec<PublicJwk>, now: u64) 
 pub async fn keys_rotate(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     let a: Args = parse_args(&req.args)?;
     let held = hold(ctx, &a.realm).await?;
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     let retire_now = a.retire_previous_now;
     let change = Change {
         op: "keys.rotate",

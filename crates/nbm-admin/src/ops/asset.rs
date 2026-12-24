@@ -33,11 +33,7 @@ pub async fn asset_put(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
             )
             .at("/args/data")
         })?;
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     let _realm = ctx.locks.lock(&id).await;
     super::realm_op::no_open_intent(&ctx.paths, &id, realm.as_str())?;
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());

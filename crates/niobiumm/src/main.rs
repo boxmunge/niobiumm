@@ -41,7 +41,13 @@ fn main() -> ExitCode {
     };
     // Fixed thread counts per role, never the host's CPU count (runtime.rs).
     match runtime::build(cli.role, cli.mode) {
-        Ok(rt) => rt.block_on(start(cli)),
+        Ok(rt) => {
+            let code = rt.block_on(start(cli));
+            // Store work still running (a long finalise step) is abandoned, not waited for:
+            // what it did is kept and the next call goes on from it.
+            rt.shutdown_timeout(std::time::Duration::from_secs(5));
+            code
+        }
         Err(e) => fail(cli.role.name(), e),
     }
 }

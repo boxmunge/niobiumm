@@ -15,7 +15,6 @@ mod supersede;
 
 pub(crate) use checks::content_detail;
 pub(crate) use members::path as members_path;
-pub(crate) use resume::resume;
 pub(crate) use steps::run_steps;
 
 use super::commit_op::{internal, Requester};
@@ -39,6 +38,7 @@ use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug, Sha256Hex};
 use replay::Counts;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::Arc;
 
 #[derive(Deserialize, Serialize, PartialEq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -137,11 +137,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     let _realm = ctx.locks.lock(&id).await;
     // An explicit call is what a parked finalise waits for; it parks again if still held.
     ctx.parked.unpark(&id);
-    let who = Requester {
-        actor: req.actor.clone(),
-        request_id: req.id.clone(),
-        system: false,
-    };
+    let who = Requester::of(req);
     // An open finalise intent bypasses the state check and is resumed; another op's intent
     // on a realm awaiting finalise is taken over (see `supersede`).
     let mut open = pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await?;
@@ -205,16 +201,14 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         state => return Err(not_ready(&slug, state.as_str())),
     }
     // A snapshot taken by an earlier version is put in WAL mode before any check reads it.
-    let (paths, s) = (ctx.paths.clone(), slug.clone());
-    ctx.pool
-        .run(move || crate::to_wal::ensure_wal(&paths, &id, &checks::store_error(&s)))
-        .await?;
+    let s = slug.clone();
+    pool(ctx, move |p| {
+        crate::to_wal::ensure_wal(p, &id, &checks::store_error(&s))
+    })
+    .await?;
     let (args, until) = (to_value(&a)?, a.replay_until_seq);
-    let (paths, s) = (ctx.paths.clone(), slug.clone());
-    let coverage = ctx
-        .pool
-        .run(move || checks::check(&paths, &id, &s, &a))
-        .await?;
+    let s = slug.clone();
+    let coverage = pool(ctx, move |p| checks::check(p, &id, &s, &a)).await?;
     // The keys are replaced later, so a signer that is down refuses now, unchanged.
     if let Err(e) = ctx.signer.call(SignerRequest::Ping {}).await {
         eprintln!("admin: restore.finalise of {slug}: the signer: {e}");
@@ -267,6 +261,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     stamp_state(&mut rec, &st, Step::Checked)?;
     let (r, s, name) = (rec.clone(), slug.clone(), anchor.and_then(|a| a.superseded));
     let checked = coverage.members;
+    go_on(ctx)?;
     pool(ctx, move |p| {
         name_free(p, name.as_deref(), &s)?;
         members::record_checked(p, &id, &checked)?;
@@ -437,8 +432,42 @@ async fn pool<T: Send + 'static>(
     ctx: &Ctx,
     f: impl FnOnce(&Paths) -> Result<T, NbmError> + Send + 'static,
 ) -> Result<T, NbmError> {
-    let paths = ctx.paths.clone();
-    ctx.pool.run(move || f(&paths)).await
+    run(ctx, f).await
+}
+
+/// Runs `f` on the store pool. Once admin is stopping, its statements and copies stop at
+/// their next check, and whatever it then fails with is the stop's refusal.
+async fn run<T: Send + 'static, E: From<NbmError> + Send + 'static>(
+    ctx: &Ctx,
+    f: impl FnOnce(&Paths) -> Result<T, E> + Send + 'static,
+) -> Result<T, E> {
+    let (paths, ex) = (ctx.paths.clone(), ctx.exports.clone());
+    let stop: nbm_store::StopAsked = Arc::new(move || ex.stopping());
+    let out = ctx
+        .pool
+        .run(move || nbm_store::stoppable(stop, || f(&paths)));
+    out.await.map_err(|e| {
+        if ctx.exports.stopping() {
+            stopping().into()
+        } else {
+            e
+        }
+    })
+}
+
+/// Admin is stopping: no further step starts, and the intent, if written, stays.
+fn go_on(ctx: &Ctx) -> Result<(), NbmError> {
+    if ctx.exports.stopping() {
+        return Err(stopping());
+    }
+    Ok(())
+}
+
+fn stopping() -> NbmError {
+    internal(
+        "admin is stopping, so restore.finalise stopped; what it did so far is kept.".into(),
+        "Run restore.finalise again with the same arguments once admin is back; it goes on from where it stopped.",
+    )
 }
 
 fn intent_io(p: &Paths, id: &RealmId, e: &std::io::Error) -> NbmError {

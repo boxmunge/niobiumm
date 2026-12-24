@@ -291,3 +291,8 @@ gate.signout_none.text = "There is no sign-in to end here in this browser."
 gate.signout_none.link = "Go to the site"
 gate.cookie_unreadable.title = "Clear this site's cookies"
 gate.cookie_unreadable.text = "A cookie stored for this site is malformed, so your sign-in can't be read. Clear this site's cookies in your browser, then reload the page."
+
+# A page load that found the service busy for a moment (503 with Retry-After: 1).
+page.name.busy = "Busy"
+busy.title = "Busy for a moment"
+busy.text = "This page could not be answered just now because others are being answered first. It reloads by itself in a second; if it does not, reload it in a few seconds."

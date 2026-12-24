@@ -312,6 +312,7 @@ pub(super) fn build(page: &Page, ctx: &PageCtx) -> Result<Body, NbmError> {
             let (title, body) = error_copy(*status);
             message(Msg::PageNameError, title, body, ctx)
         }
+        Page::Busy => message(Msg::PageNameBusy, Msg::BusyTitle, Msg::BusyText, ctx),
         Page::Maintenance => message(
             Msg::PageNameMaintenance,
             Msg::MaintenanceTitle,

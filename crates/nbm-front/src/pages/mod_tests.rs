@@ -99,6 +99,7 @@ fn all_pages() -> Vec<(Page, &'static str, u16, bool)> {
     vec![
         (Page::Error(StatusCode::NOT_FOUND), "error", 404, false),
         (Page::Maintenance, "maintenance", 503, false),
+        (Page::Busy, "busy", 503, false),
         (Page::Throttled { retry_after: 9 }, "throttled", 429, false),
         (notice(), "refused", 403, true),
         (Page::SignIn(view()), "sign-in", 200, true),

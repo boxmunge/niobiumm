@@ -90,8 +90,17 @@ pub(crate) fn refusal(parts: &Parts, status: StatusCode, code: PageCode) -> Resp
     resp
 }
 
-/// `503` with `Retry-After: 1`: no place came free in time.
+/// `503` with `Retry-After: 1`: no place came free in time. A browser's page load (a `GET`
+/// or `HEAD` that does not ask for JSON) gets the busy page, which reloads itself.
 pub(crate) fn busy(parts: &Parts) -> Response {
+    let load = parts.method == Method::GET || parts.method == Method::HEAD;
+    if let Some(nonce) = parts.extensions.get::<CspNonce>() {
+        if load && !wants_json(&parts.headers) {
+            let mut resp = page::busy(nonce);
+            headers::apply_fixed(&mut resp);
+            return resp;
+        }
+    }
     let mut resp = refusal(
         parts,
         StatusCode::SERVICE_UNAVAILABLE,
@@ -472,5 +481,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn a_busy_page_load_explains_itself_and_reloads_a_bounded_number_of_times() {
+        let parts_of = |m: Method, json: bool| {
+            let mut b = HttpRequest::builder().method(m).uri("/r/shop/admin");
+            if json {
+                b = b.header("accept", "application/json");
+            }
+            let (mut parts, ()) = b.body(()).unwrap().into_parts();
+            parts.extensions.insert(CspNonce("n0nce".into()));
+            parts
+        };
+        let r = busy(&parts_of(Method::GET, false));
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[RETRY_AFTER], "1");
+        let page = text(r).await;
+        assert!(page.contains("data-page=\"busy\""), "{page}");
+        assert!(page.contains("reloads by itself"), "{page}");
+        assert!(page.contains("<script nonce=\"n0nce\""), "{page}");
+        assert!(page.contains("location.reload()") && page.contains("seen.length >= 3"));
+        // A form post or a JSON caller keeps its own refusal: nothing is sent again by itself.
+        let post = text(busy(&parts_of(Method::POST, false))).await;
+        assert!(post.contains("data-page=\"error\"") && !post.contains("location.reload"));
+        let json = busy(&parts_of(Method::GET, true));
+        assert_eq!(json.headers()[RETRY_AFTER], "1");
+        assert!(text(json).await.starts_with('{'));
     }
 }

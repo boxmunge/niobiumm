@@ -18,6 +18,13 @@ pub fn maintenance(nonce: &CspNonce) -> Response {
     builtin(&Page::Maintenance, nonce)
 }
 
+/// `503` with `Retry-After: 1` for a page load that found no place: it says so and reloads
+/// itself (a bounded number of times).
+#[must_use]
+pub fn busy(nonce: &CspNonce) -> Response {
+    builtin(&Page::Busy, nonce)
+}
+
 /// A page for `status`, saying in one sentence what went wrong.
 #[must_use]
 pub fn error(status: StatusCode, nonce: &CspNonce) -> Response {

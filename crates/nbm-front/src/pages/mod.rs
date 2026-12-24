@@ -35,6 +35,26 @@ use tpl::{render_template, template, Fragment, Slot, Template};
 const LAYOUT: Template = template!("layout");
 const SCRIPT: Template = template!("script");
 
+/// How many times the busy page reloads itself in half a minute.
+pub const BUSY_RELOADS: usize = 3;
+
+/// The busy page's script: one reload after a second, unless this tab already reloaded a busy
+/// page [`BUSY_RELOADS`] times in the last 30 seconds (or can't keep count), so a box that
+/// stays busy is not asked again every second for ever.
+const BUSY_SCRIPT: &str = r#"(() => {
+  const key = "busy-reloads", now = Date.now();
+  let seen;
+  try {
+    seen = JSON.parse(sessionStorage.getItem(key) || "[]").filter((t) => now - t < 30000);
+    if (seen.length >= 3) return;
+    seen.push(now);
+    sessionStorage.setItem(key, JSON.stringify(seen));
+  } catch (e) {
+    return;
+  }
+  setTimeout(() => location.reload(), 1000);
+})();"#;
+
 /// What a sign-in or invitation page carries beyond the realm's look.
 #[derive(Debug, Clone)]
 pub struct CeremonyView {
@@ -76,6 +96,9 @@ pub struct ContinueAs {
 #[derive(Debug, Clone)]
 pub enum Page {
     Error(StatusCode),
+    /// `503` with `Retry-After: 1` for a page load that found no place: it reloads itself
+    /// after a second, at most [`BUSY_RELOADS`] times in half a minute.
+    Busy,
     Maintenance,
     Throttled {
         retry_after: u64,
@@ -120,7 +143,7 @@ impl Page {
             Self::Error(s) | Self::Notice { status: s, .. } | Self::GateLink { status: s, .. } => {
                 *s
             }
-            Self::Maintenance => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Maintenance | Self::Busy => StatusCode::SERVICE_UNAVAILABLE,
             Self::AuthorizeBroken(_) => StatusCode::BAD_REQUEST,
             Self::GateForbidden(_) => StatusCode::FORBIDDEN,
             Self::Throttled { .. } => StatusCode::TOO_MANY_REQUESTS,
@@ -140,6 +163,7 @@ impl Page {
         match self {
             Self::Error(_) => "error",
             Self::Maintenance => "maintenance",
+            Self::Busy => "busy",
             Self::Throttled { .. } => "throttled",
             Self::Notice { marker, .. } | Self::GateLink { marker, .. } => marker,
             Self::SignIn(_) => "sign-in",
@@ -163,6 +187,7 @@ impl Page {
             Self::Account(v) => v.script,
             Self::Admin(v) => Some(v.script),
             Self::AdminMember(v) => Some(v.script),
+            Self::Busy => Some(BUSY_SCRIPT),
             _ => None,
         }
     }
@@ -251,6 +276,10 @@ pub fn render(page: &Page, ctx: &PageCtx) -> Result<Response, NbmError> {
     if let Page::Throttled { retry_after } = page {
         resp.headers_mut()
             .insert(RETRY_AFTER, HeaderValue::from(*retry_after));
+    }
+    if let Page::Busy = page {
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     }
     resp.extensions_mut().insert(csp_extra(ctx)?);
     Ok(resp)

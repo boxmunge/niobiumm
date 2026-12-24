@@ -304,6 +304,7 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
     let dir = paths.admin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
     let mut aside = crate::set_aside::load(paths)?;
+    crate::ops::retiring::put_back_left(paths, &ctx.realms.all().0);
     let ended = ended_since(ctx, &aside);
     aside.retain(|id, _| !ended.contains(id));
     let released: Vec<RealmId> = aside
@@ -374,22 +375,32 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
 }
 
 /// The realms of `aside` that left it although admin ended before it removed their line:
-/// those no longer live (tombstoned), and those whose witness generation was written after
-/// the set-aside file (only a realm's creation and a finalise's seal write it, and a realm
-/// set aside takes no op but `restore.finalise` and `realm.tombstone`).
+/// those no longer live (tombstoned) whose clean-up finished (no intent record is open), and
+/// those whose witness generation was written after the set-aside file and not later than
+/// now (only a realm's creation and a finalise's seal write it, and a realm set aside takes
+/// no op but `restore.finalise` and `realm.tombstone`; a time past now is the clock's, and
+/// says nothing about the seal). A realm no longer live with its clean-up still open stays
+/// aside until `realm.retry_start_up`.
 fn ended_since(ctx: &Ctx, aside: &crate::set_aside::Aside) -> Vec<RealmId> {
     let Some(listed) = crate::set_aside::written_at(&ctx.paths) else {
         return Vec::new();
     };
     let live = ctx.realms.all().0;
     let witness = ctx.paths.witness_dir();
+    let now = std::time::SystemTime::now();
     let mut ended = Vec::new();
     for id in aside.keys() {
         let gen = nbm_journal::witness_gen_path(&witness, id);
         let sealed = std::fs::metadata(&gen).and_then(|m| m.modified());
+        let open = nbm_journal::witness_intent_path(&witness, id)
+            .symlink_metadata()
+            .is_ok();
         if !live.contains_key(id) {
+            if open {
+                continue;
+            }
             eprintln!("admin: {id} is no longer a live realm, so it leaves the set-aside file");
-        } else if sealed.is_ok_and(|t| t > listed) {
+        } else if sealed.is_ok_and(|t| t > listed && t <= now) {
             eprintln!(
                 "admin: {id} was finalised after it was set aside, so it leaves the set-aside file"
             );

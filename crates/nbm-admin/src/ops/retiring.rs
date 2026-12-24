@@ -5,8 +5,9 @@
 //! recovery, puts the record back, so the realm keeps what recovery needs to finish the
 //! operation. Recovery lists only `*.intent`, so the record is never read while aside.
 use crate::paths::Paths;
-use nbm_journal::witness_intent_path;
+use nbm_journal::{witness_intent_path, RealmEntry};
 use nbm_types::{ErrorCode, NbmError, RealmId};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Where the record waits while the tombstone runs.
@@ -86,5 +87,15 @@ pub(crate) fn put_back(paths: &Paths, id: &RealmId) {
             from.display(),
             e.message
         ),
+    }
+}
+
+/// At start-up: puts back every record left aside for a live realm with no intent beside it,
+/// as a tombstone cut short between moving it aside and writing its own intent leaves it (or
+/// between removing a refused or undone tombstone's intent and putting the record back). A
+/// realm no longer live has nothing to put back: its clean-up removes the record.
+pub(crate) fn put_back_left(paths: &Paths, live: &BTreeMap<RealmId, RealmEntry>) {
+    for id in live.keys() {
+        put_back(paths, id);
     }
 }

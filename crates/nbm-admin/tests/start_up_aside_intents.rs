@@ -342,3 +342,110 @@ async fn finalise_on_a_ready_realm_still_set_aside_names_retry_start_up() {
         "{f}"
     );
 }
+
+fn aside_names(env: &Env, id: &str) -> bool {
+    std::fs::read_to_string(env.root.join("run/niobiumm/admin/set-aside"))
+        .is_ok_and(|t| t.contains(id))
+}
+
+/// Starts `env`'s admin, waits for its start-up work, and stops it.
+async fn start_and_stop(env: &Env) {
+    let (admin, rt) = env.start_killable_admin().await;
+    started(env).await;
+    drop(admin);
+    tokio::task::spawn_blocking(move || rt.shutdown_timeout(std::time::Duration::from_secs(10)))
+        .await
+        .unwrap();
+}
+
+/// A tombstoned realm set aside while its clean-up ran stays set aside at later starts, with
+/// its clean-up record kept, until realm.retry_start_up.
+#[tokio::test]
+async fn a_realm_no_longer_live_with_its_clean_up_open_stays_set_aside() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let crashed = Env::new();
+    let fired = arm("tombstone.commit", &l.env, &crashed);
+    let _ = l
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let _signer = crashed.start_signer().await;
+    start_and_stop(&crashed).await;
+    assert!(aside_names(&crashed, &id));
+    let admin = crashed
+        .start_admin(std::time::Duration::from_secs(30))
+        .await;
+    started(&crashed).await;
+    assert!(
+        aside_names(&crashed, &id),
+        "the realm left the set-aside file"
+    );
+    assert!(
+        intent_open(&crashed, &id),
+        "the clean-up ran while set aside"
+    );
+    drop(admin);
+}
+
+/// A witness generation dated later than now (a clock that ran ahead) does not release a
+/// realm set aside.
+#[tokio::test]
+async fn a_witness_generation_dated_in_the_future_keeps_a_realm_set_aside() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let crashed = Env::new();
+    let fired = arm("admin.before_reply", &l.env, &crashed);
+    let _ = l.admin.call("health", json!({})).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let _signer = crashed.start_signer().await;
+    start_and_stop(&crashed).await;
+    assert!(aside_names(&crashed, &id));
+    let ahead = std::time::SystemTime::now()
+        .checked_add(std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(crashed.lib(&format!("witness/{id}.gen")))
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    let admin = crashed
+        .start_admin(std::time::Duration::from_secs(30))
+        .await;
+    started(&crashed).await;
+    let s = ok(
+        "realm.status",
+        &admin.call("realm.status", json!({"realm": "shop"})).await,
+    );
+    assert_eq!(s["state"], "start_up_failed", "{s}");
+}
+
+/// A record moved aside for a tombstone that stopped before writing its own intent is put
+/// back at the next start.
+#[tokio::test]
+async fn a_record_left_aside_without_an_intent_is_put_back_at_start() {
+    let _g = SERIAL.lock().await;
+    let (r, id) = aside_with_an_unfinished_disable().await;
+    let crashed = Env::new();
+    common::crash::copy_root(&r.env, &crashed);
+    let run = "run/niobiumm/admin/set-aside";
+    std::fs::create_dir_all(crashed.root.join("run/niobiumm/admin")).unwrap();
+    std::fs::copy(r.env.root.join(run), crashed.root.join(run)).unwrap();
+    let retiring = crashed.lib(&format!("witness/{id}.intent.retiring"));
+    std::fs::rename(crashed.lib(&format!("witness/{id}.intent")), &retiring).unwrap();
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    assert!(!retiring.exists());
+    assert_eq!(intent_op(&rs.env, &id).as_deref(), Some("member.disable"));
+}

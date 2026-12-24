@@ -91,11 +91,12 @@ pub(crate) fn refusal(parts: &Parts, status: StatusCode, code: PageCode) -> Resp
 }
 
 /// `503` with `Retry-After: 1`: no place came free in time. A browser's page load (a `GET`
-/// or `HEAD` that does not ask for JSON) gets the busy page, which reloads itself.
+/// or `HEAD` that does not ask for JSON) gets the busy page, which reloads itself. For a gate
+/// check the method is the forwarded one (`X-Forwarded-Method`, the request being checked):
+/// the subrequest itself is always a `GET`, and a form post must not be sent again.
 pub(crate) fn busy(parts: &Parts) -> Response {
-    let load = parts.method == Method::GET || parts.method == Method::HEAD;
     if let Some(nonce) = parts.extensions.get::<CspNonce>() {
-        if load && !wants_json(&parts.headers) {
+        if is_page_load(parts) {
             let mut resp = page::busy(nonce);
             headers::apply_fixed(&mut resp);
             return resp;
@@ -109,6 +110,27 @@ pub(crate) fn busy(parts: &Parts) -> Response {
     resp.headers_mut()
         .insert(RETRY_AFTER, HeaderValue::from_static("1"));
     resp
+}
+
+/// Whether `parts` is a browser's page load that may get the busy page: a `GET` or `HEAD`
+/// (for a gate check, the forwarded method) that does not ask for JSON, on a page with a CSP
+/// nonce.
+pub(crate) fn is_page_load(parts: &Parts) -> bool {
+    let load = page_method(parts).is_some_and(|m| m == Method::GET || m == Method::HEAD);
+    load && !wants_json(&parts.headers) && parts.extensions.get::<CspNonce>().is_some()
+}
+
+/// The method of the page the browser loads: the request's own, or for a gate check the one
+/// forwarded (`None` when that is absent or unreadable).
+fn page_method(parts: &Parts) -> Option<Method> {
+    if parts.uri.path() != "/gate/check" {
+        return Some(parts.method.clone());
+    }
+    let mut v = parts.headers.get_all("x-forwarded-method").iter();
+    match (v.next(), v.next()) {
+        (Some(m), None) => Method::from_bytes(m.as_bytes()).ok(),
+        _ => None,
+    }
 }
 
 async fn middleware(State(places): State<Places>, req: Request, next: Next) -> Response {
@@ -508,5 +530,33 @@ mod tests {
         let json = busy(&parts_of(Method::GET, true));
         assert_eq!(json.headers()[RETRY_AFTER], "1");
         assert!(text(json).await.starts_with('{'));
+    }
+
+    #[tokio::test]
+    async fn a_busy_gate_check_decides_on_the_forwarded_method() {
+        let check = |fwd: Option<&str>| {
+            let mut b = HttpRequest::builder()
+                .method(Method::GET)
+                .uri("/gate/check")
+                .header("accept", "text/html");
+            if let Some(m) = fwd {
+                b = b.header("x-forwarded-method", m);
+            }
+            let (mut parts, ()) = b.body(()).unwrap().into_parts();
+            parts.extensions.insert(CspNonce("n0nce".into()));
+            parts
+        };
+        for (fwd, reloads) in [
+            (Some("GET"), true),
+            (Some("HEAD"), true),
+            (Some("POST"), false),
+            (Some("PUT"), false),
+            (None, false),
+        ] {
+            let r = busy(&check(fwd));
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let page = text(r).await;
+            assert_eq!(page.contains("location.reload"), reloads, "{fwd:?}: {page}");
+        }
     }
 }

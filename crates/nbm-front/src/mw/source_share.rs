@@ -50,7 +50,7 @@
 //! is unknown, is a bug, logged and answered `500`. `GET /healthz` is exempt from all of this.
 use crate::http::api_error::PageCode;
 use crate::log::{Level, Line, Logger};
-use crate::mw::body_limit::{busy, refusal};
+use crate::mw::body_limit::{busy, is_page_load, refusal};
 use crate::mw::proxy_token::is_healthz;
 use crate::mw::request_id::{ClientIp, RouteLabel};
 use axum::body::HttpBody;
@@ -546,9 +546,13 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
         after_body,
     };
     parts.extensions.insert(ticket.clone());
-    let resp = QueueSource::of(ip)
-        .scope(next.run(Request::from_parts(parts, body)))
+    let (mut resp, queue_full) = QueueSource::of(ip)
+        .scope_noting(next.run(Request::from_parts(parts, body)))
         .await;
+    // A page load its realm's store queue had no place for gets the busy page too.
+    if queue_full && resp.status() == StatusCode::SERVICE_UNAVAILABLE && is_page_load(&head) {
+        resp = busy(&head);
+    }
     // Taken out of the slot, so a copy of the ticket left anywhere keeps nothing.
     let held = ticket.slot().take();
     match held {
@@ -580,6 +584,8 @@ fn wiring_bug(
 /// What a refusal needs from the request: its headers and the CSP nonce.
 fn head_of(parts: &Parts) -> Parts {
     let mut head = Request::new(()).into_parts().0;
+    head.method.clone_from(&parts.method);
+    head.uri.clone_from(&parts.uri);
     head.headers.clone_from(&parts.headers);
     if let Some(nonce) = parts.extensions.get::<crate::mw::headers::CspNonce>() {
         head.extensions.insert(nonce.clone());

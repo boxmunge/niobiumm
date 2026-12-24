@@ -2,6 +2,7 @@
 //! token. The front holds no key; it only builds claims.
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
+use crate::mw::source_share::QueueSource;
 use crate::realm_ctx::RealmCtx;
 use nbm_proto::{SignerClient, SignerRequest, TokenKind};
 use nbm_types::{ErrorCode, NbmError};
@@ -139,7 +140,8 @@ pub fn undelivered(realm: &RealmCtx, e: &NbmError) {
 
 /// Runs `work` as a task of its own, so it finishes whether or not the request still waits,
 /// and hands its answer to the request. When the request has stopped waiting, `late` runs on
-/// the answer instead, in the same task.
+/// the answer instead, in the same task. The task keeps the request's store-queue source, so
+/// its store work counts in that source's share whether or not the request still waits.
 ///
 /// # Errors
 /// `internal` when the task ended without an answer; a panic in it is resumed here.
@@ -151,11 +153,12 @@ where
     LF: Future<Output = ()> + Send,
 {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(async move {
+    let source = QueueSource::current();
+    let task = tokio::spawn(QueueSource::scope_opt(source, async move {
         if let Err(out) = tx.send(work.await) {
             late(out).await;
         }
-    });
+    }));
     if let Ok(out) = rx.await {
         return Ok(out);
     }
@@ -173,4 +176,34 @@ fn ended(why: &str) -> NbmError {
         format!("the grant task ended without an answer: {why}"),
         "Report this as a bug.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn detached_work_and_its_late_step_keep_the_requests_store_queue_source() {
+        let src = QueueSource::of(std::net::IpAddr::from([192, 0, 2, 7]));
+        let got = src
+            .scope(detached(async { QueueSource::current() }, |_| async {}))
+            .await
+            .unwrap();
+        assert_eq!(got, Some(src));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let request = src.scope(detached(
+            async move {
+                wait.await.unwrap();
+            },
+            move |()| async move {
+                tx.send(QueueSource::current()).unwrap();
+            },
+        ));
+        // The request stops waiting before the work ends: the late step runs in its source.
+        drop(tokio::time::timeout(std::time::Duration::from_millis(10), request).await);
+        go.send(()).unwrap();
+        assert_eq!(rx.await.unwrap(), Some(src));
+    }
 }

@@ -103,11 +103,13 @@ impl Slot {
     /// Waits for the connection lock without holding a pool thread.
     ///
     /// # Errors
-    /// `internal` (answered `503`) when [`MAX_WAITERS`] requests already hold or wait for it,
-    /// or the request's source holds its share of the queue while others need the rest.
+    /// `internal` (answered `503`, the busy page for a page load) when [`MAX_WAITERS`]
+    /// requests already hold or wait for it, or the request's source holds its share of the
+    /// queue while others need the rest.
     async fn conn(&self, id: &RealmId) -> Result<ConnGuard, NbmError> {
         let source = crate::mw::source_share::QueueSource::current();
         let place = self.places.take(source).map_err(|full| {
+            crate::mw::source_share::QueueSource::note_refused();
             let what = match full {
                 Full::Realm => format!("{MAX_WAITERS} requests already wait for its store"),
                 Full::Source => {

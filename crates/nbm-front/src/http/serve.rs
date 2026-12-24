@@ -16,7 +16,8 @@
 //! - [`RESPONSE_BYTES`] of answers waiting to be written (`mw::source_share`) before new
 //!   requests are refused, none larger than [`MAX_RESPONSE`], handed to the connection
 //!   `mw::source_share::CHUNK` at a time. An answer the peer stops taking must keep pace with
-//!   [`WRITE_MIN_RATE`] after [`WRITE_GRACE`] and be gone within [`WRITE_LIMIT`], or the
+//!   [`WRITE_MIN_RATE`] after [`WRITE_GRACE`] and be gone within [`WRITE_LIMIT`] of the
+//!   first wait, however often the connection's buffer drains in between, or the
 //!   connection is closed; each connection's kernel send buffer is [`SEND_BUFFER`], so an
 //!   unread answer waits in front, where those bounds see it.
 //! - Each client address, and each authenticated app client, holds only a small share of
@@ -28,7 +29,7 @@
 //!   rather than idle ones crowding out new work.
 //!
 //! No thread is added: every connection is a task on the two runtime workers.
-use crate::http::conn_io::{WritePace, WriteStall};
+use crate::http::conn_io::{Answering, MarkAnswers, WritePace, WriteStall};
 use crate::log::{Level, Line, Logger};
 use crate::rate::lock;
 use axum::Router;
@@ -215,8 +216,16 @@ impl Conns {
             return;
         }
         let (_listed, asked) = self.list();
-        let io = TokioIo::new(WriteStall::new(stream, self.limits.write));
-        let service = TowerToHyperService::new(self.app.clone());
+        let answering = Answering::default();
+        let io = TokioIo::new(WriteStall::new(
+            stream,
+            self.limits.write,
+            answering.clone(),
+        ));
+        let service = TowerToHyperService::new(MarkAnswers {
+            app: self.app.clone(),
+            answering,
+        });
         let mut conn = std::pin::pin!(self.builder.serve_connection(io, service));
         let ended = tokio::select! {
             ended = conn.as_mut() => ended,

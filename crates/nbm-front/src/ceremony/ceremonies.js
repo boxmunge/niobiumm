@@ -98,8 +98,11 @@ modes.invite = async (ui) => {
 };
 
 // "Already have a passkey": a discoverable sign-in on the enrolment page whose finish also
-// claims the enrolment. Its ceremony is started with the page and not kept fresh while idle:
-// a press that finds it too old starts another and asks for another press.
+// claims the enrolment. Its ceremony is started only when the person starts pressing the
+// button, by pointer (pointerdown) or keyboard (Enter or Space keydown), so it is usually
+// ready by the click; never by the page itself, and not kept fresh while idle. A press must
+// reach the authenticator before it waits for anything, so a press that finds none ready
+// waits for the one starting (or starts one) and asks for another press.
 const claim = (ui, button, named) => {
   if (!window.PublicKeyCredential) return;
   const b = button.dataset;
@@ -107,6 +110,16 @@ const claim = (ui, button, named) => {
   const ceremony = keeper(() => ui.postJson(b.claimStart, { form_token: d.startToken, ...named }));
   let busy = false;
   let done = false;
+  // The start the person's pointerdown or keydown sent, until a press takes it.
+  let starting = null;
+  const prepare = () => {
+    if (busy || done || starting || ceremony.live()) return;
+    starting = ceremony.begin();
+  };
+  button.addEventListener("pointerdown", prepare);
+  button.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") prepare();
+  });
   // The press with a ceremony ready: its first wait is the authenticator. The server consumed
   // the ceremony whatever it answered, so a refusal starts the next one; when that start is
   // refused too, its refusal is the one shown, since it is what the next press would meet.
@@ -134,7 +147,9 @@ const claim = (ui, button, named) => {
     busy = true;
     button.disabled = true;
     const live = ceremony.live();
-    const result = live ? signIn(live) : ui.ready(ceremony.begin());
+    const pending = starting;
+    starting = null;
+    const result = live ? signIn(live) : ui.ready(pending || ceremony.begin());
     const answer = await result;
     if (answer.ok) {
       done = true;
@@ -145,9 +160,6 @@ const claim = (ui, button, named) => {
     busy = false;
     button.disabled = false;
   };
-  ceremony.begin().then((first) => {
-    if (!first.ok) ui.showError(first);
-  });
 };
 
 // "Continue as" the signed-in member: one POST and no ceremony. A request that needs a fresh

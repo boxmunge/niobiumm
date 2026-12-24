@@ -13,8 +13,10 @@
 //! Every new key is counted. A table at its share for a realm drops that realm's keys with the
 //! lowest count in the window (all of them at that count, in one pass) to make room, so a key
 //! that has been counted up stays counted, and filling the table with fresh keys only replaces
-//! fresh keys. Only when the whole budget is full and the table holds no key of that realm to
-//! drop is a new key not counted; the callers then refuse the request until the window ends.
+//! fresh keys. Keys at the lowest cap a caller has given that realm's table in the window are
+//! never dropped: a key that has reached its limit stays at it. Only when the whole budget is
+//! full and the table holds no key of that realm it may drop is a new key not counted; the
+//! callers then refuse the request until the window ends.
 use crate::log::{Level, Line, Logger};
 use crate::rate::{lock, window_start};
 use nbm_types::RealmId;
@@ -161,9 +163,11 @@ impl KeyBudget {
     }
 }
 
-/// One realm's counts: `key -> (window start, count)`, and the window last swept.
+/// One realm's counts: `key -> (window start, count)`, the window last swept, and the lowest
+/// cap a caller has given in that window (keys at it are never dropped to make room).
 struct Counts<K> {
     swept: i64,
+    floor: Option<u32>,
     keys: HashMap<K, (i64, u32)>,
 }
 
@@ -174,9 +178,18 @@ pub(crate) enum Added {
     Counted(u32),
     /// Already at the cap the caller gave; not counted.
     AtCap(u32),
-    /// A new key with the whole budget full and nothing of the realm's in this table to
+    /// A new key with the whole budget full and nothing of the realm's in this table it may
     /// drop; not counted. Callers refuse the request.
     Untracked,
+}
+
+/// Why [`CountTable::make_room`] found no room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoRoom {
+    /// The process budget is full.
+    Budget,
+    /// The realm's keys in this table are all at its cap floor, so none may be dropped.
+    AllCapped,
 }
 
 pub(crate) struct CountTable<K> {
@@ -211,18 +224,30 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         let mut realms = lock(&self.realms);
         let counts = realms.entry(*realm).or_insert_with(|| Counts {
             swept: start,
+            floor: None,
             keys: HashMap::new(),
         });
         if counts.swept != start {
             let (before, after) = drop_ended(counts, start);
             self.budget.give(before, after);
         }
-        if !counts.keys.contains_key(key) && !self.make_room(&mut realms, realm, start) {
-            self.budget.full();
-            return Added::Untracked;
+        if let Some(c) = cap {
+            counts.floor = Some(counts.floor.map_or(c, |f| f.min(c)));
+        }
+        if !counts.keys.contains_key(key) {
+            match self.make_room(&mut realms, realm, start) {
+                Ok(()) => {}
+                Err(NoRoom::Budget) => {
+                    self.budget.full();
+                    return Added::Untracked;
+                }
+                // The realm's keys here are all at their cap; the caller's own refusal says so.
+                Err(NoRoom::AllCapped) => return Added::Untracked,
+            }
         }
         let counts = realms.entry(*realm).or_insert_with(|| Counts {
             swept: start,
+            floor: None,
             keys: HashMap::new(),
         });
         let entry = counts.keys.entry(key.clone()).or_insert((start, 0));
@@ -238,32 +263,43 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
 
     /// Takes room for one more key of `realm`, whose ended windows are already dropped. A full
     /// budget first drops this table's ended windows elsewhere; a table at its share of the
-    /// realm, or a budget still full, drops the realm's lowest counts here. False only when
-    /// the budget is full and this table holds nothing of the realm's to drop.
+    /// realm, or a budget still full, drops the realm's lowest counts here, unless they are at
+    /// the realm's cap floor. False when nothing could be taken or dropped.
     fn make_room(
         &self,
         realms: &mut HashMap<RealmId, Counts<K>>,
         realm: &RealmId,
         start: i64,
-    ) -> bool {
+    ) -> Result<(), NoRoom> {
         let held =
             |realms: &HashMap<RealmId, Counts<K>>| realms.get(realm).map_or(0, |c| c.keys.len());
         match self.budget.take(held(realms)) {
-            Room::Taken => return true,
+            Room::Taken => return Ok(()),
             Room::TableFull => {}
             Room::BudgetFull => {
                 self.drop_all_ended(realms, start);
                 if self.budget.take(held(realms)) == Room::Taken {
-                    return true;
+                    return Ok(());
                 }
             }
         }
         let Some(counts) = realms.get_mut(realm) else {
-            return false;
+            return Err(NoRoom::Budget);
         };
         let (before, after) = drop_lowest(counts);
         self.budget.give(before, after);
-        before > after && self.budget.take(after) == Room::Taken
+        if before == after {
+            return Err(if counts.keys.is_empty() {
+                NoRoom::Budget
+            } else {
+                NoRoom::AllCapped
+            });
+        }
+        if self.budget.take(after) == Room::Taken {
+            Ok(())
+        } else {
+            Err(NoRoom::Budget)
+        }
     }
 
     /// Drops every realm's ended windows and gives their keys back to the budget.
@@ -292,6 +328,9 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
 fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize) {
     let before = counts.keys.len();
     counts.keys.retain(|_, (w, _)| *w >= start);
+    if counts.swept != start {
+        counts.floor = None;
+    }
     counts.swept = start;
     let len = counts.keys.len();
     if counts.keys.capacity() > len.saturating_mul(2).saturating_add(16) {
@@ -300,11 +339,12 @@ fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize
     (before, len)
 }
 
-/// Removes every key at the lowest count held, all in the current window. Returns the keys
-/// held before and after.
+/// Removes every key at the lowest count held, all in the current window, unless that count
+/// has reached the realm's cap floor. Returns the keys held before and after.
 fn drop_lowest<K: Eq + Hash>(counts: &mut Counts<K>) -> (usize, usize) {
     let before = counts.keys.len();
-    if let Some(lowest) = counts.keys.values().map(|(_, n)| *n).min() {
+    let lowest = counts.keys.values().map(|(_, n)| *n).min();
+    if let Some(lowest) = lowest.filter(|l| counts.floor.is_none_or(|f| *l < f)) {
         counts.keys.retain(|_, (_, n)| *n > lowest);
     }
     (before, counts.keys.len())

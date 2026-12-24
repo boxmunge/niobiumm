@@ -8,6 +8,7 @@ use crate::http::api_error::{wants_json, ApiError, PageCode};
 use crate::http::page;
 use crate::http::serve::{BODY_GRACE, BODY_MIN_RATE, BODY_PLACES, BODY_TIMEOUT, IN_FLIGHT_WAIT};
 use crate::mw::headers::{self, CspNonce};
+use crate::mw::source_share::ShareTicket;
 use axum::body::HttpBody as _;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
@@ -129,6 +130,13 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
         Ok(bytes) => bytes,
         Err(status) => return refuse(status),
     };
+    // A back-channel request leaves its source's body share now its body is whole.
+    let ticket = parts.extensions.get::<ShareTicket>().cloned();
+    if let Some(ticket) = ticket {
+        if ticket.body_read().await.is_err() {
+            return busy(&parts);
+        }
+    }
     next.run(Request::from_parts(parts, Body::from(bytes)))
         .await
 }

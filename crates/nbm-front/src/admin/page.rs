@@ -244,9 +244,9 @@ fn not_admin(realm: &RealmCtx, ctx: &PageCtx) -> Response {
 /// Counts the largest answer against the request's share before a page is built, once the
 /// member is known to be an admin; `Some` (any answer: the share layer replaces it with `503`)
 /// when the answer bytes are taken.
-fn reserve(ticket: &ShareTicket) -> Option<Response> {
+fn reserve(ticket: &ShareTicket, realm: &RealmCtx) -> Option<Response> {
     ticket
-        .reserve_largest_answer()
+        .reserve_largest_answer(realm.realm_id)
         .is_err()
         .then(|| StatusCode::SERVICE_UNAVAILABLE.into_response())
 }
@@ -289,7 +289,7 @@ pub(super) async fn page(
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
     }
-    if let Some(busy) = reserve(&ticket) {
+    if let Some(busy) = reserve(&ticket, &realm) {
         return busy;
     }
     let names: BTreeMap<String, String> = loaded
@@ -349,7 +349,7 @@ pub(super) async fn member_page(
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
     }
-    if let Some(busy) = reserve(&ticket) {
+    if let Some(busy) = reserve(&ticket, &realm) {
         return busy;
     }
     let (Some(user), Some(member)) = (user, loaded.members.into_iter().next()) else {

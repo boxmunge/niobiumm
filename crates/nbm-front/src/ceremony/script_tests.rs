@@ -94,6 +94,10 @@ pub(crate) const JS_ALLOWED: &[&str] = &[
     "confirm",
     "visibilitychange",
     "visible",
+    "pointerdown",
+    "keydown",
+    "Enter",
+    " ",
     "[data-step]",
     "[data-passkey]",
     "[data-claim-start]",
@@ -419,13 +423,27 @@ fn enrolment_claim_script_lint() {
         sign_in.contains("return again.ok ? finished : again;"),
         "{sign_in}"
     );
+    // The claim's ceremony starts when the person starts pressing, never with the page: the
+    // only starts are in `prepare` (sent by pointerdown and by Enter or Space keydown, so a
+    // keyboard press starts it as early as a pointer one), the press and a refused finish's
+    // retry.
     let head = "const claim = (ui, button, named) => {";
     let claim = block(CLIENT_JS, CLIENT_JS.find(head).unwrap() + head.len() - 1);
+    assert_eq!(claim.matches("ceremony.begin()").count(), 3, "{claim}");
+    let head_prep = "const prepare = () => {";
+    let at = claim.find(head_prep).expect("a prepare step");
+    assert!(block(claim, at + head_prep.len() - 1).contains("starting = ceremony.begin();"));
+    assert!(claim.contains("button.addEventListener(\"pointerdown\", prepare);"));
+    assert!(claim.contains("button.addEventListener(\"keydown\", (e) => {"));
+    assert!(claim.contains("if (e.key === \"Enter\" || e.key === \" \") prepare();"));
+    let press = press_handlers(claim).pop().expect("the claim press");
     assert!(
-        claim.contains(
-            "ceremony.begin().then((first) => {\n    if (!first.ok) ui.showError(first);"
-        ),
-        "{claim}"
+        press.contains("ui.ready(pending || ceremony.begin())"),
+        "{press}"
+    );
+    assert!(
+        !claim.contains(".then("),
+        "nothing starts with the page: {claim}"
     );
     let onward = &CLIENT_JS[CLIENT_JS.find("const continueAs = ").unwrap()..];
     let onward = &onward[..onward.find("\n};").unwrap()];

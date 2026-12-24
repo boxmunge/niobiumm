@@ -88,3 +88,39 @@ async fn a_start_at_the_address_cap_replaces_the_oldest_and_never_waits_out_the_
         assert_eq!(count(&front, "ceremonies"), 200);
     }
 }
+
+#[tokio::test]
+async fn a_members_reauthentication_and_passkey_add_do_not_spend_the_address_start_limit() {
+    let front = Front::new();
+    let realm = front.realm().await;
+    let now = realm.clock.now();
+    let per_min = realm
+        .config
+        .realm
+        .effective_limits()
+        .ceremony_starts_per_ip_per_min;
+    // Anonymous starts from the shared address have used up its minute.
+    let key = RateKey::Ip(ip().rate_key());
+    let starts = &front.state.volume().ceremony_start;
+    while starts.allow(&realm.realm_id, &key, now, per_min) == Decision::Allowed {}
+    assert!(matches!(
+        try_start(&front, &realm, &ip()).await,
+        Err(StartError::Throttled(_))
+    ));
+    // A signed-in member behind it still starts both.
+    let user = UserId::parse("01jf0000000000000000000001").unwrap();
+    for kind in [CeremonyKind::Reauthenticate, CeremonyKind::RegisterAdd] {
+        let r = start(
+            &front.state,
+            &realm,
+            &ip(),
+            kind,
+            [2; 32],
+            Some(user),
+            None,
+            vec![],
+        )
+        .await;
+        assert!(r.is_ok(), "{kind:?}: {r:?}");
+    }
+}

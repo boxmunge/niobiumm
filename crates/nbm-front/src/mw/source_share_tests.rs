@@ -5,12 +5,15 @@
     clippy::arithmetic_side_effects
 )]
 use super::*;
+use axum::body::Body;
+use axum::http::Method;
 use axum::http::Request as HttpRequest;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Extension, Router};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tower::ServiceExt;
 
 const LIMITS: ShareLimits = ShareLimits {
@@ -18,9 +21,14 @@ const LIMITS: ShareLimits = ShareLimits {
     light: Places { share: 4, queue: 4 },
     body: Places { share: 1, queue: 1 },
     client: Places { share: 2, queue: 0 },
+    wide_ordinary: Places { share: 4, queue: 2 },
+    wide_light: Places { share: 8, queue: 8 },
+    wide_body: Places { share: 2, queue: 0 },
     wait: Duration::from_secs(2),
     response_bytes: 100,
     source_bytes: 90,
+    wide_bytes: 100,
+    realm_bytes: 1_000,
     max_response: 1_000,
 };
 
@@ -448,3 +456,7 @@ async fn every_request_below_the_share_runs_within_its_deadline() {
 #[cfg(test)]
 #[path = "source_share_hold_tests.rs"]
 mod holds;
+
+#[cfg(test)]
+#[path = "source_share_wide_tests.rs"]
+mod wide;

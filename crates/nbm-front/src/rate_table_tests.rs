@@ -150,6 +150,30 @@ fn a_table_at_its_share_drops_its_lowest_counts() {
 }
 
 #[test]
+fn a_table_at_its_share_never_drops_keys_at_their_cap() {
+    // 64 keys: 16 a realm, 4 a table of the four.
+    let budget = KeyBudget::with_shape(64, 4, Logger::capture().0);
+    let t = CountTable::<u32>::new(60, Arc::clone(&budget));
+    let a = realm_n(1);
+    for k in 0..4 {
+        for _ in 0..3 {
+            t.add(&a, &k, T0, Some(3));
+        }
+        assert_eq!(t.add(&a, &k, T0, Some(3)), Added::AtCap(3));
+    }
+    // A new key finds every held key at the cap: it is refused, and they stay at it.
+    assert_eq!(t.add(&a, &9, T0, Some(3)), Added::Untracked);
+    // So is one counted without a cap, or under a higher one.
+    assert_eq!(t.add(&a, &10, T0, None), Added::Untracked);
+    assert_eq!(t.add(&a, &11, T0, Some(10)), Added::Untracked);
+    for k in 0..4 {
+        assert_eq!(t.add(&a, &k, T0, Some(3)), Added::AtCap(3));
+    }
+    // The next window starts afresh.
+    assert_eq!(t.add(&a, &9, T0 + 60, Some(3)), Added::Counted(1));
+}
+
+#[test]
 fn a_full_budget_drops_ended_windows_before_refusing_to_count() {
     let budget = KeyBudget::with_shape(8, 1, Logger::capture().0);
     let t = CountTable::<u32>::new(60, Arc::clone(&budget));

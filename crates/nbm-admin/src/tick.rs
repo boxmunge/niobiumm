@@ -207,17 +207,25 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     let known: BTreeSet<String> = realms.keys().map(ToString::to_string).collect();
     // Under the configuration lock and from the realm set as it is now, so a rebuild by an
     // op that ran during this tick is never replaced with an older one.
+    // A failed rebuild still marks the realms held aside in the previous registry; while even
+    // that fails, `health` says front may serve them.
     let rebuilt = {
         let _config = ctx.config_lock.lock().await;
         let (p, r, a) = (paths.clone(), ctx.realms.all().0, ctx.starting.aside());
-        ctx.pool.run(move || registry::refresh(&p, &r, &a)).await
+        ctx.pool
+            .run(move || match registry::refresh(&p, &r, &a) {
+                Ok(changed) => (Some(changed), None),
+                Err(e) => {
+                    eprintln!(
+                        "admin: tick: the registry was not rebuilt, the previous one is kept: {e}"
+                    );
+                    (None, registry::mark_aside_after(&p, &a, &e))
+                }
+            })
+            .await
     };
-    match rebuilt {
-        Ok(changed) => report.registry_rebuilt = changed,
-        Err(e) => {
-            eprintln!("admin: tick: the registry was not rebuilt, the previous one is kept: {e}")
-        }
-    }
+    report.registry_rebuilt = rebuilt.0.unwrap_or(false);
+    ctx.starting.set_registry_stale(rebuilt.1);
     let found = ctx
         .pool
         .run(move || crate::stray_stores::scan(&paths, &known))

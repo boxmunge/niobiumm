@@ -23,6 +23,7 @@ keep sys signer mremap # musl's realloc moves a growing mmapped allocation with 
 drop sys signer shutdown # the tests' signer clients close their write side; the signer's server never calls shutdown
 drop sys signer symlink # test fixtures plant symbolic links to check that they are refused
 drop sys admin chown # test fixtures set a fixture's group; admin sets groups with fchown on an open descriptor (new_store.rs, to_wal.rs, SharedDir)
+drop sys admin copy_file_range # test fixtures copy files; admin copies none
 drop sys admin ioctl # the test harness's terminal check; admin's sockets are created non-blocking
 drop sys admin kill # the test harness stops the processes it spawns; admin signals no process
 drop sys admin pipe2 # the test harness spawns child processes; admin spawns none

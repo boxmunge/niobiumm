@@ -287,6 +287,7 @@ pub async fn health(ctx: &Ctx) -> Value {
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
     // One read of the realms admin holds aside for both the realm and the instance warnings.
     let aside = ctx.starting.aside();
+    let stale = ctx.starting.registry_stale();
     let mut realms = Vec::new();
     for (id, entry, f) in &found {
         let keys = f.config.as_ref().and_then(|c| key_info(c).ok());
@@ -306,7 +307,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         warnings.extend(
             aside
                 .get(id)
-                .map(|h| crate::set_aside::warning(&h.step, h.retry)),
+                .map(|h| crate::set_aside::warning(&h.step, h.retry, stale.as_deref())),
         );
         realms.push(json!({
             "realm": entry.slug, "realm_id": id,

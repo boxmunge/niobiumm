@@ -7,11 +7,11 @@
 //! start-up work and drops the line). It is written to a new file and renamed into place;
 //! with no realm set aside there is no file. `restore.finalise` and `realm.tombstone` take
 //! realms out of it, and a start drops a realm they ended when admin ended before it could
-//! (`crate::startup::begin`). The registry is built from the realms admin holds aside
+//! (`crate::startup::begin`). Files admin refuses (`crate::run_files`) hold no realm aside.
+//! The registry is built from the realms admin holds aside
 //! (`crate::startup::Starting::aside`), which include those the file could not record, so
 //! front treats a realm set aside as not ready.
 use crate::paths::Paths;
-use crate::server::io_fail;
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -59,22 +59,26 @@ fn parse(text: &str) -> Aside {
     out
 }
 
-/// The realms set aside by an earlier start.
-///
-/// # Errors
-/// `internal` when the file exists but can't be read.
-pub(crate) fn load(paths: &Paths) -> Result<Aside, NbmError> {
-    let path = file(paths);
-    match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(parse(&text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Aside::new()),
-        Err(e) => Err(io_fail("cannot read", &path, &e)),
+/// The realms set aside by an earlier start. A file admin can't read or refuses
+/// (`crate::run_files`) is logged and holds no realm aside.
+pub(crate) fn load(paths: &Paths) -> Aside {
+    match crate::run_files::read(&file(paths)) {
+        Ok(Some(text)) => parse(&text),
+        Ok(None) => Aside::new(),
+        Err(e) => {
+            eprintln!(
+                "admin: the set-aside file can't be used, so it holds no realm aside: {}",
+                e.message
+            );
+            Aside::new()
+        }
     }
 }
 
 /// When the set-aside file was last written; `None` when there is none.
 pub(crate) fn written_at(paths: &Paths) -> Option<std::time::SystemTime> {
-    std::fs::metadata(file(paths))
+    file(paths)
+        .symlink_metadata()
         .and_then(|m| m.modified())
         .ok()
 }
@@ -86,12 +90,7 @@ pub(crate) fn written_at(paths: &Paths) -> Option<std::time::SystemTime> {
 pub(crate) fn save(paths: &Paths, aside: &Aside) -> Result<(), NbmError> {
     let path = file(paths);
     if aside.is_empty() {
-        return match std::fs::remove_file(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                Err(io_fail("cannot remove", &path, &e))
-            }
-            _ => Ok(()),
-        };
+        return crate::run_files::remove(&path);
     }
     let text: String = aside
         .iter()
@@ -100,9 +99,7 @@ pub(crate) fn save(paths: &Paths, aside: &Aside) -> Result<(), NbmError> {
             format!("{kind} {} {id}\n", h.step)
         })
         .collect();
-    let tmp = paths.admin_dir().join("set-aside.new");
-    std::fs::write(&tmp, text).map_err(|e| io_fail("cannot write", &tmp, &e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| io_fail("cannot rename", &path, &e))
+    crate::run_files::replace(&path, &text)
 }
 
 const LASTS: &str = "It stays set aside across restarts of admin until then, or until the host restarts (which clears /run/niobiumm/admin/set-aside).";
@@ -118,17 +115,40 @@ const RELEASED: &str = "realm.retry_start_up has released it: its start-up work 
 const RETRY: &str =
     "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again.";
 
+/// The step a realm set aside by ends outside any realm's step is held with.
+pub(crate) const OUTSIDE: &str = "start-up";
+
+/// Why a realm held at `step` is set aside, as a clause ("two starts of admin ended ...").
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+fn why(step: &str) -> String {
+    if step == OUTSIDE {
+        "two starts of admin ended during the start-up work outside any realm's own step before it finished".to_owned()
+    } else {
+        format!("two starts of admin ended during this realm's start-up work before it finished, the last during its {step}")
+    }
+}
+
 /// The warning code of a realm set aside at start-up, in a realm's list or the instance's.
 const WARNING: &str = "realm_start_up_failed";
 
 /// The realm warning of a realm set aside at start-up; `retry` when `realm.retry_start_up`
-/// released it for the next start.
+/// released it for the next start; `stale` why the registry could not be rewritten to show
+/// it under maintenance, while that lasts.
 #[must_use]
-pub(crate) fn warning(step: &str, retry: bool) -> serde_json::Value {
+pub(crate) fn warning(step: &str, retry: bool, stale: Option<&str>) -> serde_json::Value {
     let way = if retry { RELEASED } else { RETRY };
+    let stale = stale.map_or_else(String::new, |why| {
+        format!(" Front still serves this realm: the registry could not be rewritten to show it under maintenance, which admin retries at every tick. The last failure: {}", nbm_types::logtext::one_line(why, 400))
+    });
     serde_json::json!({
         "code": WARNING,
-        "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {ENDS} {KILLED} {way} {LASTS}"),
+        "message": format!("{}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept.{stale} {ENDS} {KILLED} {way} {LASTS}", capital(&why(step))),
     })
 }
 
@@ -142,7 +162,7 @@ pub(crate) fn not_live_warning(id: &RealmId, held: &Held) -> serde_json::Value {
     serde_json::json!({
         "code": WARNING,
         "realm_id": id,
-        "message": format!("Realm {id} is no longer live, but two starts of admin in a row ended during its {}, so the clean-up of its files and keys is set aside. {ENDS} {KILLED} {way} {LASTS}", held.step),
+        "message": format!("Realm {id} is no longer live, but {}, so the clean-up of its files and keys is set aside. {ENDS} {KILLED} {way} {LASTS}", why(&held.step)),
     })
 }
 
@@ -152,7 +172,7 @@ pub(crate) fn refusal(slug: &str, step: &str, retry: bool) -> NbmError {
     NbmError::new(
         ErrorCode::RealmNotReady,
         Some("/args/realm".into()),
-        format!("Realm {slug} is set aside: two starts of admin in a row ended during its {step}, so its state is start_up_failed and nothing is retried by itself. {ENDS}"),
+        format!("Realm {slug} is set aside: {}, so its state is start_up_failed and nothing is retried by itself. {ENDS}", why(step)),
         if retry {
             RELEASED.to_owned()
         } else {
@@ -168,7 +188,7 @@ pub(crate) fn intent_refusal(slug: &str, step: &str, op: &str) -> NbmError {
     NbmError::new(
         ErrorCode::Conflict,
         Some("/args/realm".into()),
-        format!("Realm {slug} is set aside (two starts of admin in a row ended during its {step}) with an unfinished {op}, which is not retried while the realm is set aside."),
+        format!("Realm {slug} is set aside ({}) with an unfinished {op}, which is not retried while the realm is set aside.", why(step)),
         format!("Run realm.retry_start_up and restart admin: the next start's recovery finishes the {op}. Or tombstone the realm."),
     )
 }

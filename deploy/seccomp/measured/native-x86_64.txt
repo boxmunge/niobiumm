@@ -10,7 +10,6 @@ sys admin clock_nanosleep
 sys admin clone
 sys admin close
 sys admin connect
-sys admin copy_file_range
 sys admin epoll_create1
 sys admin epoll_ctl
 sys admin epoll_pwait

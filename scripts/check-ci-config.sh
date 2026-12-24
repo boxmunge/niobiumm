@@ -30,11 +30,19 @@ for cmd in 'sh scripts/check-fuzz-inventory.sh' 'sh scripts/check-old-names.sh' 
   'npx playwright install --with-deps chromium' 'npx playwright test'; do
   grep -Fq "$cmd" "$wf" || fail "ci.yml does not run '$cmd'"
 done
-# The DCO gate runs the base commit's copy of the rule and no pull-request code.
+# The DCO gate runs the base branch's workflow (pull_request_target only), checks out the base
+# commit, runs no pull-request code and uses no secrets; the rule's own test runs apart.
 dco=.github/workflows/dco.yml
+dco_triggers=$(awk '/^on:/ { on = 1; next } /^[^ ]/ { on = 0 } on' "$dco" | grep -E '^  [a-z_]+:')
+[ "$dco_triggers" = '  pull_request_target:' ] || fail "dco.yml must run on pull_request_target only"
 grep -Fq 'ref: ${{ github.event.pull_request.base.sha }}' "$dco" || fail "dco.yml's gate does not check out the base commit"
+[ "$(grep -c 'ref:' "$dco")" -eq 1 ] || fail "dco.yml checks out more than the base commit"
+grep -Fq 'persist-credentials: false' "$dco" || fail "dco.yml keeps the checkout's credentials"
+grep -Eq 'secrets\.[A-Za-z_]' "$dco" && fail "dco.yml uses a secret"
 grep -Fq "GIT_NO_REPLACE_OBJECTS: '1'" "$dco" || fail "dco.yml's gate does not set GIT_NO_REPLACE_OBJECTS"
-grep -Eq '^  dco-script-test:' "$dco" || fail "dco.yml does not run the DCO test in its own job"
+grep -Eq '^  contents: read$' "$dco" && [ "$(awk '/^permissions:/ { p = 1; next } /^[^ ]/ { p = 0 } p' "$dco" | wc -l)" -eq 1 ] \
+  || fail "dco.yml must have only contents: read"
+grep -Eq '^  dco-script-test:' .github/workflows/dco-script-test.yml || fail "dco-script-test.yml does not run the DCO test"
 # The conformance job costs capped CI minutes: it runs only on a manual dispatch.
 conf=.github/workflows/conformance.yml
 [ -f "$conf" ] || fail "$conf is missing"

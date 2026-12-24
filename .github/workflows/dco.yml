@@ -1,15 +1,17 @@
 name: dco
 # Every commit a pull request adds must be signed off (`git commit -s`). See CONTRIBUTING.md.
+# pull_request_target runs this file as the base branch has it, so a pull request can't change
+# what the gate runs. The gate checks out the base commit, fetches the head's commits as data
+# only, runs no code from the pull request and uses no secrets. The pull request's own copy of
+# the rule is tested in dco-script-test.yml.
 on:
-  pull_request:
+  pull_request_target:
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  # The gate runs the base branch's copy of the rule, from a checkout of the base commit, and
-  # runs no code from the pull request: the head's commits are fetched as data only.
   dco:
     runs-on: ubuntu-latest
     steps:
@@ -27,12 +29,3 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
           PR_LOGIN: ${{ github.event.pull_request.user.login }}
           PR_TYPE: ${{ github.event.pull_request.user.type }}
-  # The pull request's own copy of the rule and its test, in a job apart from the gate.
-  dco-script-test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - run: sh scripts/tests/test-check-dco.sh

@@ -39,8 +39,10 @@ pub fn integrity_check(store: &Store) -> Result<(), StoreError> {
 
 /// Finalise step 6: deletes every session, refresh token, family, code, gate session and
 /// ceremony, voids every invite not consumed or voided (enrolment invites included) at
-/// `epoch`, clears the outbox and sets `meta.restore_epoch`. `deny_jti` and `rate_buckets`
-/// are kept. Idempotent.
+/// `epoch`, clears the outbox, sets `meta.restore_epoch` and clears the attested head: a store
+/// these steps changed is no longer the copy its `snapshot.taken` entry names, so no later
+/// finalise places it there (a resume takes the start from its intent). `deny_jti` and
+/// `rate_buckets` are kept. Idempotent.
 ///
 /// Returns the number of sessions live at `epoch` (not ended, both expiries after it), for `Counts.sessions_ended`.
 ///
@@ -74,6 +76,11 @@ pub fn reset_runtime(tx: &Transaction, epoch: i64) -> Result<u64, StoreError> {
     )
     .map_err(|e| sq(tx, e))?;
     meta::set_restore_epoch(tx, epoch)?;
+    tx.execute(
+        "UPDATE meta SET attested_head_seq = NULL, attested_head_hash = NULL",
+        [],
+    )
+    .map_err(|e| sq(tx, e))?;
     u64::try_from(live).map_err(|_| StoreError::Tampered("negative session count".into()))
 }
 
@@ -172,8 +179,7 @@ pub fn apply(tx: &Transaction, e: &Effect<'_>, at: i64) -> Result<bool, StoreErr
             params![i64::from(on), at, user],
         ),
         Effect::PurgeRole { role } => {
-            tx.execute("DELETE FROM user_roles WHERE role = ?1", [role])
-                .map_err(|err| sq(tx, err))?;
+            crate::role_purge::purge_role(tx, role)?;
             Ok(true)
         }
     }

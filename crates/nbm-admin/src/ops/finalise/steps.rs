@@ -108,6 +108,7 @@ async fn bound(
     let journal = recorded < Step::KeysSet || recorded == Step::KeysSet && st.anchor.is_none();
     let (paths, want, s) = (ctx.paths.clone(), rec.head_before, slug.to_owned());
     let (generation, epoch) = (st.store_generation.clone(), st.restore_epoch);
+    let st = st.clone();
     let verdict = ctx.pool.run(move || {
         let p = &paths;
         if !checked_now && journal {
@@ -126,6 +127,7 @@ async fn bound(
             }
         }
         if !checked_now && recorded <= Step::Replayed {
+            super::own_frames::take_own_frames(p, &id, &st)?;
             match super::checks::store_meta(p, &id, &s) {
                 Err(e) if e.code == ErrorCode::Conflict => return Err(Fail::Ended(e)),
                 r => drop(r?),
@@ -147,10 +149,21 @@ const REV_FIX: &str =
     "Inspect the realm journal's realm.applied lines; admin never writes a revision this large.";
 
 /// Step 5: a restored older store reaches this binary's schema, each migration
-/// atomic. `Ok(Err)` is a failed migration: the store stays at its older schema.
+/// atomic, and is checkpointed so none of its frames outlive the step (a put-back store's
+/// `-wal` holds nothing of its own before the seal). `Ok(Err)` is a failed migration: the
+/// store stays at its older schema.
 fn migrate(p: &Paths, id: &RealmId, slug: &str) -> Result<Result<(), NbmError>, NbmError> {
     let mut store = open_store(&p.store(id), id, OpenMode::Admin)?;
-    Ok(migrate_store(&mut store).map(drop).map_err(|e| {
+    let migrated = migrate_store(&mut store);
+    let checkpoint = store.checkpoint_truncate();
+    if migrated.is_ok() {
+        checkpoint?;
+    } else if let Err(e) = checkpoint {
+        eprintln!(
+            "admin: restore.finalise of {slug}: no checkpoint after the failed migration: {e}"
+        );
+    }
+    Ok(migrated.map(drop).map_err(|e| {
         eprintln!("admin: restore.finalise of {slug}: the migration failed: {e}");
         refuse(
             ErrorCode::RealmNotReady,
@@ -162,8 +175,9 @@ fn migrate(p: &Paths, id: &RealmId, slug: &str) -> Result<Result<(), NbmError>, 
 }
 
 /// Steps 6–7 in one store transaction: the reset, the replay, and the intent at
-/// `replayed` with the counts, written before the commit. A replay error comes back as it
-/// is and nothing commits. Returns the last `realm.applied` configuration.
+/// `replayed` with the counts, written before the commit, then a checkpoint, as in step 5. A
+/// replay error comes back as it is and nothing commits. Returns the last `realm.applied`
+/// configuration.
 fn reset_and_replay(
     p: &Paths,
     id: &RealmId,
@@ -192,11 +206,13 @@ fn reset_and_replay(
         // `Refused` carries the error out unchanged; the transaction rolls back.
         run().map_err(StoreError::Refused)
     })?;
+    store.checkpoint_truncate()?;
     Ok((rec, st, f))
 }
 
-/// Step 8's configuration, without keys. `fresh` is the last `realm.applied` from this
-/// call's steps 6–7; a resume reads it from a store-free pass, whose counts are never used.
+/// Step 8's configuration, without keys, once no other realm holds its hosts. `fresh` is the
+/// last `realm.applied` from this call's steps 6–7; a resume reads it from a store-free pass,
+/// whose counts are never used.
 async fn base_config(
     ctx: &Ctx,
     id: RealmId,
@@ -216,7 +232,13 @@ async fn base_config(
         }
     };
     let revision = st.revision.ok_or_else(|| bad_intent("revision"))?;
-    super::rebuild::rebuild(final_config.as_ref(), entry, id, revision)
+    let cfg = super::rebuild::rebuild(final_config.as_ref(), entry, id, revision)?;
+    let realms = ctx.realms.all().0;
+    pool(ctx, move |p| {
+        super::hosts::check_hosts(p, &realms, &cfg)?;
+        Ok(cfg)
+    })
+    .await
 }
 
 /// Step 10: the re-anchor, if planned, then the witness head = the journal head

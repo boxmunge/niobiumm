@@ -11,7 +11,7 @@ use nbm_types::{ErrorCode, NbmError};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Where the walk starts (`None`: an unknown start, nothing is walked) and the
 /// `replay_until_seq` cut.
@@ -39,7 +39,8 @@ pub(crate) struct Replayed {
     /// unknown start, the last in the history.
     pub final_config: Option<Value>,
     pub max_revision: u64,
-    /// This call's rejections, for the new `journal.rejected`.
+    /// This call's rejections for the new `journal.rejected`: the first
+    /// [`REJECTED_RECORDED`] of them (`counts.rejected` counts them all).
     pub rejected_now: Vec<u64>,
 }
 
@@ -156,14 +157,17 @@ impl Walk<'_> {
             },
             RolePurged => Effect::PurgeRole { role: role? },
             RealmApplied => {
-                // Replaces the working configuration; the roles it drops lose their assignments,
-                // except to a marked skeleton, whose seal keeps them (contract §9.3 step 8).
+                // Replaces the working configuration. The roles it drops lose their holders, and
+                // so do the roles it creates, as the live apply's commit did (a role an apply
+                // creates starts with none); a marked skeleton changes neither (contract §9.3
+                // step 8).
                 let config = l
                     .subject
                     .get("config")
                     .ok_or_else(|| bad(l.seq, "config"))?;
                 let (roles, config) = (names(l.seq, Some(config), ROLES)?, applied(l));
-                for role in self.roles.difference(&roles).filter(|_| config.is_some()) {
+                let changed = self.roles.symmetric_difference(&roles);
+                for role in changed.filter(|_| config.is_some()) {
                     self.apply(l, &Effect::PurgeRole { role })?;
                 }
                 (self.roles, self.config) = (roles, config);
@@ -210,12 +214,20 @@ impl Walk<'_> {
     }
 }
 
+/// Most seqs a cut records explicitly in its `journal.rejected` lines. Every later replay
+/// skips the `front`-origin access-granting entries inside each line's window whether or not
+/// they are listed, so the list is bounded however many entries a cut rejects.
+pub(crate) const REJECTED_RECORDED: usize = 65_536;
+
 /// Pass 1's findings: earlier rejections, the highest revision, the configuration at the
 /// start and the last one. Gathered in any file order (each by its seq), so the pass can
 /// be the one that opens the history.
 #[derive(Default)]
 pub(crate) struct Pass1 {
     skip: BTreeSet<u64>,
+    /// Each earlier cut's window: its `after_seq` and the last `journal.rejected` line that
+    /// recorded it. A cut rejected every `front`-origin access-granting entry between the two.
+    windows: BTreeMap<u64, u64>,
     max_revision: u64,
     start_seen: bool,
     /// The seq and configuration of the last `realm.applied` at or before the start, and
@@ -243,6 +255,12 @@ impl Pass1 {
                 self.skip
                     .insert(s.as_u64().ok_or_else(|| bad(l.seq, "rejected"))?);
             }
+            let cut = l.subject.get("after_seq").and_then(Value::as_u64);
+            let end = self
+                .windows
+                .entry(cut.ok_or_else(|| bad(l.seq, "after_seq"))?);
+            let end = end.or_insert(l.seq);
+            *end = (*end).max(l.seq);
         }
         if l.event == Event::RealmApplied {
             let rev = l.subject.get("revision").and_then(Value::as_u64);
@@ -301,7 +319,14 @@ pub(crate) fn walk(
     if let Some((_, e)) = pass1.err {
         return Err(e);
     }
-    let (skip, max_revision) = (pass1.skip, pass1.max_revision);
+    let (skip, windows, max_revision) = (pass1.skip, pass1.windows, pass1.max_revision);
+    let granting = |l: &JournalLine| l.origin == Origin::Front && l.event.access_granting();
+    let rejected_before = |l: &JournalLine| {
+        granting(l)
+            && windows
+                .iter()
+                .any(|(cut, end)| *cut < l.seq && l.seq < *end)
+    };
     let at_start = pass1.at_start.and_then(|(_, c)| c);
     let Some(start) = plan.start else {
         return Ok(Replayed {
@@ -334,14 +359,13 @@ pub(crate) fn walk(
         if l.seq <= start.seq {
             return Ok(());
         }
-        if skip.contains(&l.seq) {
+        if skip.contains(&l.seq) || rejected_before(l) {
             bump(&mut w.counts.skipped);
-        } else if plan.until.is_some_and(|u| l.seq > u)
-            && l.origin == Origin::Front
-            && l.event.access_granting()
-        {
+        } else if plan.until.is_some_and(|u| l.seq > u) && granting(l) {
             bump(&mut w.counts.rejected);
-            rejected_now.push(l.seq);
+            if rejected_now.len() < REJECTED_RECORDED {
+                rejected_now.push(l.seq);
+            }
         } else if w.step(l)? {
             bump(&mut w.counts.replayed);
         } else {

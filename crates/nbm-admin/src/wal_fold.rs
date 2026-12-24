@@ -208,3 +208,36 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     eprintln!("admin: {id}: the store's own -wal was folded into it");
     Ok(())
 }
+
+/// The `meta` the store of `id` reads as through its `-wal`, from a private folded copy of
+/// both (as [`settle`] makes one); the store and its `-wal` are left as they are. A copy that
+/// fails a check is `conflict`, as a `-wal` that isn't the store's own.
+///
+/// # Errors
+/// `conflict` for a copy that fails its checks or a file that is gone; an I/O failure
+/// otherwise.
+pub(crate) fn folded_meta(paths: &Paths, id: &RealmId) -> Result<Meta, NbmError> {
+    let to_nbm = |e: StoreError| -> NbmError { e.into() };
+    let stores = stores_dir(paths, &to_nbm)?;
+    let work = WorkDir::make(&stores)?;
+    for suffix in ["", "-wal"] {
+        let name = cstring(format!("{id}.sqlite{suffix}"))?;
+        let path = paths.stores_dir().join(format!("{id}.sqlite{suffix}"));
+        let mut src = stores
+            .open_entry(&name)
+            .map_err(|e| io_fail("cannot read", &path, &e))?
+            .ok_or_else(|| foreign(paths, id, "a file it needs is gone"))?;
+        let copy = work.dir.path().join(format!("{id}.sqlite{suffix}"));
+        let mut f = work
+            .dir
+            .create_file(&name, 0o600)
+            .map_err(|e| io_fail("cannot create", &copy, &e))?;
+        check_fresh(&f, &copy)?;
+        std::io::copy(&mut src, &mut f).map_err(|e| io_fail("cannot copy", &path, &e))?;
+    }
+    match fold_private_copy(&work.dir.path().join(format!("{id}.sqlite")), id) {
+        Ok(m) => Ok(m),
+        Err(StoreError::Tampered(why)) => Err(foreign(paths, id, &why)),
+        Err(e) => Err(e.into()),
+    }
+}

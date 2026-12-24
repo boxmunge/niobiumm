@@ -10,7 +10,7 @@ use nbm_journal::{
     JournalLine,
 };
 use nbm_store::witness::{head_to_value, hex32};
-use nbm_store::{audit, meta, open_store, restore, Head, Meta, OpenMode, StoreError};
+use nbm_store::{audit, content, meta, open_store, restore, Head, Meta, OpenMode, StoreError};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
@@ -156,6 +156,16 @@ pub(super) fn store_error(slug: &str) -> impl Fn(StoreError) -> NbmError + '_ {
 
 /// Check 2's store half: the defensive open, `PRAGMA integrity_check` and the audit tail.
 pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta, NbmError> {
+    store_read(paths, id, slug, false).map(|(m, _)| m)
+}
+
+/// [`store_meta`], with the store's member digest (`nbm_store::content`) when `digest`.
+fn store_read(
+    paths: &Paths,
+    id: &RealmId,
+    slug: &str,
+    digest: bool,
+) -> Result<(Meta, Option<[u8; 32]>), NbmError> {
     let to_nbm = store_error(slug);
     crate::wal_verdict::own_wal(paths, id, true).map_err(|e| match e {
         StoreError::Tampered(m) => refuse(
@@ -171,9 +181,16 @@ pub(super) fn store_meta(paths: &Paths, id: &RealmId, slug: &str) -> Result<Meta
     store
         .read_tx(|tx| {
             audit_tail(tx)?;
-            meta::get(tx)
+            let d = digest.then(|| content::member_digest(tx)).transpose()?;
+            Ok((meta::get(tx)?, d))
         })
         .map_err(&to_nbm)
+}
+
+/// The `details.content` a `snapshot.taken` entry records for a copy whose member digest is
+/// `digest`.
+pub(crate) fn content_detail(digest: &[u8; 32]) -> Value {
+    json!({"v": content::MEMBER_DIGEST_VERSION, "sha256": hex32(digest)})
 }
 
 /// Why the journal doesn't cover the restored store.
@@ -184,6 +201,8 @@ enum Why {
     Superseded(i64),
     Unattested,
     NotInJournal,
+    /// The store doesn't hold the member rows its `snapshot.taken` entry recorded.
+    Changed,
     /// No witness head, beside the realm's other files on this box.
     NoWitnessHead,
 }
@@ -197,10 +216,15 @@ fn gap(slug: &str, why: Why) -> Result<NbmError, NbmError> {
         }
         Why::Missing => (format!("Realm {slug} has no revocation journal, so revocations made after this backup can't be re-applied."), backup()),
         Why::Unattested => (format!("The restored store of {slug} has no attested journal head (a raw copy, not an export.snapshot)."), backup()),
+        Why::Changed => (format!("The restored store of {slug} doesn't hold the members, passkeys and roles its export.snapshot held when it was taken (changed since, or not that copy)."), backup()),
         Why::NotInJournal => (format!("The revocation journal of {slug} doesn't contain the restored store's attested head (a journal older than the backup, or a head no snapshot recorded)."), backup()),
         Why::NoWitnessHead => (format!("The witness head of {slug} is missing while this box still holds the realm's generation witness or configuration, so the journal can't be shown to be the last one committed."), "the end of this journal".into()),
     };
-    let fix = format!("Put back the newest off-box copy of the journal, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.");
+    let first = match why {
+        Why::Changed => "Put the export.snapshot file back as it was exported",
+        _ => "Put back the newest off-box copy of the journal",
+    };
+    let fix = format!("{first}, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.");
     Ok(refuse(
         ErrorCode::Conflict,
         "/args/accept_journal_gap",
@@ -288,7 +312,11 @@ pub(crate) fn check(
 ) -> Result<Coverage, NbmError> {
     let witness = read_head(&paths.witness_dir(), id);
     let w = witness.as_ref().ok().copied().flatten();
-    let meta = store_meta(paths, id, slug);
+    let read = store_read(paths, id, slug, true);
+    let (meta, digest) = match read {
+        Ok((m, d)) => (Ok(m), d),
+        Err(e) => (Err(e), None),
+    };
     let want = a
         .expected_journal_head
         .as_ref()
@@ -301,8 +329,9 @@ pub(crate) fn check(
         Some(json!({"generation_sha256": gen, "head": head}))
     });
     let mut expected_found = false;
-    // The seq of the `snapshot.taken` entry naming this store.
+    // The seq of the `snapshot.taken` entry naming this store, and the content it recorded.
     let mut taken: Option<u64> = None;
+    let mut recorded: Option<Value> = None;
     // Each earlier cut: (the cut, the seq of the `journal.rejected` that recorded it).
     let mut windows: Vec<(u64, u64)> = Vec::new();
     // The age of the file holding the attested head's line, and the `at` of its last line.
@@ -315,6 +344,7 @@ pub(crate) fn check(
         }
         if line.event == Event::SnapshotTaken && taken_subject.as_ref() == Some(&line.subject) {
             taken = Some(line.seq);
+            recorded = line.details.get("content").cloned();
         }
         if line.event == Event::JournalRejected {
             if let Some(cut) = line.subject.get("after_seq").and_then(Value::as_u64) {
@@ -352,6 +382,13 @@ pub(crate) fn check(
             DAMAGE_FIX,
         ));
     }
+    // An entry that recorded the copy's member rows places only a store that still holds
+    // them; entries from before it did place by generation and head alone.
+    let changed = match (&recorded, digest) {
+        (Some(r), Some(d)) => taken.is_some() && *r != content_detail(&d),
+        _ => false,
+    };
+    let taken = taken.filter(|_| !changed);
     let start = start.filter(|_| taken.is_some());
     let no_head =
         w.is_none() && history.as_ref().is_some_and(|h| h.head().seq > 0) && lives_here(paths, id);
@@ -360,6 +397,7 @@ pub(crate) fn check(
         (Some(_), Some((age, at))) if age > 0 => Some(Why::Superseded(at)),
         (Some(_), Some(_)) if no_head => Some(Why::NoWitnessHead),
         (Some(_), Some(_)) => None,
+        (Some(_), None) if changed => Some(Why::Changed),
         (Some(_), None) if m.attested_head.is_none() => Some(Why::Unattested),
         (Some(_), None) => Some(Why::NotInJournal),
     };

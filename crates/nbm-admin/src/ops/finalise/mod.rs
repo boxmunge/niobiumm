@@ -2,7 +2,9 @@
 //! and a fresh call's start; `steps` runs steps 5–11 for a fresh call and a resume.
 mod arrivals;
 mod checks;
+mod hosts;
 mod instance_head;
+mod own_frames;
 mod rebuild;
 mod replay;
 mod resume;
@@ -10,6 +12,7 @@ mod seal;
 mod steps;
 mod supersede;
 
+pub(crate) use checks::content_detail;
 pub(crate) use resume::resume;
 pub(crate) use steps::run_steps;
 
@@ -308,8 +311,9 @@ pub(crate) struct FinaliseState {
     /// From step 6's reset.
     pub sessions_ended: Option<u64>,
     pub keys_retired: Option<u64>,
-    /// Kept whole, in the shape the previous release writes and reads, so that release can
-    /// still resume an intent written here. Its size stays within the journal quota.
+    /// The seqs the cut records explicitly, at most `replay::REJECTED_RECORDED`, in the
+    /// shape the previous release writes and reads, so that release can still resume an
+    /// intent written here.
     pub rejected: Vec<u64>,
     pub revision: Option<u64>,
     pub configuration: Option<String>,

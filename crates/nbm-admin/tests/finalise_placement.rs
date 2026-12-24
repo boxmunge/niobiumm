@@ -1,0 +1,110 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+//! What restore.finalise accepts of a put-back store and of the configuration it rebuilds: a
+//! store is placed by its snapshot's entry only while it holds that copy's member rows, and a
+//! rebuilt configuration never takes a gate host another realm holds.
+mod common;
+use common::apply::*;
+use common::restore::*;
+use nbm_testkit::seed::member_sql;
+use serde_json::{json, Value};
+
+const U: &str = "01jf1000000000000000000001";
+
+/// A put-back export whose member rows were changed afterwards is not placed: without a
+/// confirmed gap it is refused, and a cut is refused on it.
+#[tokio::test]
+async fn a_put_back_store_with_other_member_rows_is_not_placed() {
+    let l = live().await;
+    let id = shop(&l).await;
+    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
+    c.execute_batch(&member_sql(U, "Una", false, 1, 1)).unwrap();
+    drop(c);
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
+        let c = rusqlite::Connection::open(e.store_path(&id)).unwrap();
+        c.execute_batch(&format!("INSERT INTO user_roles VALUES ('{U}', 'admin');"))
+            .unwrap();
+    })
+    .await;
+    let gap = finalise(&r.admin, json!({"realm": "shop"})).await;
+    assert_eq!(
+        refused(&gap),
+        ("conflict".into(), Some("/args/accept_journal_gap".into())),
+        "{gap}"
+    );
+    let msg = gap["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("doesn't hold the members"), "{gap}");
+    let head = l.journal_lines(&id).len();
+    let cut = finalise(&r.admin, json!({"realm": "shop", "replay_until_seq": head})).await;
+    assert_eq!(
+        refused(&cut),
+        ("conflict".into(), Some("/args/replay_until_seq".into())),
+        "{cut}"
+    );
+}
+
+/// The same export, unchanged, is placed and finalised as `complete`.
+#[tokio::test]
+async fn an_unchanged_put_back_export_is_placed() {
+    let l = live().await;
+    let id = shop(&l).await;
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    let done = ok(
+        "restore.finalise",
+        &finalise(&r.admin, json!({"realm": "shop"})).await,
+    );
+    assert_eq!(done["journal"], "complete");
+}
+
+fn blog_spec(route_host: &str) -> Value {
+    json!({
+        "auth_host": "blog-auth.example.com",
+        "display_name": "Blog",
+        "clients": [client("blog", &[], &[], json!([{"host": route_host, "route_id": "web", "roles": []}]))]
+    })
+}
+
+/// A journal older than the box (an off-box copy on a rebuilt box) names a gate host another
+/// realm took since: the configuration is not written and the finalise stays open.
+#[tokio::test]
+async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
+    let l = live().await;
+    let id = shop(&l).await;
+    ok(
+        "realm.apply",
+        &l.apply(args("blog", 0, blog_spec("blog.example.com"), None))
+            .await,
+    );
+    let snap = snapshot(&l, "shop").await;
+    let old_journal = l.env.root.join("old-journal.jsonl");
+    std::fs::copy(l.env.journal_path(&id), &old_journal).unwrap();
+    let mut spec = shop_spec();
+    spec["clients"][0]["gate_routes"][0]["host"] = json!("shop2.example.com");
+    ok("realm.apply", &l.apply(args("shop", 1, spec, None)).await);
+    ok(
+        "realm.apply",
+        &l.apply(args("blog", 1, blog_spec("shop.example.com"), None))
+            .await,
+    );
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
+        std::fs::copy(&old_journal, e.journal_path(&id)).unwrap();
+        for ext in ["head", "gen"] {
+            std::fs::remove_file(e.lib(&format!("witness/{id}.{ext}"))).unwrap();
+        }
+    })
+    .await;
+    let args = json!({"realm": "shop", "accept_journal_gap": true});
+    let held = finalise(&r.admin, args).await;
+    assert_eq!(
+        refused(&held),
+        ("conflict".into(), Some("/args/realm".into())),
+        "{held}"
+    );
+    let msg = held["error"]["message"].as_str().unwrap();
+    assert!(
+        msg.contains("shop.example.com") && msg.contains("blog"),
+        "{held}"
+    );
+    assert!(r.env.lib(&format!("witness/{id}.intent")).exists());
+}

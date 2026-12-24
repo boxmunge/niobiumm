@@ -91,7 +91,7 @@ test("a new member creates a passkey on the enrolment page and lands on the app"
   await expect(step).toBeVisible();
   await expect(step.locator("input")).toHaveValue("Eve");
   // The registration's ceremony starts only when the person presses, never with the page;
-  // the first press readies it and asks for another press.
+  // the press waits for it and goes on to the authenticator: one press is enough.
   const starts = [];
   page.on("request", (r) => {
     if (new URL(r.url()).pathname === `${PAGE}/start`) starts.push(r);
@@ -102,9 +102,8 @@ test("a new member creates a passkey on the enrolment page and lands on the app"
   const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/start`);
   await button.click();
   expect((await started).status()).toBe(200);
-  await expect(button).toBeEnabled();
-  await button.click();
   await page.waitForURL(isCallback, { timeout: 30000, waitUntil: "commit" });
+  expect(starts).toHaveLength(1);
   landed(before, state);
 });
 
@@ -118,13 +117,11 @@ test("signed out, an existing member claims a second enrolment by signing in", a
   const claim = page.locator("button[data-claim-start]");
   await expect(claim).toBeVisible();
   // The sign-in's ceremony starts only when the button is pressed, never with the page; the
-  // first press readies it and asks for another press.
+  // press waits for it and goes on, so the passkey the first test created answers the page's
+  // sign-in from one press.
   const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/claim/start`);
   await claim.click();
   expect((await started).status()).toBe(200);
-  await expect(claim).toBeEnabled();
-  // The passkey the first test created answers the page's sign-in.
-  await claim.click();
   await page.waitForURL(isCallback, { timeout: 30000, waitUntil: "commit" });
   landed(before, state);
 });

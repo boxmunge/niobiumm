@@ -3,8 +3,11 @@
 //
 // A browser honours a passkey prompt only while the press that asked for it is fresh, so the
 // first thing a press waits for is always the authenticator. Every ceremony a page may need is
-// started before the press: when the page loads, and again while it sits idle. A press that
-// finds none ready starts one and asks for another press.
+// started before the press: when the page loads, and again while it sits idle, or, on pages
+// that start one only for the person, as they start pressing. A press that finds none ready
+// waits for the one starting (or starts one); when it is ready while the press still counts as
+// fresh (where the browser says so), the press goes on to the authenticator, and otherwise it
+// asks for another press.
 //
 // This file is the first part of a page script: the Rust side wraps it, the ceremony modes
 // (ceremonies.js) and any page-specific part (admin.js) after it, in one function, then sets
@@ -40,23 +43,33 @@ const whileIdle = (tick) => {
 };
 
 // Keeps one server ceremony ready. `start` resolves like postJson; `live` is the ready
-// ceremony or null; `drop` forgets it once a finish has been sent for it.
+// ceremony or null; `pending` the start under way or null (a settled start is never pending,
+// so one whose ceremony has grown too old is started again); `drop` forgets the ceremony once
+// a finish has been sent for it. Only the latest start makes its ceremony the ready one.
 const keeper = (start) => {
   let current = null;
   let startedAt = 0;
+  let inflight = null;
   return {
     live: () => (current && Date.now() - startedAt < LIVE_MS ? current : null),
+    pending: () => inflight,
     drop: () => {
       current = null;
     },
-    begin: async () => {
+    begin: () => {
       current = null;
-      const started = await start();
-      if (started.ok) {
-        current = started.data;
-        startedAt = Date.now();
-      }
-      return started;
+      const run = (async () => {
+        const started = await start();
+        if (inflight !== run) return started;
+        inflight = null;
+        if (started.ok) {
+          current = started.data;
+          startedAt = Date.now();
+        }
+        return started;
+      })();
+      inflight = run;
+      return run;
     },
   };
 };
@@ -201,10 +214,16 @@ const setup = (form) => {
   const declined = (e) => ({ ok: false, status: 0, error: { code: "cancelled", message: declinedMsg(e) } });
 
   // Waits for `starting` (a ceremony start) and makes it the press's answer: the start's
-  // refusal, or, now that a ceremony is ready, a request to press again.
-  const ready = async (starting) => {
+  // refusal; or, with `ceremony` (its keeper) and `go`, the press going on to `go` with the
+  // ready ceremony while the browser still counts the press as fresh (it says so through
+  // navigator.userActivation; a browser that does not say is asked again); or a request to
+  // press again.
+  const ready = async (starting, ceremony, go) => {
     const started = await starting;
     if (!started.ok) return started;
+    const live = ceremony ? ceremony.live() : null;
+    const fresh = navigator.userActivation ? navigator.userActivation.isActive : false;
+    if (live && go && fresh) return go(live);
     return { ok: false, status: 0, error: { code: "again", message: say("msg.press_again") } };
   };
 

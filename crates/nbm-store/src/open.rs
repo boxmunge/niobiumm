@@ -27,6 +27,8 @@ pub struct Store {
     realm_id: String,
     /// Extra `(version, hash)` pairs known to this store (migration targets).
     pub(crate) extra_hashes: Vec<(u32, [u8; 32])>,
+    /// Dropped after `conn`, so it is held until the connection has closed.
+    _held: crate::open_conns::Held,
 }
 
 const STORE_MODE: u32 = 0o660;
@@ -160,6 +162,7 @@ pub(crate) fn verify(
             "the store's schema differs from the expected schema".into(),
         ));
     }
+    crate::meta_page::on_page_two(conn)?;
     verify_meta(conn, realm_id, uv)
 }
 
@@ -409,6 +412,8 @@ fn open_store_with(
     };
     #[cfg(test)]
     BEFORE_CONNECT.with(|h| h.borrow_mut().take().map(|f| f(path)));
+    // Taken before the connection opens and dropped after it closes, on every outcome.
+    let held = crate::open_conns::Held::new(path);
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
@@ -447,6 +452,7 @@ fn open_store_with(
         mode,
         realm_id,
         extra_hashes: Vec::new(),
+        _held: held,
     })
 }
 
@@ -555,6 +561,7 @@ impl Store {
             mode,
             realm_id,
             extra_hashes,
+            ..
         } = self;
         let path = conn.path().map(PathBuf::from).unwrap_or_default();
         let sq = |e| StoreError::Sqlite {

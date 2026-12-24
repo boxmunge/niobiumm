@@ -36,6 +36,7 @@ pub mod meta;
 mod meta_page;
 mod migrate;
 mod open;
+mod open_conns;
 pub mod outbox;
 mod place;
 mod pool;

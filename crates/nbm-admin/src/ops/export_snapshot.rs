@@ -27,10 +27,18 @@ use nbm_types::{Clock, ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The intent op of the `snapshot.taken` commit.
 pub(crate) const SNAPSHOT_OP: &str = "export.snapshot";
+
+/// How long after the request arrives the store's copy must have finished, waits for the
+/// realm lock and a store thread included; past it the op answers `store_settling`. What
+/// follows (the copy's digests, `snapshot.taken`, publishing) reads a file written within
+/// it, so the answer comes well before the control plane's 45-second timeout.
+pub(crate) const COPY_DEADLINE: Duration = Duration::from_secs(20);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,9 +81,49 @@ struct Job {
     clock: Arc<dyn Clock + Send + Sync>,
     actor: String,
     args: Value,
+    /// When the request arrived ([`COPY_DEADLINE`]).
+    started: Instant,
+}
+
+impl Job {
+    /// Runs `f` within what is left of [`COPY_DEADLINE`]. A failure once it has passed
+    /// (a statement or copy step stopped by the budget) answers `store_settling`.
+    fn by_deadline<T>(&self, f: impl FnOnce() -> Result<T, NbmError>) -> Result<T, NbmError> {
+        let left = COPY_DEADLINE.saturating_sub(self.started.elapsed());
+        let out = if left.is_zero() {
+            Err(NbmError::new(
+                ErrorCode::Internal,
+                None,
+                "no time was left",
+                "",
+            ))
+        } else {
+            nbm_store::within(left, f)
+        };
+        out.map_err(|e| {
+            if e.code != ErrorCode::Internal || self.started.elapsed() < COPY_DEADLINE {
+                return e;
+            }
+            eprintln!(
+                "admin: export.snapshot of {}: stopped at its deadline: {}",
+                self.slug, e.message
+            );
+            NbmError::new(
+                ErrorCode::StoreSettling,
+                Some("/args/realm".into()),
+                format!(
+                    "The copy of realm {}'s store did not finish within {} seconds of the request, so nothing was kept.",
+                    self.slug,
+                    COPY_DEADLINE.as_secs()
+                ),
+                "Retry export.snapshot up to 3 times, 10 seconds apart. If it is still refused, tell the owner: the realm's store is being written heavily, or the data disk is slow.",
+            )
+        })
+    }
 }
 
 pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
+    let started = Instant::now();
     let a: Args = parse_args(&req.args)?;
     let slug = a.realm.as_str();
     let (id, _, too_new) = resolve(ctx, &a.realm)?;
@@ -101,6 +149,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         clock: Arc::clone(&ctx.clock),
         actor: req.actor.clone(),
         args: req.args.clone(),
+        started,
     };
     let copied = match precheck(ctx, id).await? {
         None => Ok(ctx.pool.run(move || ready_copy(&job)).await),
@@ -146,22 +195,21 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
 
 type Copied = (Head, Option<u64>, SnapshotCopy);
 
-/// Flushes, copies and journals `snapshot.taken`, all on one locked journal file.
+/// Flushes, copies and journals `snapshot.taken`, all on one locked journal file. The open,
+/// flush and copy run by [`COPY_DEADLINE`].
 fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     crate::space::before_commit(&j.paths);
-    let mut store =
-        crate::wal_verdict::open_checked(&j.paths, &j.id).map_err(store_err(&j.slug))?;
-    let mut journal = JournalFile::open(&j.paths.realm_journal(&j.id))?;
-    let mut c = CommitCtx {
-        journal: &mut journal,
-        realm_id: &j.id,
-        witness_dir: &j.paths.witness_dir(),
-        clock: &*j.clock,
-        actor: Actor::Socket(&j.actor),
-    };
-    let head = commit(&mut c, &mut store, None)?;
-    let copy =
-        write_snapshot(&store, &j.tmp, j.generation, Some(head)).map_err(store_err(&j.slug))?;
+    let witness = j.paths.witness_dir();
+    let (mut store, mut journal, head, copy) = j.by_deadline(|| {
+        let mut store =
+            crate::wal_verdict::open_checked(&j.paths, &j.id).map_err(store_err(&j.slug))?;
+        let mut journal = JournalFile::open(&j.paths.realm_journal(&j.id))?;
+        let head = commit(&mut ctx_of(j, &witness, &mut journal), &mut store, None)?;
+        let copy =
+            write_snapshot(&store, &j.tmp, j.generation, Some(head)).map_err(store_err(&j.slug))?;
+        Ok((store, journal, head, copy))
+    })?;
+    let mut c = ctx_of(j, &witness, &mut journal);
     fault_point!("export_snapshot.copied");
     // What the copy holds, so finalise places only this copy by the entry (`content`).
     let content = nbm_store::content::file_member_digest(&j.tmp).map_err(store_err(&j.slug))?;
@@ -188,6 +236,16 @@ fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     // `snapshot.taken` is the commit's last line.
     let taken = commit(&mut c, &mut store, Some(op))?;
     Ok((head, Some(taken.seq), copy))
+}
+
+fn ctx_of<'a>(j: &'a Job, witness_dir: &'a Path, journal: &'a mut JournalFile) -> CommitCtx<'a> {
+    CommitCtx {
+        journal,
+        realm_id: &j.id,
+        witness_dir,
+        clock: &*j.clock,
+        actor: Actor::Socket(&j.actor),
+    }
 }
 
 /// The copy of a realm awaiting finalise: no flush, no journal line, nothing attested. Only
@@ -222,7 +280,8 @@ fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
     if let Ok(gen) = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation)) {
         refuse_witnessed(j, witness, gen)?;
     }
-    let copy = write_snapshot(&store, &j.tmp, j.generation, None).map_err(&to_nbm)?;
+    let copy =
+        j.by_deadline(|| write_snapshot(&store, &j.tmp, j.generation, None).map_err(&to_nbm))?;
     let nothing = Head {
         seq: 0,
         hash: ZERO_HASH,
@@ -261,7 +320,11 @@ fn finish(s: &Staged) -> Result<([u8; 32], u64), NbmError> {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    #![allow(
+        clippy::unwrap_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects
+    )]
     use super::*;
 
     /// A store not in WAL mode that carries the witness generation is refused before it is
@@ -291,9 +354,38 @@ mod tests {
             clock: Arc::new(nbm_types::SystemClock),
             actor: "test".into(),
             args: json!({}),
+            started: Instant::now(),
         };
         let e = awaiting_copy(&job).err().unwrap();
         assert_eq!(e.code, ErrorCode::RealmNotReady, "{}", e.message);
         assert_eq!(std::fs::read(paths.store(&id)).unwrap(), before);
+    }
+
+    /// Work that starts or fails after the copy's deadline answers `store_settling`, and an
+    /// answer of its own before it is kept.
+    #[test]
+    fn work_past_the_copy_deadline_answers_store_settling() {
+        let d = tempfile::tempdir().unwrap();
+        let late = Instant::now()
+            .checked_sub(COPY_DEADLINE + Duration::from_secs(1))
+            .unwrap();
+        let job = |started| Job {
+            tmp: d.path().join("tmp.sqlite"),
+            paths: Paths::new(d.path().to_path_buf()),
+            slug: "shop".into(),
+            id: RealmId::parse("rlm_01jf0000000000000000000000").unwrap(),
+            generation: [1; 32],
+            clock: Arc::new(nbm_types::SystemClock),
+            actor: "test".into(),
+            args: json!({}),
+            started,
+        };
+        let e = job(late).by_deadline(|| Ok(())).unwrap_err();
+        assert_eq!(e.code, ErrorCode::StoreSettling);
+        assert_eq!(e.field.as_deref(), Some("/args/realm"));
+        let e = job(Instant::now())
+            .by_deadline::<()>(|| Err(conflict("c".into(), "f")))
+            .unwrap_err();
+        assert_eq!(e.code, ErrorCode::Conflict);
     }
 }

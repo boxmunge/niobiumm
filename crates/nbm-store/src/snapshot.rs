@@ -1,11 +1,12 @@
 //! A self-contained copy of a store with a fresh data generation (export.snapshot).
+use crate::admin_conn::{call_over, configure_admin_conn};
 use crate::error::StoreError;
 use crate::meta::{self, Head};
 use crate::open::{refuse_leftover_sidecars, sidecar, verify, Store};
+use crate::wal_guard::open_main_file;
 use nbm_types::{ErrorCode, NbmError};
 use rusqlite::backup::{Backup, StepResult};
-use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, Transaction};
 use std::fs::{self, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -18,15 +19,18 @@ pub struct SnapshotCopy {
 }
 
 /// Copies `src` with SQLite's online backup API into `dest` (created new: mode 0640,
-/// fails if it exists), re-verifies the copy (schema hash, `meta.realm_id`), then in the
-/// copy sets `data_generation = generation` and `attested_head = attested`, puts it in WAL
-/// mode (the only mode admin opens a store in), closes it, which checkpoints the WAL into
-/// the file and leaves one self-contained file, and fsyncs it.
+/// fails if it exists), in steps within the caller's budget ([`crate::within`]) and from one
+/// read transaction of the source, re-verifies the copy (schema hash, `meta.realm_id`), then
+/// in the copy sets `data_generation = generation` and `attested_head = attested`, puts it in
+/// WAL mode (the only mode admin opens a store in), closes it, which checkpoints the WAL into
+/// the file and leaves one self-contained file, fsyncs it and checks it again as admin reads
+/// a store's main file. The copy's connection has admin's settings.
 /// On any error `dest` is removed.
 ///
 /// # Errors
-/// `Io` when `dest` exists or can't be written, `Tampered` when the copy fails
-/// verification, `Sqlite` otherwise.
+/// `Refused` (`store_settling`) when the store is larger than [`STORE_CAP_BYTES`] or the
+/// budget ran out before the copy finished; `Io` when `dest` exists or can't be written,
+/// `Tampered` when the copy fails verification, `Sqlite` otherwise.
 pub fn write_snapshot(
     src: &Store,
     dest: &Path,
@@ -58,130 +62,96 @@ pub fn write_snapshot(
     built
 }
 
-/// How many times the data it holds a file may read as. A file whose length runs past it is
-/// mostly holes, which a store never is.
-const DATA_ALLOWANCE: u64 = 4;
+/// The largest store `export.snapshot` copies, in bytes (pages times page size): well past
+/// what a realm reaches within its limits (contract 2.8), so only a store whose page count
+/// was inflated by its files (holes read as zero pages) reaches it.
+pub const STORE_CAP_BYTES: u64 = 4 << 30;
 
-/// The most extents [`data_bytes`] walks before it counts the rest of a file as [`Rest`] says.
-const MAX_EXTENTS: usize = 4_096;
+/// Pages copied per step; the call's budget ([`crate::within`]) is checked between steps.
+const STEP_PAGES: std::ffi::c_int = 256;
 
-/// How [`data_bytes`] counts the rest of a file past [`MAX_EXTENTS`] extents: the caller
-/// chooses the direction its bound may be wrong in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Rest {
-    /// As data, so the measure is never less than the file holds: for a bound that allows.
-    Data,
-    /// As no data, so the measure is never more than the file holds: for a bound that
-    /// refuses.
-    NoData,
+#[cfg(test)]
+thread_local! {
+    /// Test hook: a pause after each step of a copy on this thread.
+    pub(crate) static STEP_PAUSE: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
-/// The bytes of the file at `path` that are not holes, measured with `SEEK_DATA` and
-/// `SEEK_HOLE`, so a filesystem that compresses what it stores, or counts its allocation
-/// late, measures a store by what it holds. A filesystem that stores an all-zero block as a
-/// hole counts that block as none. `0` for a file that doesn't exist. After
-/// [`MAX_EXTENTS`] extents the rest of the file counts as `rest` says, so the walk stays
-/// short.
-///
-/// # Errors
-/// `Io` when the file can't be opened or measured, `Tampered` when it is not a regular file
-/// (it is neither read nor seeked).
-pub fn data_bytes(path: &Path, rest: Rest) -> Result<u64, StoreError> {
-    data_bytes_within(path, MAX_EXTENTS, rest)
+/// The retryable refusal of a copy: nothing was kept.
+fn settling(path: &Path, why: String) -> StoreError {
+    StoreError::Refused(NbmError::new(
+        ErrorCode::StoreSettling,
+        Some("/args/realm".into()),
+        format!("{}: {why}, so nothing was kept.", path.display()),
+        "Retry export.snapshot up to 3 times, 10 seconds apart. If it is still refused, tell the owner: the store's files are being written heavily, are larger than a store is copied, or the data disk is slow.",
+    ))
 }
 
-fn data_bytes_within(path: &Path, max_extents: usize, rest: Rest) -> Result<u64, StoreError> {
-    use rustix::fs::{FileType, Mode, OFlags, SeekFrom};
-    let fd = match rustix::fs::open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::NOENT) => return Ok(0),
-        Err(e) => return Err(StoreError::io(path, e.into())),
+/// The pages of the store in `tx`'s snapshot, refused past [`STORE_CAP_BYTES`].
+fn pages_to_copy(tx: &Transaction, path: &Path) -> Result<i64, StoreError> {
+    let q = |sql: &str| {
+        tx.query_row(sql, [], |r| r.get::<_, i64>(0))
+            .map_err(|e| StoreError::sqlite(tx, e))
     };
-    let st = rustix::fs::fstat(&fd).map_err(|e| StoreError::io(path, e.into()))?;
-    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+    let (pages, size) = (q("PRAGMA page_count")?, q("PRAGMA page_size")?);
+    let (Ok(n), Ok(each)) = (u64::try_from(pages), u64::try_from(size)) else {
         return Err(StoreError::Tampered(format!(
-            "{} is not a regular file",
+            "{}: {pages} pages of {size} bytes",
             path.display()
         )));
-    }
-    let len = u64::try_from(st.st_size).unwrap_or(0);
-    let (mut at, mut data) = (0u64, 0u64);
-    for _ in 0..max_extents {
-        if at >= len {
-            return Ok(data);
-        }
-        let start = match rustix::fs::seek(&fd, SeekFrom::Data(at)) {
-            Ok(s) => s,
-            // No data past `at`: the rest is a hole.
-            Err(rustix::io::Errno::NXIO) => return Ok(data),
-            Err(e) => return Err(StoreError::io(path, e.into())),
-        };
-        let end = rustix::fs::seek(&fd, SeekFrom::Hole(start))
-            .map_err(|e| StoreError::io(path, e.into()))?
-            .min(len);
-        data = data.saturating_add(end.saturating_sub(start));
-        if end <= at {
-            return Ok(data);
-        }
-        at = end;
-    }
-    Ok(match rest {
-        Rest::Data => data.saturating_add(len.saturating_sub(at)),
-        Rest::NoData => data,
-    })
-}
-
-/// The bytes a file can really hold: its length, but no more than `DATA_ALLOWANCE` times the
-/// data it holds, so a file extended with holes counts as what it holds.
-fn held_bytes(path: &Path) -> Result<u64, StoreError> {
-    let len = match fs::symlink_metadata(path) {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(StoreError::io(path, e)),
     };
-    Ok(len.min(data_bytes(path, Rest::Data)?.saturating_mul(DATA_ALLOWANCE)))
+    if n.saturating_mul(each) > STORE_CAP_BYTES {
+        return Err(settling(
+            path,
+            format!(
+                "the store says it has {pages} pages of {size} bytes, more than the {STORE_CAP_BYTES} bytes a store is copied up to"
+            ),
+        ));
+    }
+    Ok(pages)
 }
 
-/// The most pages the store's main file and `-wal` together can hold, counted from the data
-/// they hold, not their length alone. A store that says it has more is refused before
-/// anything is copied, with the retryable `store_settling`: it reads like a store's files
-/// changing under the count, or a filesystem that reports its data unusually, not like a
-/// store that failed its checks.
-fn most_pages(src: &Store) -> Result<u64, StoreError> {
-    let conn = src.conn();
-    let path = conn
-        .path()
-        .map(std::path::PathBuf::from)
-        .unwrap_or_default();
-    let bytes = held_bytes(&path)?.saturating_add(held_bytes(&sidecar(&path, "-wal"))?);
-    let (pages, size): (i64, i64) = src.read_tx(|tx| {
-        let q = |sql: &str| {
-            tx.query_row(sql, [], |r| r.get::<_, i64>(0))
-                .map_err(|e| StoreError::sqlite(tx, e))
-        };
-        Ok((q("PRAGMA page_count")?, q("PRAGMA page_size")?))
-    })?;
-    let size = u64::try_from(size)
-        .ok()
-        .filter(|s| *s > 0)
-        .ok_or_else(|| StoreError::Tampered(format!("{}: page size {size}", path.display())))?;
-    let most = bytes.checked_div(size).unwrap_or(0).saturating_add(1);
-    if u64::try_from(pages).map_or(true, |p| p > most) {
-        return Err(StoreError::Refused(NbmError::new(
-            ErrorCode::StoreSettling,
-            Some("/args/realm".into()),
-            format!(
-                "{}: the store says it has {pages} pages of {size} bytes, more than the {bytes} bytes of data its files hold, so nothing was copied. This happens while the store's files are changing under the count, and a retry usually passes.",
-                path.display()
-            ),
-            "Retry export.snapshot up to 3 times, 10 seconds apart. If it is still refused, tell the owner: the data filesystem reports the store's files as mostly holes.",
-        )));
+/// Copies the store in `tx`'s snapshot into `dst`, [`STEP_PAGES`] at a time. The source's
+/// read transaction is held throughout, so writes by other connections never restart the
+/// copy, and the call's budget is checked between steps.
+fn copy_pages(tx: &Transaction, dst: &mut Connection, path: &Path) -> Result<(), StoreError> {
+    let backup = Backup::new(tx, dst).map_err(|e| StoreError::sqlite(tx, e))?;
+    loop {
+        let step = backup
+            .step(STEP_PAGES)
+            .map_err(|e| StoreError::sqlite(tx, e))?;
+        match step {
+            StepResult::Done => return Ok(()),
+            StepResult::More => {}
+            // Busy or Locked: the copy is incomplete, which is not tampering.
+            other => {
+                let code = match other {
+                    StepResult::Locked => rusqlite::ffi::SQLITE_LOCKED,
+                    _ => rusqlite::ffi::SQLITE_BUSY,
+                };
+                return Err(StoreError::sqlite(
+                    tx,
+                    rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(code),
+                        Some(format!("backup did not complete: {other:?}")),
+                    ),
+                ));
+            }
+        }
+        #[cfg(test)]
+        std::thread::sleep(STEP_PAUSE.with(std::cell::Cell::get));
+        if call_over() {
+            let p = backup.progress();
+            return Err(settling(
+                path,
+                format!(
+                    "the copy did not finish in the time it has ({} of {} pages copied)",
+                    p.pagecount.saturating_sub(p.remaining),
+                    p.pagecount
+                ),
+            ));
+        }
     }
-    Ok(most)
 }
 
 fn build(
@@ -204,41 +174,22 @@ fn build(
         path: dest.to_path_buf(),
         source: e,
     })?;
-    let err = |e| StoreError::sqlite(&dst, e);
-    dst.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
-        .map_err(err)?;
+    configure_admin_conn(&mut dst)?;
     dst.busy_timeout(std::time::Duration::from_millis(5000))
-        .map_err(err)?;
-    // The copy stops at the pages the source's files can hold, so it never writes more than
-    // the store's real size, whatever the source's header or `-wal` claims.
-    let most = most_pages(src)?;
-    dst.pragma_update(
-        None,
-        "max_page_count",
-        i64::try_from(most).unwrap_or(i64::MAX),
-    )
-    .map_err(|e| StoreError::sqlite(&dst, e))?;
-    {
-        let backup =
-            Backup::new(src.conn(), &mut dst).map_err(|e| StoreError::sqlite(src.conn(), e))?;
-        let step = backup
-            .step(-1)
-            .map_err(|e| StoreError::sqlite(src.conn(), e))?;
-        if step != StepResult::Done {
-            // Busy, Locked or More: the copy is incomplete, which is not tampering.
-            let code = match step {
-                StepResult::Locked => rusqlite::ffi::SQLITE_LOCKED,
-                _ => rusqlite::ffi::SQLITE_BUSY,
-            };
-            return Err(StoreError::sqlite(
-                src.conn(),
-                rusqlite::Error::SqliteFailure(
-                    rusqlite::ffi::Error::new(code),
-                    Some(format!("backup did not complete: {step:?}")),
-                ),
-            ));
-        }
-    }
+        .map_err(|e| StoreError::sqlite(&dst, e))?;
+    let path = src
+        .conn()
+        .path()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    // One read transaction: the store checked is the store measured and copied, and the copy
+    // stops at its page count.
+    src.read_tx(|tx| {
+        let pages = pages_to_copy(tx, &path)?;
+        dst.pragma_update(None, "max_page_count", pages)
+            .map_err(|e| StoreError::sqlite(&dst, e))?;
+        copy_pages(tx, &mut dst, &path)
+    })?;
     verify(&dst, src.realm_id(), src.extra_hashes())?;
     let store_schema = {
         let tx = dst
@@ -264,7 +215,33 @@ fn build(
         .open(dest)
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::io(dest, e))?;
+    check_copy(dest, src.realm_id(), src.extra_hashes(), generation)?;
     Ok(SnapshotCopy { store_schema })
+}
+
+/// The closed copy, as admin reads a store's main file: it passes the store checks with the
+/// new generation, and its `meta` page (page 2, read without SQLite) holds the same row.
+fn check_copy(
+    dest: &Path,
+    realm_id: &str,
+    extra: &[(u32, [u8; 32])],
+    generation: [u8; 32],
+) -> Result<(), StoreError> {
+    let bad = |what: &str| StoreError::Tampered(format!("{}: the copy {what}", dest.display()));
+    {
+        let conn = open_main_file(dest)?;
+        let tx = conn
+            .unchecked_transaction()
+            .map_err(|e| StoreError::sqlite(&conn, e))?;
+        verify(&tx, realm_id, extra)?;
+        if meta::get(&tx)?.data_generation != generation {
+            return Err(bad("does not carry its new generation"));
+        }
+    }
+    match crate::meta_page::read(dest)? {
+        Some((id, gen, _)) if id == realm_id && gen.as_slice() == generation.as_slice() => Ok(()),
+        _ => Err(bad("holds another meta row on page 2")),
+    }
 }
 
 #[cfg(test)]

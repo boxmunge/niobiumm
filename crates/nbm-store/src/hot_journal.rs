@@ -205,6 +205,8 @@ pub(crate) fn refuse_wal_beside_rollback(path: &Path) -> Result<(), StoreError> 
 pub(crate) struct ReadGuard {
     // Held for its lock; dropping it ends the read transaction.
     held: Connection,
+    /// Dropped after `held`: counts the connection for `open_conns`.
+    _counted: crate::open_conns::Held,
 }
 
 fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
@@ -236,11 +238,15 @@ impl ReadGuard {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let counted = crate::open_conns::Held::new(path);
         let conn = Connection::open_with_flags(path, flags).map_err(sq(path))?;
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
         match first_byte_read(&conn) {
-            Ok(_) => Ok(Self { held: conn }),
+            Ok(_) => Ok(Self {
+                held: conn,
+                _counted: counted,
+            }),
             Err(rusqlite::Error::SqliteFailure(f, _)) if f.extended_code == READONLY_ROLLBACK => {
                 Err(journal_present(&sidecar(path, "-journal")))
             }

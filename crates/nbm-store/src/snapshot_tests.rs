@@ -1,78 +1,161 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use crate::{create_store, open_store, within, OpenMode};
+use nbm_types::RealmId;
+use std::path::PathBuf;
+use std::time::Duration;
 
-#[test]
-fn written_bytes_count_as_data() {
-    let d = tempfile::tempdir().unwrap();
-    let dense = d.path().join("dense");
-    fs::write(&dense, vec![7u8; 64 * 1024]).unwrap();
-    assert_eq!(data_bytes(&dense, Rest::Data).unwrap(), 64 * 1024);
-    assert_eq!(data_bytes(&d.path().join("absent"), Rest::Data).unwrap(), 0);
+const ID: &str = "rlm_01jf0000000000000000000000";
+
+fn id() -> RealmId {
+    RealmId::parse(ID).unwrap()
 }
 
-/// Runs `f` on its own thread and gives up on it after a few seconds.
-fn within_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || tx.send(f()).unwrap());
-    rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
-}
-
-#[test]
-fn a_fifo_is_refused_without_being_read() {
+/// A store of about `pages` pages of member rows, and the directory it is in.
+fn store_of(pages: usize) -> (tempfile::TempDir, PathBuf) {
     let d = tempfile::tempdir().unwrap();
-    let fifo = d.path().join("s.sqlite-wal");
-    assert!(std::process::Command::new("mkfifo")
-        .arg(&fifo)
-        .status()
+    let path = fs::canonicalize(d.path())
         .unwrap()
-        .success());
-    let measured = within_seconds({
-        let fifo = fifo.clone();
-        move || data_bytes(&fifo, Rest::Data)
+        .join(format!("{ID}.sqlite"));
+    create_store(&path, &id(), [1; 32]).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    for n in 0..pages.saturating_mul(3) {
+        tx.execute(
+            "INSERT INTO users VALUES (?1, ?2, ?3, 'active', 0, 1, 1)",
+            rusqlite::params![
+                format!("u{n}"),
+                u128::try_from(n).unwrap().to_be_bytes().to_vec(),
+                "n".repeat(1200)
+            ],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    drop(c);
+    (d, path)
+}
+
+fn pause_steps(by: Duration) {
+    STEP_PAUSE.with(|p| p.set(by));
+}
+
+/// A copy slowed to many seconds still finishes while another connection keeps writing:
+/// the source's read transaction is held, so the writes never restart it.
+#[test]
+fn a_slowed_copy_finishes_while_the_store_is_written() {
+    let (d, path) = store_of(2_000);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let (path, stop) = (path.clone(), std::sync::Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let c = Connection::open(&path).unwrap();
+            c.busy_timeout(Duration::from_secs(5)).unwrap();
+            let mut writes = 0u32;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                c.execute("UPDATE config_copy SET written_at = written_at + 1", [])
+                    .unwrap();
+                writes = writes.saturating_add(1);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            writes
+        })
+    };
+    pause_steps(Duration::from_millis(40));
+    let dest = d.path().join("snap.sqlite");
+    let made = within(Duration::from_secs(60), || {
+        write_snapshot(&store, &dest, [2; 32], None)
     });
-    assert!(matches!(measured, Err(StoreError::Tampered(_))));
-    let held = within_seconds(move || held_bytes(&fifo));
-    assert!(matches!(held, Err(StoreError::Tampered(_))));
+    pause_steps(Duration::ZERO);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(writer.join().unwrap() > 20);
+    made.unwrap();
+    open_store(&dest, &id(), OpenMode::Admin).unwrap();
 }
 
-/// Past the extent limit the rest of the file counts as data, so a file of many small
-/// extents is measured in a bounded number of steps and never as less than it holds.
+/// A copy still running when the call's budget ends is stopped and refused as one to retry,
+/// with nothing kept.
 #[test]
-fn the_rest_of_a_file_past_the_extent_limit_counts_as_data() {
-    use std::os::unix::fs::FileExt;
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().join("striped");
-    let f = fs::File::create(&path).unwrap();
-    // Data blocks 1 MiB apart, so every filesystem with holes keeps them as separate extents.
-    for i in 0..4u64 {
-        f.write_all_at(&[7u8; 4096], i << 20).unwrap();
-    }
-    let len = (3u64 << 20) + 4096;
-    let all = data_bytes_within(&path, usize::MAX, Rest::Data).unwrap();
-    let capped = data_bytes_within(&path, 2, Rest::Data).unwrap();
-    let low = data_bytes_within(&path, 2, Rest::NoData).unwrap();
-    assert!(capped >= all);
-    assert!(low <= all);
-    if all < len {
-        // Holes are reported: after two extents the rest, from the second one's end on, is
-        // data, or none.
-        assert!(capped > all, "{capped} vs {all}");
-        assert!(capped <= len);
-        assert_eq!(low, 2 * 4096);
-    }
+fn a_copy_past_its_budget_is_refused_to_retry() {
+    let (d, path) = store_of(2_000);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    pause_steps(Duration::from_millis(50));
+    let dest = d.path().join("snap.sqlite");
+    let started = std::time::Instant::now();
+    let made = within(Duration::from_millis(200), || {
+        write_snapshot(&store, &dest, [2; 32], None)
+    });
+    pause_steps(Duration::ZERO);
+    assert!(
+        matches!(&made, Err(StoreError::Refused(e)) if e.code == ErrorCode::StoreSettling),
+        "{made:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!dest.exists());
 }
 
-#[cfg(target_os = "linux")]
+/// The copy's connection has admin's settings: a `meta` value past admin's length limit is
+/// refused, not read whole.
 #[test]
-fn holes_count_as_no_data() {
-    use std::io::Write;
-    let d = tempfile::tempdir().unwrap();
-    let sparse = d.path().join("sparse");
-    let mut f = fs::File::create(&sparse).unwrap();
-    f.write_all(&[7u8; 4096]).unwrap();
-    f.set_len(8 << 20).unwrap();
-    drop(f);
-    assert!(data_bytes(&sparse, Rest::Data).unwrap() < 1 << 20);
+fn the_copy_reads_no_value_past_admins_length_limit() {
+    let (d, path) = store_of(1);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON;              UPDATE meta SET rate_salt = zeroblob(2 * 1024 * 1024);",
+        )
+        .unwrap();
+    let dest = d.path().join("snap.sqlite");
+    let e = write_snapshot(&store, &dest, [2; 32], None).unwrap_err();
+    let too_big = matches!(&e, StoreError::Sqlite { source, .. }
+        if source.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig));
+    assert!(too_big, "{e:?}");
+    assert!(!dest.exists());
+}
+
+/// A closed copy whose `meta` page does not hold its new row is refused.
+#[test]
+fn a_copy_whose_meta_page_holds_another_row_is_refused() {
+    let (d, path) = store_of(1);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let dest = d.path().join("snap.sqlite");
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)
+        .unwrap();
+    build(&store, &dest, [2; 32], None).unwrap();
+    check_copy(&dest, ID, &[], [2; 32]).unwrap();
+    assert!(matches!(
+        check_copy(&dest, ID, &[], [3; 32]),
+        Err(StoreError::Tampered(_))
+    ));
+}
+
+/// A source whose `meta` table is rooted anywhere but page 2 is not copied.
+#[test]
+fn a_store_whose_meta_is_not_on_page_two_is_not_copied() {
+    let (d, path) = store_of(1);
+    let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
+    let c = Connection::open(&path).unwrap();
+    let other: i64 = c
+        .query_row(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'config_copy'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA writable_schema = ON;          UPDATE sqlite_master SET rootpage = {other} WHERE name = 'meta';          PRAGMA writable_schema = OFF;"
+    ))
+    .unwrap();
+    drop(c);
+    let dest = d.path().join("snap.sqlite");
+    let e = write_snapshot(&store, &dest, [2; 32], None).unwrap_err();
+    assert!(matches!(e, StoreError::Tampered(_)), "{e:?}");
+    assert!(!dest.exists());
 }
 
 /// A store on a filesystem that compresses its files takes far less disk space than its
@@ -80,10 +163,7 @@ fn holes_count_as_no_data() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_store_that_takes_little_disk_space_for_its_length_is_exported() {
-    use crate::{create_store, open_store, OpenMode};
     use std::os::unix::fs::MetadataExt;
-    const ID: &str = "rlm_01jf0000000000000000000000";
-    let id = || nbm_types::RealmId::parse(ID).unwrap();
     let d = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(d.path()).unwrap();
     let plain = dir.join("plain.sqlite");

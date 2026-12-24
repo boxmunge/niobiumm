@@ -66,7 +66,10 @@ async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
             ));
         }
         let done = run_op(ctx, req).await;
-        if done.is_ok() && ends_it {
+        // A tombstone that failed after its commit has ended the realm all the same: released,
+        // the tick finishes its clean-up.
+        let gone = req.op == Op::RealmTombstone && !ctx.realms.all().0.contains_key(id);
+        if ends_it && (done.is_ok() || gone) {
             crate::startup::release_after(ctx, *id).await;
         }
         return done;

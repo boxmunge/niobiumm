@@ -236,6 +236,95 @@ async fn a_tombstone_cut_short_on_a_realm_still_set_aside_runs_again() {
     assert!(!rs.env.root.join(run).exists());
 }
 
+/// A copy of a set-aside realm's root, with its run directory, as a tombstone on it left it
+/// when cut short after its commit.
+async fn tombstoned_aside_cut_short() -> (Env, String) {
+    let (r, id) = aside_with_an_unfinished_disable().await;
+    let crashed = Env::new();
+    let run = "run/niobiumm/admin/set-aside";
+    std::fs::create_dir_all(crashed.root.join("run/niobiumm/admin")).unwrap();
+    std::fs::copy(r.env.root.join(run), crashed.root.join(run)).unwrap();
+    let fired = arm("tombstone.commit", &r.env, &crashed);
+    let _ = r
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    assert!(intent_open(&crashed, &id));
+    (crashed, id)
+}
+
+/// A tombstone of a set-aside realm cut short after its commit, with the run directory kept:
+/// its record is newer than the set-aside file, so the next start releases the realm and
+/// recovery finishes the clean-up.
+#[tokio::test]
+async fn a_tombstone_cut_short_after_its_commit_on_a_set_aside_realm_is_finished_at_the_next_start()
+{
+    let _g = SERIAL.lock().await;
+    let (crashed, id) = tombstoned_aside_cut_short().await;
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    assert!(!intent_open(&rs.env, &id), "recovery finished the clean-up");
+    assert!(!aside_names(&rs.env, &id));
+    let h = ok("health", &rs.admin.call("health", json!({})).await);
+    assert!(!h.to_string().contains("realm_start_up_failed"), "{h}");
+}
+
+/// The same with the record dated later than now (a clock that ran ahead): the realm stays set
+/// aside.
+#[tokio::test]
+async fn an_intent_record_dated_in_the_future_keeps_a_tombstoned_realm_set_aside() {
+    let _g = SERIAL.lock().await;
+    let (crashed, id) = tombstoned_aside_cut_short().await;
+    let ahead = std::time::SystemTime::now()
+        .checked_add(std::time::Duration::from_secs(3600))
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(crashed.lib(&format!("witness/{id}.intent")))
+        .unwrap()
+        .set_modified(ahead)
+        .unwrap();
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    assert!(intent_open(&rs.env, &id));
+    assert!(aside_names(&rs.env, &id));
+}
+
+/// A tombstone of a set-aside realm that fails after its commit (the signer is down) still
+/// releases the realm, so admin's tick can finish the clean-up.
+#[tokio::test]
+async fn a_tombstone_failing_after_its_commit_releases_the_set_aside_realm() {
+    let _g = SERIAL.lock().await;
+    let (r, id) = aside_with_an_unfinished_disable().await;
+    let crashed = Env::new();
+    common::crash::copy_root(&r.env, &crashed);
+    let run = "run/niobiumm/admin/set-aside";
+    std::fs::create_dir_all(crashed.root.join("run/niobiumm/admin")).unwrap();
+    std::fs::copy(r.env.root.join(run), crashed.root.join(run)).unwrap();
+    let (_signer, signer_rt) = crashed.start_killable_signer().await;
+    let admin = crashed
+        .start_admin(std::time::Duration::from_secs(30))
+        .await;
+    started(&crashed).await;
+    assert!(aside_names(&crashed, &id));
+    signer_rt.shutdown_background();
+    let t = admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    assert!(t["error"].is_object(), "{t}");
+    assert!(!aside_names(&crashed, &id), "the realm is released");
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert!(!h.to_string().contains("realm_start_up_failed"), "{h}");
+}
+
 /// A tombstoned realm set aside while its clean-up ran is no longer listed, so health says so
 /// in an instance warning naming realm.retry_start_up.
 #[tokio::test]

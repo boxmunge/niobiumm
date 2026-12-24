@@ -231,7 +231,7 @@ async fn release(ctx: &Ctx, ids: &[RealmId]) -> Result<(), NbmError> {
 /// failure is logged.
 pub(crate) async fn release_after(ctx: &Ctx, id: RealmId) {
     if let Err(e) = release(ctx, &[id]).await {
-        eprintln!("admin: {id} stays set aside, although the op on it succeeded: {e}");
+        eprintln!("admin: {id} stays set aside, although the op on it ended it: {e}");
     }
 }
 
@@ -375,12 +375,15 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
 }
 
 /// The realms of `aside` that left it although admin ended before it removed their line:
-/// those no longer live (tombstoned) whose clean-up finished (no intent record is open), and
-/// those whose witness generation was written after the set-aside file and not later than
+/// those no longer live (tombstoned) whose clean-up finished (no intent record is open) or
+/// whose open intent record was written after the set-aside file and not later than now (a
+/// tombstone run on the realm while it was set aside, whose clean-up recovery then finishes),
+/// and those whose witness generation was written after the set-aside file and not later than
 /// now (only a realm's creation and a finalise's seal write it, and a realm set aside takes
-/// no op but `restore.finalise` and `realm.tombstone`; a time past now is the clock's, and
-/// says nothing about the seal). A realm no longer live with its clean-up still open stays
-/// aside until `realm.retry_start_up`.
+/// no op but `restore.finalise` and `realm.tombstone`). A time past now is the clock's, and
+/// says nothing about either. A realm no longer live whose open intent record is older than
+/// the set-aside file (the clean-up whose recovery set it aside) stays aside until
+/// `realm.retry_start_up`.
 fn ended_since(ctx: &Ctx, aside: &crate::set_aside::Aside) -> Vec<RealmId> {
     let Some(listed) = crate::set_aside::written_at(&ctx.paths) else {
         return Vec::new();
@@ -392,14 +395,19 @@ fn ended_since(ctx: &Ctx, aside: &crate::set_aside::Aside) -> Vec<RealmId> {
     for id in aside.keys() {
         let gen = nbm_journal::witness_gen_path(&witness, id);
         let sealed = std::fs::metadata(&gen).and_then(|m| m.modified());
-        let open = nbm_journal::witness_intent_path(&witness, id)
-            .symlink_metadata()
-            .is_ok();
+        let intent = nbm_journal::witness_intent_path(&witness, id).symlink_metadata();
+        let open = intent.is_ok();
+        let opened_since = intent
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t > listed && t <= now);
         if !live.contains_key(id) {
-            if open {
+            if opened_since {
+                eprintln!("admin: {id} was tombstoned after it was set aside, so it leaves the set-aside file and recovery finishes its clean-up");
+            } else if open {
                 continue;
+            } else {
+                eprintln!("admin: {id} is no longer a live realm, so it leaves the set-aside file");
             }
-            eprintln!("admin: {id} is no longer a live realm, so it leaves the set-aside file");
         } else if sealed.is_ok_and(|t| t > listed && t <= now) {
             eprintln!(
                 "admin: {id} was finalised after it was set aside, so it leaves the set-aside file"

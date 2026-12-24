@@ -37,7 +37,7 @@ pub use commit::{
 pub use error::JournalError;
 pub use export::{export_journal, Exported};
 pub use file::{JournalFile, Summary};
-pub use flush_while::{flush_while, Drained};
+pub use flush_while::{commit_while, flush_while, Drained};
 pub use history::History;
 pub use instance::{InstanceJournal, RealmEntry};
 pub use intent::{read_intent, remove_intent, write_intent, IntentRecord};

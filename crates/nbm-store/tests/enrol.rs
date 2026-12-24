@@ -102,6 +102,66 @@ fn consume_expired_or_voided_is_none() {
         .is_none());
 }
 
+/// An invite made on the admin page is used only while its maker is still an active realm
+/// admin when the consuming transaction runs, whatever `now` the finish carries.
+#[test]
+fn page_invite_needs_its_maker_to_still_be_an_admin_when_consumed() {
+    const B: &str = "01jf1000000000000000000002";
+    let (_d, mut s) = store();
+    let page = |n: u8| InviteId::parse(&format!("inv_01jf77000000000000000000{n:02}")).unwrap();
+    s.write_tx(|tx| {
+        tx.execute_batch(&member_sql(B, "Bea", true, 0, 1)).unwrap();
+        for n in 1..=3 {
+            insert_invite(
+                tx,
+                &NewInvite {
+                    invite_id: page(n),
+                    token_hash: [n; 32],
+                    roles: vec![],
+                    realm_admin: true,
+                    name_hint: None,
+                    for_user_id: None,
+                    created_by: format!("admin_page:{B}"),
+                    created_at: 10,
+                    expires_at: 100,
+                },
+            )
+            .unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let consume_at = |s: &mut nbm_store::Store, n: u8| {
+        s.write_tx(|tx| consume(tx, &page(n), &uid(A), 50)).unwrap()
+    };
+    assert!(consume_at(&mut s, 1).is_some());
+    s.write_tx(|tx| {
+        tx.execute(
+            &format!("UPDATE users SET realm_admin = 0 WHERE user_id = '{B}'"),
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(consume_at(&mut s, 2).is_none());
+    s.write_tx(|tx| {
+        tx.execute(
+            &format!("UPDATE users SET realm_admin = 1, state = 'disabled' WHERE user_id = '{B}'"),
+            [],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(consume_at(&mut s, 3).is_none());
+    // An invite not made on the page (INV, made by the owner) is not tied to a member.
+    assert!(s
+        .write_tx(|tx| consume(tx, &InviteId::parse(INV).unwrap(), &uid(A), 50))
+        .unwrap()
+        .is_some());
+}
+
 #[test]
 fn user_handle_create_and_rename() {
     let (_d, mut s) = store();

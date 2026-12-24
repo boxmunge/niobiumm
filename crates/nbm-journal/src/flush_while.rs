@@ -1,6 +1,6 @@
 //! A plain flush that may stop between commits.
 
-use crate::commit::{commit_ordered, CommitCtx, Order};
+use crate::commit::{commit_ordered, CommitCtx, OpCommit, Order};
 use nbm_store::{Head, Store};
 use nbm_types::NbmError;
 
@@ -10,6 +10,29 @@ pub struct Drained {
     pub head: Head,
     /// It stopped because `go_on` said so, with rows still staged.
     pub stopped: bool,
+}
+
+/// [`crate::commit()`] of an op whose drain of more than one batch of staged rows ahead of
+/// its own lines may go on only while `ahead` says so. When it answers `false` with rows
+/// still to drain, nothing more is journaled, the op is not committed and the result says
+/// `stopped`; the rows stay staged.
+///
+/// # Errors
+/// As [`crate::commit()`].
+pub fn commit_while(
+    ctx: &mut CommitCtx<'_>,
+    store: &mut Store,
+    op: OpCommit<'_>,
+    ahead: &mut dyn FnMut() -> bool,
+) -> Result<Drained, NbmError> {
+    commit_ordered(
+        ctx,
+        store,
+        Some(op),
+        Order::AfterEveryStaged,
+        false,
+        Some(ahead),
+    )
 }
 
 /// A plain flush ([`crate::commit()`] with no op, or [`crate::flush_coalescing`] with

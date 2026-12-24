@@ -1,6 +1,6 @@
 //! Admin opens, builds and switches stores only where nobody else can place files beside
 //! them, and reads only the schema it hashed.
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 use crate::hot_journal::tests::{place_journal, super_journal_for};
 use crate::open::sidecar;
 use crate::to_wal::switch_copy;
@@ -188,5 +188,37 @@ fn meta_is_read_at_most_two_rows_deep() {
     assert!(
         matches!(&e, StoreError::Tampered(m) if m.contains("exactly one row")),
         "{e:?}"
+    );
+}
+
+#[test]
+fn a_fifo_made_at_the_shm_name_after_the_first_checks_is_refused_unopened() {
+    // Nobody may write the FIFO, so SQLite's read-write open of it fails and its read-only
+    // retry would wait for a writer: the open must refuse it before the first read.
+    let (_d, _dir, path) = store();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.clone();
+    std::thread::spawn(move || {
+        crate::open::BEFORE_CONNECT.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |at: &Path| {
+                let shm = sidecar(at, "-shm");
+                let _ = fs::remove_file(&shm);
+                let made = std::process::Command::new("mkfifo")
+                    .args(["-m", "0440"])
+                    .arg(&shm)
+                    .status()
+                    .unwrap();
+                assert!(made.success());
+            }));
+        });
+        let r = open_store(&p, &id(), OpenMode::Admin).map(drop);
+        let _ = tx.send(r);
+    });
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the open must not wait on the FIFO");
+    assert!(
+        matches!(&r, Err(StoreError::Tampered(m)) if m.contains("not a regular file")),
+        "{r:?}"
     );
 }

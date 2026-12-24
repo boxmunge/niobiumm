@@ -61,5 +61,34 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     write_intent(&env.lib("witness"), &id, &rec).unwrap();
     assert!(recover_realm(&ctx, id).await.is_some());
     assert!(!reserve.exists(), "recovery may use the reserve");
+
+    // An op journals the rows staged ahead of it only while free space stays at or above the
+    // reserve's size: past one batch, it is refused and the rows stay staged.
+    let member = "01jf0000000000000000000020";
+    rusqlite::Connection::open(env.store_path(SHOP))
+        .unwrap()
+        .execute_batch(&format!(
+            "INSERT INTO users VALUES ('{member}', randomblob(16), 'm', 'active', 0, 1, 1);"
+        ))
+        .unwrap();
+    let staged = i64::try_from(nbm_journal::OUTBOX_BATCH).unwrap() + 10;
+    for n in 0..staged {
+        let row = serde_json::json!({"event": "user.created",
+            "subject": {"user_id": format!("01jf00000000000000001{n:05}")},
+            "claimed_at": NOW, "claimed_actor": {"kind": "system"}});
+        stage_raw(&env, SHOP, row.to_string().as_bytes());
+    }
+    let lines = events(&env, SHOP).len();
+    let disable = serde_json::json!({"realm": "shop", "user_id": member});
+    std::fs::write(&free, (nbm_admin::space::RESERVE_BYTES - 1).to_string()).unwrap();
+    let r = call(&ctx, "member.disable", disable.clone()).await;
+    assert_eq!(r["error"]["code"], "conflict", "{r}");
+    assert_eq!(pending(&env, SHOP), staged);
+    assert_eq!(events(&env, SHOP).len(), lines);
+    std::fs::write(&free, stop.to_string()).unwrap();
+    let r = call(&ctx, "member.disable", disable).await;
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(pending(&env, SHOP), 0);
+    assert_eq!(events(&env, SHOP).last().unwrap(), "user.disabled");
     std::env::remove_var("NBM_TEST_JOURNAL_FREE_FILE");
 }

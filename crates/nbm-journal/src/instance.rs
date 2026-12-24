@@ -168,6 +168,14 @@ impl InstanceJournal {
         self.file.head()
     }
 
+    /// Whether an append failed after its bytes reached the file (its sync failed): the
+    /// file may hold a line this handle never applied, so only a fresh open (the next start)
+    /// knows the realm set, and every later append is refused until then.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.file.is_poisoned()
+    }
+
     /// The same raw copy as [`crate::export_journal`], through the flock this handle holds.
     ///
     /// # Errors

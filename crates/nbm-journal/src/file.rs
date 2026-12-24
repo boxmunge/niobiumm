@@ -485,7 +485,7 @@ impl JournalFile {
         // O_APPEND: the bytes land at the end, which we alone write while holding the lock.
         let written = (&self.file)
             .write_all(&bytes)
-            .and_then(|()| self.file.sync_data());
+            .and_then(|()| sync_data(&self.file, &self.path));
         match written {
             Ok(()) => {
                 self.v = next;
@@ -557,6 +557,18 @@ impl JournalFile {
         tail::record(&self.path, &self.file, &self.v);
         Ok(())
     }
+}
+
+/// Syncs an append's bytes. Test hook: with `test-hooks`, `NBM_TEST_FAIL_SYNC` naming this
+/// file makes the sync fail after the bytes were written, as a failing disk can.
+fn sync_data(file: &File, path: &Path) -> io::Result<()> {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("NBM_TEST_FAIL_SYNC").is_some_and(|p| Path::new(&p) == path) {
+        return Err(io::Error::other("test hook: the sync failed"));
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = path;
+    file.sync_data()
 }
 
 #[cfg(test)]

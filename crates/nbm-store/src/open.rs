@@ -423,9 +423,12 @@ fn open_store_with(
     }
     if admin {
         // Opening reads nothing. Whatever file the connection landed on, the name still holds
-        // admin's store and the placeholder before anything is read (see `hot_journal`).
+        // admin's store and the placeholder before anything is read (see `hot_journal`). The
+        // first read opens the `-wal` and `-shm`, so they are looked at again right before it:
+        // SQLite's read-only retry of a FIFO nobody writes would wait for a writer.
         check_store_place(path)?;
         require_placeholder(path)?;
+        check_regular(path)?;
         first_read(&conn, path)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;

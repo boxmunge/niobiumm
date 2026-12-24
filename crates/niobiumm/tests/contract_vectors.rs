@@ -178,7 +178,7 @@ fn contract_matches_its_frozen_manifest() {
 #[test]
 fn contract_version_notes() {
     let text = contract();
-    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.7."));
+    assert!(text.starts_with("# niobiumm contract v2\n\nStatus: Contract 2.8."));
     let section = |title: &str| -> String {
         let (_, from) = text
             .split_once(&format!("## {title}\n"))
@@ -249,6 +249,16 @@ fn contract_version_notes() {
         "realm_id",
     ] {
         assert!(s27.contains(part), "Changes in 2.7 names {part}");
+    }
+    let s28 = section("Changes in 2.8");
+    for part in [
+        "store_too_large",
+        "store_near_export_limit",
+        "/run/niobiumm/admin/ends",
+        "realm_answers_full",
+        "page 2",
+    ] {
+        assert!(s28.contains(part), "Changes in 2.8 names {part}");
     }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));
     assert!(

@@ -10,8 +10,8 @@ use serde_json::{json, Value};
 
 const U: &str = "01jf1000000000000000000001";
 
-/// A put-back export whose member rows were changed afterwards is not placed: without a
-/// confirmed gap it is refused, and a cut is refused on it.
+/// A put-back export whose member rows were changed afterwards is refused with
+/// `snapshot_changed`, with or without a confirmed gap or a cut.
 #[tokio::test]
 async fn a_put_back_store_with_other_member_rows_is_not_placed() {
     let l = live().await;
@@ -26,21 +26,19 @@ async fn a_put_back_store_with_other_member_rows_is_not_placed() {
             .unwrap();
     })
     .await;
-    let gap = finalise(&r.admin, json!({"realm": "shop"})).await;
-    assert_eq!(
-        refused(&gap),
-        ("conflict".into(), Some("/args/accept_journal_gap".into())),
-        "{gap}"
-    );
-    let msg = gap["error"]["message"].as_str().unwrap();
-    assert!(msg.contains("doesn't hold the members"), "{gap}");
+    let want = ("snapshot_changed".into(), Some("/args/realm".into()));
+    let plain = finalise(&r.admin, json!({"realm": "shop"})).await;
+    assert_eq!(refused(&plain), want, "{plain}");
+    let msg = plain["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("doesn't hold the members"), "{plain}");
+    let fix = plain["error"]["fix"].as_str().unwrap();
+    assert!(fix.contains("§9.2 step 3") && !fix.contains("accept_journal_gap"), "{plain}");
+    // Accepting a gap doesn't make the store the snapshot, and a cut is refused the same way.
+    let gap = finalise(&r.admin, json!({"realm": "shop", "accept_journal_gap": true})).await;
+    assert_eq!(refused(&gap), want, "{gap}");
     let head = l.journal_lines(&id).len();
     let cut = finalise(&r.admin, json!({"realm": "shop", "replay_until_seq": head})).await;
-    assert_eq!(
-        refused(&cut),
-        ("conflict".into(), Some("/args/replay_until_seq".into())),
-        "{cut}"
-    );
+    assert_eq!(refused(&cut), want, "{cut}");
 }
 
 /// The same export, unchanged, is placed and finalised as `complete`.

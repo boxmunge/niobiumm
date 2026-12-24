@@ -22,6 +22,9 @@ pub enum ErrorCode {
     Internal,
     /// Admin is serving while it finishes its start-up work on the stores: retry later.
     AdminStarting,
+    /// `restore.finalise`: the put-back store doesn't hold the rows its `export.snapshot`
+    /// recorded; put the snapshot back as exported.
+    SnapshotChanged,
 }
 
 impl ErrorCode {
@@ -43,6 +46,7 @@ impl ErrorCode {
             Self::Conflict => "conflict",
             Self::Internal => "internal",
             Self::AdminStarting => "admin_starting",
+            Self::SnapshotChanged => "snapshot_changed",
         }
     }
 }

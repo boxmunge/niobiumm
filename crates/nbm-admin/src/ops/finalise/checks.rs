@@ -201,8 +201,6 @@ enum Why {
     Superseded(i64),
     Unattested,
     NotInJournal,
-    /// The store doesn't hold the member rows its `snapshot.taken` entry recorded.
-    Changed,
     /// No witness head, beside the realm's other files on this box.
     NoWitnessHead,
 }
@@ -216,15 +214,10 @@ fn gap(slug: &str, why: Why) -> Result<NbmError, NbmError> {
         }
         Why::Missing => (format!("Realm {slug} has no revocation journal, so revocations made after this backup can't be re-applied."), backup()),
         Why::Unattested => (format!("The restored store of {slug} has no attested journal head (a raw copy, not an export.snapshot)."), backup()),
-        Why::Changed => (format!("The restored store of {slug} doesn't hold the members, passkeys and roles its export.snapshot held when it was taken (changed since, or not that copy)."), backup()),
         Why::NotInJournal => (format!("The revocation journal of {slug} doesn't contain the restored store's attested head (a journal older than the backup, or a head no snapshot recorded)."), backup()),
         Why::NoWitnessHead => (format!("The witness head of {slug} is missing while this box still holds the realm's generation witness or configuration, so the journal can't be shown to be the last one committed."), "the end of this journal".into()),
     };
-    let first = match why {
-        Why::Changed => "Put the export.snapshot file back as it was exported",
-        _ => "Put back the newest off-box copy of the journal",
-    };
-    let fix = format!("{first}, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.");
+    let fix = format!("Put back the newest off-box copy of the journal, or confirm that revocations after {time} can't be re-applied and run finalise with accept_journal_gap.");
     Ok(refuse(
         ErrorCode::Conflict,
         "/args/accept_journal_gap",
@@ -388,7 +381,15 @@ pub(crate) fn check(
         (Some(r), Some(d)) => taken.is_some() && *r != content_detail(&d),
         _ => false,
     };
-    let taken = taken.filter(|_| !changed);
+    // Accepting a gap would not make such a store the snapshot: no confirmation waives it.
+    if changed {
+        return Err(refuse(
+            ErrorCode::SnapshotChanged,
+            "/args/realm",
+            format!("The restored store of {slug} doesn't hold the members, passkeys and roles its export.snapshot held when it was taken (changed since, or not that copy)."),
+            "Put the export.snapshot file back as it was exported (contract §9.2 step 3), then run restore.finalise again.",
+        ));
+    }
     let start = start.filter(|_| taken.is_some());
     let no_head =
         w.is_none() && history.as_ref().is_some_and(|h| h.head().seq > 0) && lives_here(paths, id);
@@ -397,7 +398,6 @@ pub(crate) fn check(
         (Some(_), Some((age, at))) if age > 0 => Some(Why::Superseded(at)),
         (Some(_), Some(_)) if no_head => Some(Why::NoWitnessHead),
         (Some(_), Some(_)) => None,
-        (Some(_), None) if changed => Some(Why::Changed),
         (Some(_), None) if m.attested_head.is_none() => Some(Why::Unattested),
         (Some(_), None) => Some(Why::NotInJournal),
     };

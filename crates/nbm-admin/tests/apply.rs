@@ -577,7 +577,7 @@ async fn two_realms_one_auth_host_isolated() {
 }
 
 /// The store is built away from the shared directory's other files and moved into place
-/// complete: one file, mode 0660, nothing left beside it.
+/// complete: one file, mode 0660, nothing but admin's placeholder left beside it.
 #[tokio::test]
 async fn creation_moves_a_complete_store_into_place() {
     use std::os::unix::fs::PermissionsExt;
@@ -586,12 +586,17 @@ async fn creation_moves_a_complete_store_into_place() {
         .as_str()
         .unwrap()
         .to_owned();
-    let names: Vec<String> = std::fs::read_dir(l.env.lib("data/realms"))
+    let mut names: Vec<String> = std::fs::read_dir(l.env.lib("data/realms"))
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
         .collect();
-    assert_eq!(names, vec![format!("{id}.sqlite")]);
+    names.sort();
+    // Beside the store: admin's empty placeholder at its journal name.
+    assert_eq!(
+        names,
+        vec![format!("{id}.sqlite"), format!("{id}.sqlite-journal")]
+    );
     let m = std::fs::metadata(l.env.store_path(&id)).unwrap();
     assert_eq!(m.permissions().mode() & 0o7777, 0o660);
 }

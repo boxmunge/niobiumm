@@ -18,14 +18,24 @@ pub async fn inspect_realm(ctx: &Ctx, id: RealmId, instance_too_new: bool) -> In
         .await
 }
 
-/// Every realm with its inspection, sorted by slug.
-pub async fn inspect_all(ctx: &Ctx) -> Vec<(RealmId, RealmEntry, Inspection)> {
+/// What a report reads of one realm: nothing while start-up work runs (`starting`, taken
+/// before the read), so that work is the only thing on the stores then, and nothing of a
+/// realm set aside, which admin no longer opens.
+pub async fn report_realm(ctx: &Ctx, id: RealmId, too_new: bool, starting: bool) -> Inspection {
+    if starting || ctx.starting.set_aside(&id).is_some() {
+        return Inspection::unread(crate::state::RealmState::Starting);
+    }
+    inspect_realm(ctx, id, too_new).await
+}
+
+/// Every realm with its report inspection ([`report_realm`]), sorted by slug.
+pub async fn inspect_all(ctx: &Ctx, starting: bool) -> Vec<(RealmId, RealmEntry, Inspection)> {
     let (realms, too_new) = ctx.realms.all();
     let mut rows: Vec<_> = realms.into_iter().collect();
     rows.sort_by(|a, b| a.1.slug.cmp(&b.1.slug));
     let mut out = Vec::with_capacity(rows.len());
     for (id, entry) in rows {
-        let found = inspect_realm(ctx, id, too_new).await;
+        let found = report_realm(ctx, id, too_new, starting).await;
         out.push((id, entry, found));
     }
     out
@@ -56,7 +66,7 @@ pub fn resolve(ctx: &Ctx, slug: &RealmSlug) -> Result<(RealmId, RealmEntry, bool
 pub async fn realm_list(ctx: &Ctx) -> Result<Value, NbmError> {
     let starting = ctx.starting.is_on();
     let mut rows = Vec::new();
-    for (id, entry, found) in inspect_all(ctx).await {
+    for (id, entry, found) in inspect_all(ctx, starting).await {
         rows.push(json!({
             "realm_id": id,
             "realm": entry.slug,

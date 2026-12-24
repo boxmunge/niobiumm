@@ -44,6 +44,7 @@ ops! {
     Health => "health",
     Ping => "ping",
     AssetPut => "asset.put",
+    RealmRetryStartUp => "realm.retry_start_up",
 }
 
 /// A request that passed envelope validation. `args` is still raw: each op parses its own.

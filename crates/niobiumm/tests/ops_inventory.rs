@@ -16,8 +16,8 @@
 //! its own binary-driven step.
 use std::path::{Path, PathBuf};
 
-/// Contract v2 §6.5–§6.20 and §6.22, with §6.13 naming two ops.
-const CONTRACT_OPS: usize = 18;
+/// Contract v2 §6.5–§6.20, §6.22 and §6.23, with §6.13 naming two ops.
+const CONTRACT_OPS: usize = 19;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

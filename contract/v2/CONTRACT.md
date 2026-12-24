@@ -12,7 +12,7 @@ Contract 2.4: restore refinements; gate cookies hidden by quoting, enrolment can
 
 Contract 2.5: the store check behind `starting` and the realm warning `store_unsettled` (see "Changes in 2.5"). Additive; the image label and `health.contract` stay `2`.
 
-Contract 2.6: `admin`'s placeholder beside each store, no start-up fold of a `-wal`, bounds on store checks, counted refresh-family revocation lines, journal flush pacing while held, restore and role-lifecycle refinements, and the realm state `start_up_failed` (see "Changes in 2.6"). Schema changes are additive: the realm state `start_up_failed`, the realm warnings `realm_start_up_failed` and `store_unreadable`, and the error code `snapshot_changed`. The store schema and the journal and witness formats are unchanged (some `admin` lines gain `details` members). The image label and `health.contract` stay `2`.
+Contract 2.6: `admin`'s placeholder beside each store, no start-up fold of a `-wal`, bounds on store checks, counted refresh-family revocation lines, journal flush pacing while held, restore and role-lifecycle refinements, and the realm state `start_up_failed` (see "Changes in 2.6"). Schema changes are additive: the op `realm.retry_start_up`, the realm state `start_up_failed`, the realm warnings `realm_start_up_failed` and `store_unreadable`, and the error code `snapshot_changed`. The store schema and the journal and witness formats are unchanged (some `admin` lines gain `details` members). The image label and `health.contract` stay `2`.
 
 ## Changes from contract 1
 
@@ -636,7 +636,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 | `cap_exceeded` | A count limit was exceeded, whether a per-array limit (for example a 17th redirect URI) or a per-realm total. `message` names the cap and the current count. |
 | `conflict` | The request contradicts current state. `message` says how. |
 | `internal` | An unexpected failure. `message` carries a reference id that is also in the IdP log. Nothing was changed. |
-| `admin_starting` | `admin` is serving while it finishes its start-up work on the stores, and the op needs them. Nothing was changed. Retry once `realm.status` no longer reports `starting` (§9.1). |
+| `admin_starting` | `admin` is serving while it finishes its start-up work on the stores, and the op needs them. Nothing was changed. Retry once `realm.status` no longer reports `starting` (§9.1). While `health`'s `admin_starting` warning says the work failed, or the realm carries `store_unreadable`, it doesn't pass by itself: deal with the cause the message gives. |
 | `snapshot_changed` | `restore.finalise` only, `field` = `/args/realm`: the put-back store doesn't hold the members, passkeys and roles its `export.snapshot` recorded. Nothing was changed. `accept_journal_gap` doesn't waive it; put the snapshot back as exported (§9.2 step 3). |
 
 **Mapping schema failures to codes.** The JSON Schemas are normative, and a validation failure maps to a code as follows:
@@ -648,7 +648,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 
 `field` points at the offending member.
 
-**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `start_up_failed` (where only `restore.finalise` and `realm.tombstone` are taken). While every realm is `starting` (§9.1), an op other than `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting` instead. `restore.finalise` on a `ready` realm is refused with `conflict`.
+**Realm state codes.** An op the realm's current state doesn't allow is refused with `realm_not_ready` when the state is `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new` or `start_up_failed` (where only `restore.finalise` and `realm.tombstone` are taken, and `realm.retry_start_up` brings the realm back, §6.23). While every realm is `starting` (§9.1), an op other than `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting` instead. `restore.finalise` on a `ready` realm is refused with `conflict`.
 
 ### 6.4 Ops
 
@@ -671,6 +671,7 @@ A refused op changes nothing. Every mutating op is atomic: it either applies com
 | `audit.export` | no | | Write a realm's audit records after a sequence number as JSON lines. |
 | `restore.finalise` | yes | yes | Finalise a restored realm (§9). |
 | `asset.put` | yes | no | Store one brand image for a realm (§6.22). |
+| `realm.retry_start_up` | yes | no | Run the start-up work of every realm set aside at start-up again (§6.23). |
 | `health` | no | | Instance and per-realm health. |
 | `ping` | no | | Liveness: `{"pong": true}`. |
 
@@ -859,7 +860,7 @@ The IdP:
 2. ends every session, family and gate session;
 3. deletes the realm's store file, its config file, its witness files and its keys.
 
-The realm journal is kept.
+The realm journal is kept. On a realm set aside at start-up (`start_up_failed`, §9.1), whose unfinished operation nothing retries, that operation's record is dropped first.
 
 `result: {"realm_id", "tombstoned_at"}`.
 
@@ -982,7 +983,7 @@ Journaled as a detection-only `keys.rotated` entry.
   - `brand_asset_missing`: the brand names an image that isn't stored. Pages render without it until the control plane puts it again (§6.22).
   - `journal_near_quota`: the realm journal holds three quarters or more of its quota (`journal_quota_mib`, §6.5; 1 GiB by default);
   - `journal_over_quota`: the realm journal is over its quota. Changes that grant access (sign-up, enabling a member, adding a passkey, assigning a role, granting realm admin) are refused with `503` until it is under; changes that remove access, and every admin-socket op, still work. A journal never shrinks, so the remedy is to raise `journal_quota_mib` with `realm.apply`, after checking what grew it (`journal.export`).
-  - `realm_start_up_failed`: a start of `admin` ended during this realm's start-up work, so the realm is set aside (`start_up_failed`, §9.1); the message names the step.
+  - `realm_start_up_failed`: two starts of `admin` in a row ended during the same step of this realm's start-up work, so the realm is set aside (`start_up_failed`, §9.1); the message names the step and the way back, `realm.retry_start_up` (§6.23).
   - `store_unsettled`: `admin` could not read the realm's store for now (its main file could not be read steadily, the store was locked or unreadable, or a read ran past its time limit), so the realm is also `starting` and its ops are refused with `admin_starting` until a read succeeds; the message gives the reason.
   - `store_unreadable`: in place of `store_unsettled` once reads of the store have kept failing for 30 seconds with no success. The realm stays `starting` and returns to its usual state by itself once a read succeeds; the message gives the reason.
 
@@ -1170,6 +1171,14 @@ Stores one brand image for a realm, so that `realm.apply` can refer to it by has
 
 `result: {"sha256": "3f1c…", "media_type": "image/png", "bytes": 18234, "stored": true}`. `stored` is `false` when the image was already there. `media_type` is one of `image/png`, `image/jpeg`, `image/webp` and `image/svg+xml`.
 
+### 6.23 `realm.retry_start_up`
+
+`args: {}`. Takes every realm that is set aside at start-up (`start_up_failed`, §9.1) out of `/run/niobiumm/admin/set-aside` and runs its start-up work again now, as a start of `admin` does: the store's migration, its unfinished operation, the registry, and the flush of what `front` staged before the realm was set aside. `front` serves the realm again once that is done.
+
+`result: {"retried": ["rlm_…"]}`: the realms released; empty (and nothing done) when none was set aside, so a repeated call is harmless. Afterwards each realm reports the state its files read as. If that work ends `admin` again, the next starts redo it under the start-up note, and the realm is set aside again only after two starts in a row end during the same step.
+
+Refused with `admin_starting` while every realm is `starting`.
+
 ## 7. Cookies `front` sets
 
 | Cookie | Host | Scope and lifetime |
@@ -1253,7 +1262,9 @@ Every journal line carries `jv`, the journal format version. A realm journal wit
 
 Journal entries are never rewritten. A change to the journal format therefore can't be rolled back past; the only way forward is to upgrade again.
 
-`admin` normally does its start-up work on the stores (migrations, interrupted operations, the journal flush) before it binds its socket. When the previous start-up ended before that work was done without being stopped (`/run/niobiumm/admin/starting` is still there, §2.3), it binds first and does the work afterwards. Until the work is done, every realm reports **`starting`** in `realm.status`, `realm.list` and `health`, `health` carries the instance warning `admin_starting`, and every op except `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting`. `starting` is not a failure: wait for it to pass (it lasts as long as the start-up work, normally seconds), then read the state again. How `front` serves a realm does not depend on it.
+`admin` normally does its start-up work on the stores (migrations, interrupted operations, the journal flush) before it binds its socket. When the previous start-up ended before that work was done without being stopped (`/run/niobiumm/admin/starting` is still there, §2.3), it binds first and does the work afterwards. Until the work is done, every realm reports **`starting`** in `realm.status`, `realm.list` and `health`, `health` carries the instance warning `admin_starting`, and every op except `ping`, `health`, `realm.status` and `realm.list` is refused with `admin_starting`. `starting` is not a failure: wait for it to pass (it lasts as long as the start-up work, usually seconds), then read the state again. It does not pass by itself while the `admin_starting` warning says the work failed (it is retried every 60 seconds), or while a realm carries `store_unreadable`: the message names the cause to deal with. How `front` serves a realm does not depend on it.
+
+A realm is **`start_up_failed`** (set aside) after two starts of `admin` in a row ended, without a stop, during the same step of its start-up work (§6.23 and "Changes in 2.6"). `front` treats it as not ready (it reads `awaiting_finalise` in the registry and shows the maintenance page); what the realm holds is kept. `realm.retry_start_up` brings it back; `restore.finalise` and `realm.tombstone` also end it.
 
 Wherever this contract lists realm states (`realm.status`, `realm.list`, `health`), the full set is `ready`, `awaiting_finalise`, `store_too_new`, `store_not_migrated`, `journal_too_new`, `starting` and `start_up_failed`.
 
@@ -1352,7 +1363,7 @@ Contract 2.6 adds to 2.5 and removes no field or shape. The store schema, the jo
 - §9.5: while a realm's journal is held, the flusher's flush (the one `front`'s markers drive) whose rows would all be counted waits until the newest journal line is 60 seconds old or a full batch is staged, so one `journal.refused` line covers the interval, while the tick, `journal.export`, start-up, shutdown and ops journal them at once; a repeated `user.reinvited` of one member in a commit, with no `credential.added` for them between, is counted with reason `held_user_reinvited`.
 - §9.5: a plain flush of staged rows stops while free space for the journal is under 128 MiB (twice the space reserve) and leaves the rows staged; ops and recovery still commit, and recovery may release the space reserve to finish an interrupted commit.
 - §4.4: a code exchange ends the member's oldest working refresh families for that client beyond 128, with `revoke_reason` `superseded`.
-- §6.16, §9.1, §2.3: a realm's start-up work that fails with an error never ends `admin`: the realm reports what its files read as (`store_not_migrated`, an unfinished operation that is retried, a flush that is retried), as before. Start-up work that fails before `admin` serves no longer ends it either: it binds its socket and runs the work again every 60 seconds, with every realm `starting` and the reason in `admin_starting`, as after a start that serves first. Only a start that ends without a stop (the process killed or aborted) during one realm's start-up work sets that realm aside: `/run/niobiumm/admin/starting` then holds the line `doing <step> <realm_id>` (step `migration`, `recovery` or `flush`), and the next start reads it. The realm reports the new state `start_up_failed` and the new realm warning `realm_start_up_failed`, which names the step; its start-up work, the tick and recovery's retry skip it; its ops other than `restore.finalise` and `realm.tombstone` are refused with `realm_not_ready`; and `restore.finalise` on it ends an interrupted finalise left open there and starts from the checks. `start_up_failed` is not a passing state: the other realms come up as usual and `starting` ends once their work is done. The realm stays set aside across restarts of the same binary, recorded in `/run/niobiumm/admin/set-aside` (first line `binary <sha256 of the executable>`, then one `aside <step> <realm_id>` line per realm), until `restore.finalise` or `realm.tombstone` succeeds on it or another binary starts; so each realm ends `admin` at most once per binary. The control plane never writes either file.
+- §6.16, §9.1, §2.3, §6.9, §6.23: a realm's start-up work that fails with an error never ends `admin`: the realm reports what its files read as (`store_not_migrated`, an unfinished operation that is retried, a flush that is retried), as before. Start-up work that fails before `admin` serves no longer ends it either: it binds its socket and runs the work again every 60 seconds, with every realm `starting` and the reason in `admin_starting`, as after a start that serves first. While one realm's own start-up step runs (`migration`, `recovery` or `flush`), nothing else works on the stores (the flusher, the tick and recovery's retry start once the start-up work is done, and reports read no store until then), and `/run/niobiumm/admin/starting` holds the one line `doing <step> <realm_id> <ends>`, where `<ends>` counts the starts in a row before this one that ended during that same step (`0` or `1`). At every other moment of the start-up work the file is empty, so an empty `starting` left after `admin` ended means it ended outside any realm's step, which charges no realm. A stop ends the start-up work before it removes the file. A start that ends without a stop during a realm's step charges that step once; the next start serves first and runs it again, and the step finishing clears the count. A second end in a row during the same step of the same realm sets the realm aside: it reports the new state `start_up_failed` and the new realm warning `realm_start_up_failed`, which names the step; `admin` does no work on it (no start-up work, tick, recovery or flush, and reports don't open its store); the registry gives it `awaiting_finalise`, so `front` shows its maintenance page and stages nothing new for it, while what it already staged stays; its ops other than `restore.finalise` and `realm.tombstone` are refused with `realm_not_ready`. `realm.retry_start_up` (new op, §6.23) brings every realm set aside back and runs its start-up work again. `realm.tombstone` on such a realm drops its unfinished operation's record first. `restore.finalise` on it ends an interrupted finalise left open there and starts from the checks only once a snapshot is put back (the realm reads `awaiting_finalise`); otherwise it refuses with `conflict`, keeps the record, and names `realm.retry_start_up`, whose recovery finishes it. `start_up_failed` is not a passing state: the other realms come up as usual and `starting` ends once their work is done. A realm is set aside for as long as the run directory keeps /run/niobiumm/admin/set-aside (a tmpfs clears it at reboot), which holds one `aside <step> <realm_id>` line per realm. With every realm-step crash charged twice, a control plane that starts `admin` again after each unclean end needs at most two starts per realm, plus one, before no realm is `starting`. The control plane never writes either file.
 - §6.17, §9.3 check 3: `snapshot.taken` records in its `details.content` a digest of the copy's members (id, user handle, state, realm-admin flag), passkeys (owner, credential id, key) and role assignments. Finalise places a store at such an entry only while the store holds those rows; otherwise it refuses with the new error code `snapshot_changed` at `/args/realm`, whatever `accept_journal_gap` and `replay_until_seq` say, and the `fix` says to put the snapshot back as exported (§9.2 step 3). Entries without `details.content` place a store by generation and head as before.
 - §9.3 step 6: the reset also clears the store's attested head, so a store an interrupted finalise has reset is never placed again by a later one; put the snapshot back to finalise again.
 - §9.3 step 7: every replay skips each `front`-origin access-granting entry inside an earlier cut's window (after its `after_seq`, before its `journal.rejected` entry), listed or not. A cut lists at most 65,536 seqs explicitly.

@@ -265,21 +265,29 @@ pub fn inspect(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) ->
     })
 }
 
+impl Inspection {
+    /// An inspection that read nothing, with `state`.
+    #[must_use]
+    pub fn unread(state: RealmState) -> Self {
+        Self {
+            state,
+            tampered: false,
+            config: None,
+            meta: None,
+            stats: None,
+            journal: None,
+            journal_head_ok: None,
+            intent_open: false,
+            unsettled: None,
+            unreadable: false,
+            missing_assets: Vec::new(),
+            journal_bytes: None,
+        }
+    }
+}
+
 fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) -> Inspection {
-    let mut out = Inspection {
-        state: RealmState::Ready,
-        tampered: false,
-        config: None,
-        meta: None,
-        stats: None,
-        journal: None,
-        journal_head_ok: None,
-        intent_open: false,
-        unsettled: None,
-        unreadable: false,
-        missing_assets: Vec::new(),
-        journal_bytes: None,
-    };
+    let mut out = Inspection::unread(RealmState::Ready);
     if instance_too_new {
         out.state = RealmState::JournalTooNew;
         return out;

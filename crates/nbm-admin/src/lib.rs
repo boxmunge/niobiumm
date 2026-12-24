@@ -29,6 +29,7 @@ mod set_aside;
 pub mod shared_dir;
 pub mod shutdown_flush;
 pub mod space;
+mod start_note;
 pub mod startup;
 pub mod state;
 mod stray_stores;

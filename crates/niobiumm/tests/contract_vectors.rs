@@ -225,6 +225,7 @@ fn contract_version_notes() {
         "store_unreadable",
         "snapshot_changed",
         "set-aside",
+        "realm.retry_start_up",
     ] {
         assert!(s26.contains(part), "Changes in 2.6 names {part}");
     }

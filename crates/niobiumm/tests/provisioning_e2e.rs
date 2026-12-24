@@ -31,6 +31,11 @@ fn provisioning_e2e() {
     let mut h = Harness::start(BIN, &[Role::Signer, Role::Admin]);
     h.admin("ping", json!({}));
     h.admin("health", json!({}));
+    // No realm is set aside at start-up: nothing to retry.
+    assert_eq!(
+        h.admin("realm.retry_start_up", json!({}))["retried"],
+        json!([])
+    );
     assert!(h.admin("realm.list", json!({}))["realms"]
         .as_array()
         .unwrap()

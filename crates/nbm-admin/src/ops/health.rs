@@ -259,7 +259,7 @@ pub async fn health(ctx: &Ctx) -> Value {
     let (signer, throttled, audit) = signer_status(ctx).await;
     // Taken before the reads: a read made while start-up work runs may predate it.
     let starting = ctx.starting.is_on();
-    let found = inspect_all(ctx).await;
+    let found = inspect_all(ctx, starting).await;
     let now = ctx.clock.now();
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
     let mut realms = Vec::new();
@@ -278,7 +278,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         warnings.extend(
             ctx.starting
                 .set_aside(id)
-                .map(|s| crate::startup::aside_warning(&s)),
+                .map(|s| crate::set_aside::warning(&s)),
         );
         realms.push(json!({
             "realm": entry.slug, "realm_id": id,

@@ -56,12 +56,13 @@ async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     // A realm set aside at start-up takes only the ops that replace or remove it.
     let aside = aside_realm(ctx, req);
     if let Some((id, slug, step)) = &aside {
-        if !report && !matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone) {
-            return Err(crate::startup::aside_refusal(slug, step));
+        let ends_it = matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone);
+        if !report && !ends_it {
+            return Err(crate::set_aside::refusal(slug, step));
         }
         let done = run_op(ctx, req).await;
-        if done.is_ok() && matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone) {
-            ctx.starting.release(&ctx.paths, id);
+        if done.is_ok() && ends_it {
+            crate::startup::release_after(ctx, *id).await;
         }
         return done;
     }
@@ -108,5 +109,9 @@ async fn run_op(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
         Op::AuditExport => audit_export::audit_export(ctx, &req.args).await,
         Op::JournalExport => journal_export::journal_export(ctx, req).await,
         Op::RestoreFinalise => finalise::restore_finalise(ctx, req).await,
+        Op::RealmRetryStartUp => {
+            envelope::parse_args::<NoArgs>(&req.args)?;
+            crate::startup::retry(ctx).await
+        }
     }
 }

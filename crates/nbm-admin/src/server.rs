@@ -29,6 +29,8 @@ pub struct Server {
     tick: Duration,
     flush_poll: Duration,
     recovery: RecoveryReport,
+    /// The start-up work running in the background, in a start that serves first.
+    start_up: Option<tokio::task::JoinHandle<()>>,
 }
 
 pub(crate) fn io_fail(what: &str, path: &std::path::Path, e: &std::io::Error) -> NbmError {
@@ -239,7 +241,7 @@ impl Server {
         if swept > 0 {
             eprintln!("admin: removed {swept} partial export file(s)");
         }
-        let mut serve_first = crate::startup::begin(&ctx.paths, &ctx.starting)?;
+        let mut serve_first = crate::startup::begin(&ctx).await?;
         let recovery = if serve_first {
             eprintln!(
                 "admin: the last start-up ended before admin was serving; this one serves first and finishes recovery and the flush afterwards"
@@ -251,14 +253,14 @@ impl Server {
             let report = tokio::select! {
                 r = crate::startup::work(&ctx) => r,
                 () = stop.as_mut() => {
-                    crate::startup::clear_note(&ctx.paths);
+                    crate::start_note::clear(&ctx.paths);
                     eprintln!("admin: stopped during start-up; the next start finishes its work on the stores");
                     return Ok(None);
                 }
             };
             match report {
                 Ok(report) => {
-                    crate::startup::clear_note(&ctx.paths);
+                    crate::start_note::clear(&ctx.paths);
                     report
                 }
                 // A failed run doesn't end admin: it serves, every realm `starting`, and runs
@@ -281,9 +283,7 @@ impl Server {
         let listener = UnixListener::bind(&sock).map_err(|e| io_fail("cannot bind", &sock, &e))?;
         std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| io_fail("cannot chmod", &sock, &e))?;
-        if serve_first {
-            crate::startup::spawn_in_background(&ctx);
-        }
+        let start_up = serve_first.then(|| crate::startup::spawn_in_background(&ctx));
         Ok(Some(Self {
             listener,
             ctx,
@@ -291,6 +291,7 @@ impl Server {
             tick: cfg.tick,
             flush_poll: cfg.flush_poll,
             recovery,
+            start_up,
         }))
     }
 
@@ -319,27 +320,40 @@ impl Server {
     ///
     /// # Errors
     /// `internal` if the listener fails, or if the final flush fails or times out.
-    pub async fn serve_until(self, shutdown: impl Future<Output = ()>) -> Result<(), NbmError> {
-        let background = [
-            crate::flusher::spawn_flusher(Arc::clone(&self.ctx), self.flush_poll),
-            crate::tick::spawn_tick(Arc::clone(&self.ctx), self.tick),
-            crate::tick::spawn_recovery_retry(
-                Arc::clone(&self.ctx),
-                crate::tick::RECOVERY_RETRY_EVERY,
-            ),
-        ];
-        tokio::select! {
-            r = self.accept_loop() => return r,
-            () = shutdown => (),
+    pub async fn serve_until(mut self, shutdown: impl Future<Output = ()>) -> Result<(), NbmError> {
+        let start_up = self.start_up.take();
+        // The poll, the tick and recovery's retry start once start-up work is done, so while
+        // the start-up note names a realm's step nothing else works on the stores.
+        let mut background = Vec::new();
+        let accept = self.accept_loop();
+        tokio::pin!(accept, shutdown);
+        loop {
+            tokio::select! {
+                r = &mut accept => return r,
+                () = &mut shutdown => break,
+                () = self.ctx.starting.wait_done(), if background.is_empty() => {
+                    background = vec![
+                        crate::flusher::spawn_flusher(Arc::clone(&self.ctx), self.flush_poll),
+                        crate::tick::spawn_tick(Arc::clone(&self.ctx), self.tick),
+                        crate::tick::spawn_recovery_retry(
+                            Arc::clone(&self.ctx),
+                            crate::tick::RECOVERY_RETRY_EVERY,
+                        ),
+                    ];
+                }
+            }
         }
         // Stop the poll and the tick so nothing new starts; the final flush takes each
         // realm's lock behind whatever is running.
         for task in &background {
             task.abort();
         }
-        if self.ctx.starting.is_on() {
-            // Stopped, not failed: the next start does the work before it serves.
-            crate::startup::clear_note(&self.ctx.paths);
+        if let Some(work) = start_up {
+            // Stopped, not failed: the work ends before the note goes, so nothing writes it
+            // again, and the next start does the work before it serves.
+            work.abort();
+            let _ = work.await;
+            crate::start_note::clear(&self.ctx.paths);
         }
         eprintln!("admin: shutting down; flushing staged events");
         final_flush(&self.ctx).await

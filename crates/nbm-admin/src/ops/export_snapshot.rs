@@ -19,7 +19,10 @@ use crate::secret::random_bytes;
 use crate::state::RealmState;
 use crate::timefmt::{rfc3339, stamp};
 use nbm_journal::read_gen;
-use nbm_journal::{commit, Actor, CommitCtx, Event, IntentExtra, JournalFile, OpCommit, ZERO_HASH};
+use nbm_journal::{
+    commit_while, flush_while, Actor, CommitCtx, Event, IntentExtra, JournalFile, OpCommit,
+    ZERO_HASH,
+};
 use nbm_store::snapshot::{write_snapshot, SnapshotCopy};
 use nbm_store::witness::{head_to_value, hex32};
 use nbm_store::{meta, Head, StoreError};
@@ -196,15 +199,15 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
 type Copied = (Head, Option<u64>, SnapshotCopy);
 
 /// Flushes, copies and journals `snapshot.taken`, all on one locked journal file. The open,
-/// flush and copy run by [`COPY_DEADLINE`].
+/// flush and copy run by [`COPY_DEADLINE`]. The flush is a plain one: it never releases the
+/// space reserve; only `snapshot.taken`'s own commit may.
 fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
-    crate::space::before_commit(&j.paths);
     let witness = j.paths.witness_dir();
     let (mut store, mut journal, head, copy) = j.by_deadline(|| {
         let mut store =
             crate::wal_verdict::open_checked(&j.paths, &j.id).map_err(store_err(&j.slug))?;
         let mut journal = JournalFile::open(&j.paths.realm_journal(&j.id))?;
-        let head = commit(&mut ctx_of(j, &witness, &mut journal), &mut store, None)?;
+        let head = flush_ahead(j, &mut ctx_of(j, &witness, &mut journal), &mut store)?;
         let copy =
             write_snapshot(&store, &j.tmp, j.generation, Some(head)).map_err(store_err(&j.slug))?;
         Ok((store, journal, head, copy))
@@ -233,9 +236,47 @@ fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
         finalise: false,
         lines_from_effects: None,
     };
+    // Rows staged since the flush go ahead of it, past one batch only while there is room.
+    let ahead = crate::space::op_drain_may_go_on(&j.paths);
+    crate::space::before_commit(&j.paths);
     // `snapshot.taken` is the commit's last line.
-    let taken = commit(&mut c, &mut store, Some(op))?;
-    Ok((head, Some(taken.seq), copy))
+    let taken = commit_while(&mut c, &mut store, op, &mut || ahead)?;
+    if taken.stopped {
+        return Err(no_room(&j.slug));
+    }
+    Ok((head, Some(taken.head.seq), copy))
+}
+
+/// Journals the rows staged ahead of the copy as the flusher does: only while free space for
+/// the journal stays at or above the flush stop. Rows left staged refuse the op.
+fn flush_ahead(
+    j: &Job,
+    c: &mut CommitCtx<'_>,
+    store: &mut nbm_store::Store,
+) -> Result<Head, NbmError> {
+    let room = || crate::space::before_flush(&j.paths);
+    let staged = store
+        .read_tx(|tx| nbm_store::outbox::at_least(tx, 1))
+        .map_err(store_err(&j.slug))?;
+    if staged && !room() {
+        return Err(no_room(&j.slug));
+    }
+    let drained = flush_while(c, store, false, &mut || room())?;
+    if drained.stopped {
+        return Err(no_room(&j.slug));
+    }
+    Ok(drained.head)
+}
+
+fn no_room(slug: &str) -> NbmError {
+    NbmError::new(
+        ErrorCode::Conflict,
+        None,
+        format!(
+            "Events staged in realm {slug} wait to be journaled ahead of the copy, and the journal filesystem is too full to take them; nothing was exported."
+        ),
+        "Free space on the journal volume, then retry; the flush journals the waiting events once there is room.",
+    )
 }
 
 fn ctx_of<'a>(j: &'a Job, witness_dir: &'a Path, journal: &'a mut JournalFile) -> CommitCtx<'a> {

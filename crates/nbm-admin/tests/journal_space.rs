@@ -90,5 +90,21 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     assert!(r["error"].is_null(), "{r}");
     assert_eq!(pending(&env, SHOP), 0);
     assert_eq!(events(&env, SHOP).last().unwrap(), "user.disabled");
+
+    // export.snapshot journals the rows staged ahead of its copy as a plain flush does: under
+    // the flush stop they stay staged, the reserve is kept, and nothing is exported.
+    std::fs::write(&reserve, b"reserved").unwrap();
+    std::fs::write(&free, (nbm_admin::space::RESERVE_BYTES - 1).to_string()).unwrap();
+    stage_user_created(&env, SHOP);
+    let shop = serde_json::json!({"realm": "shop"});
+    let r = call(&ctx, "export.snapshot", shop.clone()).await;
+    assert_eq!(r["error"]["code"], "conflict", "{r}");
+    assert_eq!(pending(&env, SHOP), 1);
+    assert!(reserve.exists(), "a copy's flush never releases the reserve");
+    std::fs::write(&free, stop.to_string()).unwrap();
+    let r = call(&ctx, "export.snapshot", shop).await;
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(pending(&env, SHOP), 0);
+    assert_eq!(events(&env, SHOP).last().unwrap(), "snapshot.taken");
     std::env::remove_var("NBM_TEST_JOURNAL_FREE_FILE");
 }

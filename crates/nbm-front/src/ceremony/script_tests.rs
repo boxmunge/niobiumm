@@ -365,7 +365,7 @@ fn enrolment_script_lint() {
     let at = CLIENT_JS.find(head).expect("an enrolment mode");
     let mode = &CLIENT_JS[at..at + CLIENT_JS[at..].find("\n};").unwrap()];
     assert!(
-        mode.contains("return register(ui, named, named);"),
+        mode.contains("return register(ui, named, named, true);"),
         "{mode}"
     );
     assert!(
@@ -382,6 +382,26 @@ fn enrolment_script_lint() {
     }
     assert!(register.contains("ui.say(\"msg.unsupported\")"));
     assert_eq!(register.matches("whileIdle(").count(), 1);
+    // On the enrolment page the ceremony starts only from the person's pointerdown or
+    // keydown: the start on load and the idle refresh are on the invite page's branch only.
+    let (press_branch, load_branch) = (
+        register
+            .find("if (onPress) {")
+            .expect("a press-started branch"),
+        register.find("} else {").expect("a load-started branch"),
+    );
+    let branch = &register[press_branch..load_branch];
+    assert!(
+        branch.contains("addEventListener(\"pointerdown\", prepare)"),
+        "{branch}"
+    );
+    assert!(
+        branch.contains("addEventListener(\"keydown\", prepare)"),
+        "{branch}"
+    );
+    assert!(!branch.contains("await ceremony.begin()"), "{branch}");
+    assert!(!branch.contains("whileIdle("), "{branch}");
+    assert!(register.find("await ceremony.begin()").unwrap() > load_branch);
     let press = function(CLIENT_JS, "press");
     assert_eq!(
         press.matches("createPasskey(").count(),

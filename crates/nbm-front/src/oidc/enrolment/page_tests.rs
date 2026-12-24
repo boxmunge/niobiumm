@@ -310,6 +310,54 @@ async fn a_sign_up_the_browser_never_acted_on_is_replaced_by_the_next_authorize(
     assert_ne!(b.jar[AUTHZ], first);
 }
 
+/// Only a ceremony for the transaction's own enrolment holds it: one the browser started for
+/// another sign-up does not make a sign-up a later navigation set count as acted on.
+#[tokio::test]
+async fn a_ceremony_for_another_sign_up_does_not_hold_a_new_one() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (first, _) = enrolment(&front, client, &["member"], None).await;
+    let (second, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &first, "s").await;
+    start(&mut b).await;
+    authorize(&mut b, &client, CB, &second, "t").await;
+    let planted = b.jar[AUTHZ].clone();
+    let q = query(&client, CB, "other", &[("prompt", "login")]);
+    let (s, _, h) = b.get(&format!("/r/shop/authorize?{q}")).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_ne!(h["location"], PAGE);
+    assert_ne!(b.jar[AUTHZ], planted);
+}
+
+/// The sign-in that claims the enrolment, started from the page, holds it too.
+#[tokio::test]
+async fn a_claim_started_on_the_page_holds_the_sign_up() {
+    let front = Front::new();
+    with_roles(&front);
+    let (client, _) = enrolling(&front, "shop", CB, &["member"]);
+    let (token, _) = enrolment(&front, client, &["member"], None).await;
+    let mut b = front.browser();
+    authorize(&mut b, &client, CB, &token, "s").await;
+    let html = page(&mut b).await;
+    let (status, v, _) = b
+        .post_json(
+            &attr(&html, "data-claim-start"),
+            json!({"form_token": attr(&html, "data-start-token"), "txn": attr(&html, "data-txn")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let sealed = b.jar[AUTHZ].clone();
+    let q = query(&client, CB, "other", &[("prompt", "login")]);
+    let (s, _, h) = b.get(&format!("/r/shop/authorize?{q}")).await;
+    assert_eq!(
+        (s, &h["location"]),
+        (StatusCode::SEE_OTHER, &PAGE.parse().unwrap())
+    );
+    assert_eq!(b.jar[AUTHZ], sealed);
+}
+
 #[tokio::test]
 async fn enrolment_page_without_transaction_is_expired() {
     let front = Front::new();

@@ -110,8 +110,11 @@ pub async fn detach(realm: &RealmCtx, found: &Found) -> Result<bool, NbmError> {
 }
 
 /// Whether the browser's authorization transaction carries an enrolment that is still live
-/// and that this browser has acted on: it holds a live ceremony started from its pre-session
-/// cookie. A transaction that a navigation alone set, from any site, is not held on to.
+/// and that this browser has acted on: it holds a live ceremony for that enrolment, started
+/// from its pre-session cookie. The enrolment page starts one only from the person's press
+/// (a registration, or the sign-in that claims the enrolment), so a transaction that a
+/// navigation alone set, from any site, is not held on to, nor is one that a ceremony of
+/// another page happens to share a browser with.
 ///
 /// # Errors
 /// A store failure, or a sealed transaction that does not parse.
@@ -126,10 +129,10 @@ pub async fn pending(
     let Some(pre) = cookie::pre_value(headers) else {
         return Ok(false);
     };
-    let (browser, now) = (cookie::hash(pre), realm.clock.now());
+    let (browser, now, invite) = (cookie::hash(pre), realm.clock.now(), b.enrolment);
     let engaged = realm
         .store
-        .read(move |tx| ceremonies::any_live_for(tx, &browser, now))
+        .read(move |tx| ceremonies::live_for_invite(tx, &browser, &invite, now))
         .await?;
     if !engaged {
         return Ok(false);

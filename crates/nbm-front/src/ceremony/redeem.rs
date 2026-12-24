@@ -258,6 +258,10 @@ pub fn run(
         );
     }
     let granted = enrol::grant(tx, &user, &roles, invite.realm_admin, now)?;
+    let enrolment = match &p.redeems {
+        Redeems::Enrolment { client, .. } => Some(*client),
+        Redeems::Invite => None,
+    };
     events.extend(
         granted
             .roles_added
@@ -265,6 +269,7 @@ pub fn run(
             .map(|role| FrontEvent::RoleAssigned {
                 user_id: user,
                 role,
+                enrolment,
             }),
     );
     if granted.admin_granted {

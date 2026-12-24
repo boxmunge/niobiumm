@@ -48,6 +48,7 @@ fn every_event() -> Vec<FrontEvent> {
         FrontEvent::RoleAssigned {
             user_id,
             role: role.clone(),
+            enrolment: None,
         },
         FrontEvent::RoleUnassigned { user_id, role },
         FrontEvent::RealmAdminGranted { user_id },
@@ -747,10 +748,62 @@ fn assign_staff() -> Vec<Staged> {
         event: FrontEvent::RoleAssigned {
             user_id,
             role: RoleName::parse("staff").unwrap(),
+            enrolment: None,
         },
         actor: ClaimedActor::User(user_id),
     });
     ev
+}
+
+const APP: &str = "cl_01jf0000000000000000000002";
+
+/// `assign_staff`, the role granted through the app client's enrolment.
+fn enrol_staff() -> Vec<Staged> {
+    let mut ev = assign_staff();
+    if let Some(Staged {
+        event: FrontEvent::RoleAssigned { enrolment, .. },
+        ..
+    }) = ev.last_mut()
+    {
+        *enrolment = Some(ClientId::parse(APP).unwrap());
+    }
+    ev
+}
+
+/// Revision 2 gives the app client an enrolment granting `roles`.
+fn app_enrols(roles: &'static [&'static str]) -> impl FnOnce(&mut RealmConfig) {
+    move |cfg| {
+        cfg.clients[0].enrolment = Some(nbm_store::config::EnrolmentCfg {
+            roles: roles.iter().map(|r| RoleName::parse(r).unwrap()).collect(),
+            name_hint: false,
+        });
+    }
+}
+
+#[test]
+fn an_enrolment_grant_the_new_revision_still_allows_goes_through() {
+    let rt = rt();
+    let e = env(&rt);
+    commit_revision_2(&e, app_enrols(&["staff"]));
+    rt.block_on(staged_write(&e.ctx, insert_user, enrol_staff()))
+        .unwrap();
+    assert_eq!(e.users(&rt), 1);
+}
+
+#[test]
+fn an_enrolment_grant_of_a_role_the_new_revision_took_from_the_client_is_refused() {
+    let rt = rt();
+    let e = env(&rt);
+    commit_revision_2(&e, app_enrols(&[]));
+    let err = rt
+        .block_on(staged_write(&e.ctx, insert_user, enrol_staff()))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::RealmNotReady, "{}", err.message);
+    assert!(err.message.contains("staff"), "{}", err.message);
+    assert_eq!(e.users(&rt), 0);
+    // The same grant made outside an enrolment still holds: the role is active.
+    rt.block_on(staged_write(&e.ctx, insert_user, assign_staff()))
+        .unwrap();
 }
 
 #[test]

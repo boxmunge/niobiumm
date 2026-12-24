@@ -90,7 +90,20 @@ test("a new member creates a passkey on the enrolment page and lands on the app"
   const step = page.locator('form[data-mode="enrolment"] [data-step]');
   await expect(step).toBeVisible();
   await expect(step.locator("input")).toHaveValue("Eve");
-  await step.locator("button").click();
+  // The registration's ceremony starts only when the person presses, never with the page;
+  // the first press readies it and asks for another press.
+  const starts = [];
+  page.on("request", (r) => {
+    if (new URL(r.url()).pathname === `${PAGE}/start`) starts.push(r);
+  });
+  await page.waitForTimeout(500);
+  expect(starts).toHaveLength(0);
+  const button = step.locator("button");
+  const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/start`);
+  await button.click();
+  expect((await started).status()).toBe(200);
+  await expect(button).toBeEnabled();
+  await button.click();
   await page.waitForURL(isCallback, { timeout: 30000, waitUntil: "commit" });
   landed(before, state);
 });

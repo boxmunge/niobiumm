@@ -203,6 +203,7 @@ pub(super) async fn roles(
             let added = change.added.iter().map(|role| FrontEvent::RoleAssigned {
                 user_id: user,
                 role: role.clone(),
+                enrolment: None,
             });
             let removed = change
                 .removed

@@ -36,6 +36,12 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     assert_eq!(pending(&env, SHOP), 0);
     assert_eq!(events(&env, SHOP).last().unwrap(), "user.created");
 
+    // Under the stop with nothing staged: flushed, with no unflushed record left behind.
+    std::fs::write(&free, (stop - 1).to_string()).unwrap();
+    assert_eq!(flush_realm(&ctx, id).await.unwrap(), Flush::Done);
+    assert!(!env.lib(&format!("witness/{SHOP}.unflushed")).exists());
+    std::fs::write(&free, stop.to_string()).unwrap();
+
     // An interrupted op with the filesystem full: recovery releases the reserve to finish.
     let reserve = env.lib("journal/space-reserve");
     std::fs::write(&reserve, b"reserved").unwrap();

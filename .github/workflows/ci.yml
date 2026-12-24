@@ -294,6 +294,20 @@ jobs:
           [ "$(sudo stat -c '%a %u:%g' "$run")" = '700 64103:64103' ] || { echo "FAIL: $run has the wrong owner or mode" >&2; exit 1; }
           [ "$(sudo stat -f -c %T "$run")" = tmpfs ] || { echo "FAIL: $run is not on a tmpfs" >&2; exit 1; }
           sudo test ! -e "$root/run/niobiumm/admin" || { echo "FAIL: the mount root holds an admin run directory" >&2; exit 1; }
+          # A reboot empties /run: --run-dir makes admin's run directory again, and running it
+          # again keeps the directory and what it holds.
+          sudo -n rm -rf "$run"
+          sudo -n sh deploy/prepare-mounts.sh --run-dir "$run"
+          [ "$(sudo stat -c '%a %u:%g' "$run")" = '700 64103:64103' ] || { echo "FAIL: --run-dir made $run with the wrong owner or mode" >&2; exit 1; }
+          sudo -n install -o 64103 -g 64103 -m 0600 /dev/null "$run/kept"
+          sudo -n sh deploy/prepare-mounts.sh --run-dir "$run"
+          sudo test -e "$run/kept" || { echo "FAIL: running --run-dir again emptied $run" >&2; exit 1; }
+          # The tmpfiles.d line makes the same directory.
+          sudo -n rm -rf "$run"
+          sed "s|^d /run/niobiumm-admin |d $run |" deploy/tmpfiles.d/niobiumm.conf >"/tmp/nbm-tmpfiles-$$.conf"
+          sudo -n systemd-tmpfiles --create "/tmp/nbm-tmpfiles-$$.conf"
+          rm -f "/tmp/nbm-tmpfiles-$$.conf"
+          [ "$(sudo stat -c '%a %u:%g' "$run")" = '700 64103:64103' ] || { echo "FAIL: the tmpfiles.d line made $run with the wrong owner or mode" >&2; exit 1; }
           expect '440 0:64100' etc/niobiumm/proxy-token
           token="$root/etc/niobiumm/proxy-token"
           [ "$(sudo cat "$token" | wc -c)" -eq 65 ] || { echo "FAIL: proxy-token is not 65 bytes" >&2; exit 1; }

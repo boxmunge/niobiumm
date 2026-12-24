@@ -1,19 +1,30 @@
 #!/bin/sh
 # Prepare the host mount tree for the niobiumm containers.
 # Usage: prepare-mounts.sh <mount-root> <admin-run-dir>   (run as root)
+#        prepare-mounts.sh --run-dir <admin-run-dir>      (run as root, at every boot)
 #   <mount-root> must be absent or an empty root-owned directory.
 #   <admin-run-dir> is admin's run directory (contract §2.3): a directory below /run on the
 #   host's tmpfs, absent or empty, bound into admin at /run/niobiumm/admin (compose.yaml's
-#   NBM_ADMIN_RUN_DIR). Its contents outlive the admin container and go at a host reboot.
+#   NBM_ADMIN_RUN_DIR). Its contents outlive the admin container and go at a host reboot,
+#   with the directory itself: admin can't start until it is made again.
+#   --run-dir makes only the admin run directory, and is safe to run again: one already
+#   there as 64103:64103 0700 is left as it is, contents included. Run it at boot before the
+#   containers start, or use deploy/tmpfiles.d/niobiumm.conf, which does the same.
 set -eu
 
-[ "$#" -eq 2 ] || { echo "usage: $0 <mount-root> <admin-run-dir>" >&2; exit 2; }
+usage() { echo "usage: $0 <mount-root> <admin-run-dir> | $0 --run-dir <admin-run-dir>" >&2; exit 2; }
+[ "$#" -eq 2 ] || usage
 [ "$(id -u)" -eq 0 ] || { echo "prepare-mounts: must run as root" >&2; exit 1; }
 
-root=${1%/}
+if [ "$1" = --run-dir ]; then
+    root=
+else
+    root=${1%/}
+fi
 run=${2%/}
 die() { echo "prepare-mounts: $1" >&2; exit 1; }
 case $root in
+    '') [ "$1" = --run-dir ] || die "the mount root must be an absolute path below /" ;;
     /?*) ;;
     *) die "the mount root must be an absolute path below /" ;;
 esac
@@ -51,10 +62,31 @@ ancestors_owned_by_root() {
     done
 }
 
-ancestors_owned_by_root "$root"
+# make_run_dir: admin's run directory, on the host's tmpfs, outside the mount root.
+make_run_dir() {
+    install -d -o 64103 -g 64103 -m 0700 "$run"
+    [ "$(stat -f -c %T "$run")" = tmpfs ] || die "$run is not on a tmpfs"
+    echo "created $run (64103:64103 0700)"
+}
+
 ancestors_owned_by_root "$run"
 [ "$(stat -f -c %T "$(dirname "$run")")" = tmpfs ] \
     || die "$(dirname "$run") is not on a tmpfs: admin's run directory must be on the host's tmpfs"
+
+if [ -z "$root" ]; then
+    if [ -e "$run" ] || [ -L "$run" ]; then
+        [ ! -L "$run" ] && [ -d "$run" ] || die "$run is not a real directory"
+        if [ "$(stat -c '%u:%g %a' "$run")" = '64103:64103 700' ]; then
+            echo "kept $run (64103:64103 0700)"
+            exit 0
+        fi
+        [ -z "$(ls -A "$run")" ] || die "refusing non-empty admin run directory $run that is not 64103:64103 0700"
+    fi
+    make_run_dir
+    exit 0
+fi
+
+ancestors_owned_by_root "$root"
 
 if [ -e "$root" ] || [ -L "$root" ]; then
     owned_by_root "$root" 0
@@ -88,10 +120,7 @@ mk 64103 64103 0700 var/lib/niobiumm/journal
 mk 64103 64103 0700 var/lib/niobiumm/export
 mk 64102 64102 0700 var/lib/niobiumm/keys
 mk 64102 64100 0750 run/niobiumm/signer
-# admin's run directory: on the host's tmpfs, outside the mount root.
-install -d -o 64103 -g 64103 -m 0700 "$run"
-[ "$(stat -f -c %T "$run")" = tmpfs ] || die "$run is not on a tmpfs"
-echo "created $run (64103:64103 0700)"
+make_run_dir
 
 # Written to a fresh file in the root-owned directory, then moved into place.
 token=$root/etc/niobiumm/proxy-token

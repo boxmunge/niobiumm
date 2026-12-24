@@ -13,6 +13,9 @@
 # restart: unless-stopped brings a role back after a crash, a daemon restart or a host reboot
 # (each role exits 0 on the SIGTERM a shutdown sends, so on-failure would leave it down after
 # a reboot). A role the control plane stops, as for a restore, stays stopped.
+# NBM_ADMIN_RUN_DIR goes with the host's tmpfs at a reboot, and admin stays down until it is
+# made again: the host makes it at boot, before Docker starts the containers, with
+# deploy/tmpfiles.d/niobiumm.conf (systemd-tmpfiles) or `prepare-mounts.sh --run-dir <dir>`.
 
 x-hardening: &hardening
   image: ${NBM_IMAGE:?set NBM_IMAGE to the image reference}

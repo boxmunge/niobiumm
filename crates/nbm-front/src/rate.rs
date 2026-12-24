@@ -6,7 +6,7 @@
 //! [`record_failure`] is, with a ceremony start, the only store write an anonymous request may
 //! cause.
 use crate::log::{Level, Line};
-use crate::mw::client_ip::IpRateKey;
+use crate::mw::client_ip::{ClientIp, IpRateKey};
 use crate::rate_browser::{BrowserKey, BUCKET_WINDOWS};
 use crate::rate_table::{AddedAll, CountTable, KeyBudget};
 use crate::realm_ctx::RealmCtx;
@@ -15,6 +15,8 @@ use nbm_store::StoreError;
 use nbm_types::{ClientId, ErrorCode, NbmError, RealmId, UserId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -462,16 +464,16 @@ impl MemKey {
 pub enum WhenFull {
     /// Let it through uncounted: for limiters whose requests write nothing.
     Uncounted,
-    /// Count the request in one count shared by every new key of the realm's table, up to
-    /// [`SHARED_KEYS`] times the request's limit a window, and refuse it past that: for
-    /// limiters whose requests write to the store.
+    /// For limiters whose requests write to the store: count a request from an address
+    /// ([`VolumeLimiter::allow_from`]) in its network's shared count (see `rate_table`), up to
+    /// its limit a window, and refuse it past that, so one network spends only its own count.
+    /// A request under a member or client key only, bounded by the realm's configuration, is
+    /// let through uncounted.
     Shared,
 }
 
-/// A full table's shared count, in keys' worth of the limit: as many requests as one IPv6
-/// `/48` may make. Traffic that is not a flood never fills a table (that takes hundreds of
-/// keys each at its limit in one window), so it never meets this count.
-pub const SHARED_KEYS: u32 = 4;
+/// An IPv6 `/48` key's limit, in `/64` keys' worth: a few addresses of one site or customer.
+pub const WIDE_KEYS: u32 = 4;
 
 /// A success-path limiter: fixed windows, counted in memory, per realm, within the process's
 /// key budget (`rate_table`). Lost on restart.
@@ -480,6 +482,8 @@ pub struct VolumeLimiter {
     window: i64,
     when_full: WhenFull,
     table: CountTable<MemKey>,
+    /// Keys the choice of shared count per network, so it differs per process.
+    slots: RandomState,
 }
 
 impl VolumeLimiter {
@@ -498,43 +502,62 @@ impl VolumeLimiter {
             window,
             when_full,
             table: CountTable::new(window, budget),
+            slots: RandomState::new(),
         }
     }
 
-    /// Counts one request from `key` in `realm` at `now` and says whether it may proceed
-    /// under `limit` requests a window; as [`Self::allow_all`] with one key.
+    /// As [`Self::allow_all`] with one member or client key and no address; an address goes
+    /// through [`Self::allow_from`].
     pub fn allow(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> Decision {
-        self.allow_all(realm, &[(key.clone(), limit)], now)
+        self.allow_all(realm, &[(key.clone(), limit)], now, None)
+    }
+
+    /// As [`Self::allow_all`] for a request from `ip`: `limit` a window for its address key (the
+    /// IPv4 address or the IPv6 `/64`), and [`WIDE_KEYS`] times that for an IPv6 `/48`, so one
+    /// allocation cannot present its many `/64` keys as many sources.
+    pub fn allow_from(&self, realm: &RealmId, ip: &ClientIp, now: i64, limit: u32) -> Decision {
+        let mut keys = vec![(RateKey::Ip(ip.rate_key()), limit)];
+        if let Some(wide) = ip.wide_rate_key() {
+            keys.push((RateKey::Ip(wide), limit.saturating_mul(WIDE_KEYS)));
+        }
+        self.allow_all(realm, &keys, now, Some(ip))
     }
 
     /// Counts one request under each of `keys` (with its limit a window) in `realm` at `now`
     /// and says whether it may proceed. A key at its limit refuses the request, and a refused
     /// request counts under none of its keys. A new key the key budget has no room for (see
     /// `rate_table`) is refused until the window ends. A new key the realm's table has no room
-    /// for, because every key it holds is at its limit, is let through uncounted or counted in
-    /// the table's shared count (see [`WhenFull`]), and logged.
-    pub fn allow_all(&self, realm: &RealmId, keys: &[(RateKey, u32)], now: i64) -> Decision {
-        let shared = match self.when_full {
-            WhenFull::Uncounted => None,
-            WhenFull::Shared => keys
-                .iter()
-                .map(|(_, l)| *l)
-                .min()
-                .map(|l| l.saturating_mul(SHARED_KEYS)),
-        };
+    /// for (every key it holds is at its limit) is handled as [`WhenFull`] says, and logged.
+    pub(crate) fn allow_all(
+        &self,
+        realm: &RealmId,
+        keys: &[(RateKey, u32)],
+        now: i64,
+        from: Option<&ClientIp>,
+    ) -> Decision {
+        let limit = keys.iter().map(|(_, l)| *l).min();
+        let limit = limit.filter(|_| self.when_full == WhenFull::Shared);
+        let shared = from.zip(limit).map(|(ip, l)| (self.slot(ip), l));
         let mem: Vec<_> = keys.iter().map(|(k, l)| (MemKey::of(k), *l)).collect();
+        let cap = shared.map(|(_, l)| l);
         match self.table.add_all(realm, &mem, now, shared) {
             AddedAll::Counted => Decision::Allowed,
             AddedAll::Uncounted | AddedAll::Shared => {
-                self.table.note_full(realm, self.name, shared);
+                self.table.note_full(realm, self.name, cap);
                 Decision::Allowed
             }
             AddedAll::SharedFull => {
-                self.table.note_full(realm, self.name, shared);
+                self.table.note_full(realm, self.name, cap);
                 self.throttled(now)
             }
             AddedAll::AtCap | AddedAll::Untracked => self.throttled(now),
         }
+    }
+
+    /// The shared count `ip`'s network prefix is counted in.
+    pub(crate) fn slot(&self, ip: &ClientIp) -> usize {
+        let [low, ..] = self.slots.hash_one(ip.network_key().as_str()).to_le_bytes();
+        usize::from(low) % crate::rate_table::SHARED_SLOTS
     }
 
     fn throttled(&self, now: i64) -> Decision {

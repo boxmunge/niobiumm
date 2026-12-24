@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::arithmetic_side_effects)]
 use super::*;
 use crate::cache::fixtures::realm;
+use crate::mw::client_ip::ClientIp;
 use crate::rate::{Decision, RateKey, VolumeLimiters};
 use crate::rate_browser::{BrowserFailures, BrowserKey};
 
@@ -338,36 +339,65 @@ fn fill_capped(l: &crate::rate::VolumeLimiter, realm: &RealmId, limit: u32, from
     n
 }
 
+/// An IPv4 address of network `net` (its `/24`), host `host`.
+fn v4(net: u32, host: u8) -> ClientIp {
+    let n = (0x0a00_0000 + net * 256 + u32::from(host)).to_be_bytes();
+    ClientIp(std::net::IpAddr::from(n))
+}
+
+/// An IPv6 address in `/48` number `net`, `/64` number `sub`.
+fn v6(net: u16, sub: u16) -> ClientIp {
+    let mut a = [0u8; 16];
+    a[..4].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8]);
+    a[4..6].copy_from_slice(&net.to_be_bytes());
+    a[6..8].copy_from_slice(&sub.to_be_bytes());
+    a[15] = 1;
+    ClientIp(std::net::IpAddr::from(a))
+}
+
+/// A network from `from` on whose shared count in `l` differs from `taken`'s.
+fn other_network(l: &crate::rate::VolumeLimiter, taken: &ClientIp, from: u32) -> ClientIp {
+    (from..from + 1_000)
+        .map(|n| v4(n, 1))
+        .find(|c| l.slot(c) != l.slot(taken))
+        .unwrap()
+}
+
 #[test]
-fn a_full_table_of_a_writing_limiter_counts_new_keys_in_one_shared_count() {
+fn a_full_table_of_a_writing_limiter_counts_new_addresses_per_network() {
     let (log, cap) = Logger::capture();
     let budget = KeyBudget::new(log);
     let volume = VolumeLimiters::new(&budget);
     let (a, b) = (realm_n(1), realm_n(2));
     let limit = 3;
-    let shared = limit * crate::rate::SHARED_KEYS;
     for l in [
         &volume.ceremony_start,
         &volume.authorize,
         &volume.gate_callback,
     ] {
-        let next = fill_capped(l, &a, limit, 0);
+        fill_capped(l, &a, limit, 0);
         let full = l.keys(&a);
-        // New keys, each a first request, share one count, then are refused until the window
-        // ends; none of them takes a place in the table.
-        for k in 0..shared {
-            assert_eq!(l.allow(&a, &ip(next + k), T0, limit), Decision::Allowed);
+        // New addresses of one network, each a first request, share its count, then are
+        // refused until the window ends; none of them takes a place in the table.
+        let busy = 50_000;
+        for host in 0..limit {
+            let ip = v4(busy, u8::try_from(host).unwrap());
+            assert_eq!(l.allow_from(&a, &ip, T0, limit), Decision::Allowed);
         }
-        for k in shared..shared + 20 {
+        for host in 100..120 {
             assert_eq!(
-                l.allow(&a, &ip(next + k), T0 + 15, limit),
+                l.allow_from(&a, &v4(busy, host), T0 + 15, limit),
                 Decision::Throttled { retry_after: 45 }
             );
         }
         assert_eq!(l.keys(&a), full);
+        // A new address of a network counted elsewhere is still let through.
+        let other = other_network(l, &v4(busy, 0), busy + 1);
+        assert_eq!(l.allow_from(&a, &other, T0 + 15, limit), Decision::Allowed);
         // Another realm, and the next window, count as usual.
-        assert_eq!(l.allow(&b, &ip(next), T0, limit), Decision::Allowed);
-        assert_eq!(l.allow(&a, &ip(next), T0 + 60, limit), Decision::Allowed);
+        let again = v4(busy, 100);
+        assert_eq!(l.allow_from(&b, &again, T0, limit), Decision::Allowed);
+        assert_eq!(l.allow_from(&a, &again, T0 + 60, limit), Decision::Allowed);
     }
     let lines = cap.lines();
     let capped: Vec<_> = lines
@@ -376,7 +406,53 @@ fn a_full_table_of_a_writing_limiter_counts_new_keys_in_one_shared_count() {
         .collect();
     assert_eq!(capped.len(), 3);
     let msg = capped[0]["msg"].as_str().unwrap();
-    assert!(msg.contains("share one count of 12"), "{msg}");
+    assert!(msg.contains("share 16 counts of 3 requests"), "{msg}");
+}
+
+#[test]
+fn one_ipv6_allocation_cannot_lock_new_addresses_out_of_a_writing_limiter() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_n(1);
+    let share = MAX_COUNTED_KEYS.div_ceil(4) / TABLES;
+    for (l, limit) in [
+        (&volume.authorize, 10),
+        (&volume.gate_callback, crate::rate::GATE_CALLBACK),
+        (&volume.ceremony_start, 10),
+    ] {
+        // Every request a whole table's worth of `/64`s of one `/48` may send, then more from
+        // fresh `/64`s of it.
+        for sub in 0..u16::try_from(share + 120).unwrap() {
+            for _ in 0..limit {
+                l.allow_from(&a, &v6(7, sub), T0, limit);
+            }
+        }
+        assert!(l.keys(&a) < share, "{}", l.keys(&a));
+        // New addresses elsewhere are let through, from the same and from other networks.
+        assert_eq!(l.allow_from(&a, &v6(8, 0), T0, limit), Decision::Allowed);
+        assert_eq!(l.allow_from(&a, &v4(1, 1), T0, limit), Decision::Allowed);
+    }
+}
+
+#[test]
+fn a_member_key_new_in_the_window_is_let_through_by_a_full_table() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_n(1);
+    let l = &volume.authorize;
+    let limit = 3;
+    fill_capped(l, &a, limit, 0);
+    // Spend every network's shared count.
+    for net in 0..2_000 {
+        l.allow_from(&a, &v4(60_000 + net, 1), T0, limit);
+    }
+    let full = l.keys(&a);
+    for m in 0..200u32 {
+        let id = format!("01jf{m:0>22}");
+        let member = RateKey::User(nbm_types::UserId::parse(&id).unwrap());
+        assert_eq!(l.allow(&a, &member, T0, limit), Decision::Allowed);
+    }
+    assert_eq!(l.keys(&a), full);
 }
 
 #[test]
@@ -391,7 +467,7 @@ fn a_request_refused_by_one_key_is_counted_under_none() {
     }
     for n in 0..10 {
         assert!(matches!(
-            l.allow_all(&a, &[(ip(n), 1), (wide.clone(), 4)], T0),
+            l.allow_all(&a, &[(ip(n), 1), (wide.clone(), 4)], T0, None),
             Decision::Throttled { .. }
         ));
     }
@@ -400,12 +476,14 @@ fn a_request_refused_by_one_key_is_counted_under_none() {
     // its held key, under a higher limit, keeps its count.
     let next = fill_capped(l, &a, 1, 10);
     let full = l.keys(&a);
-    for n in 0..4 {
-        assert_eq!(l.allow(&a, &ip(next + n), T0, 1), Decision::Allowed);
-    }
+    let src = v4(70_000, 1);
+    assert_eq!(
+        l.allow_all(&a, &[(ip(next), 1)], T0, Some(&src)),
+        Decision::Allowed
+    );
     for _ in 0..3 {
         assert!(matches!(
-            l.allow_all(&a, &[(ip(10), 2), (ip(next + 9), 1)], T0),
+            l.allow_all(&a, &[(ip(10), 2), (ip(next + 9), 1)], T0, Some(&src)),
             Decision::Throttled { .. }
         ));
     }

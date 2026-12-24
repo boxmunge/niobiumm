@@ -14,7 +14,7 @@ use crate::ceremony::failure_audit::{self, Unrecorded};
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
 use crate::mw::request_id::{ClientIp, RequestId};
-use crate::rate::{self, Decision, FailureBucket, Levels, RateKey};
+use crate::rate::{self, Decision, FailureBucket, Levels, RateKey, VolumeLimiter};
 use crate::rate_browser::BrowserKey;
 use crate::realm_ctx::RealmCtx;
 use crate::stage::{granting_write_with, Staged};
@@ -82,39 +82,32 @@ pub fn ip_hash(realm: &RealmCtx, ip: &ClientIp) -> [u8; 32] {
     h.finalize().into()
 }
 
-/// Starts a minute one wider IPv6 prefix may make: a few addresses' worth.
-fn wide_starts(per_key: u32) -> u32 {
-    per_key.saturating_mul(4)
-}
-
-/// What a start counts under, each with its limit a minute. A signed-in member's starts
-/// (reauthentication, adding a passkey) count under the member, so the anonymous starts sent
-/// from a shared address never use them up. Every other start counts under the address, and
-/// an IPv6 source also under its wider prefix, so one allocation cannot present its many
-/// `/64` keys as many sources.
-fn start_keys(
+/// Counts a start under what it is counted by, with `per_min` a minute. A signed-in member's
+/// starts (reauthentication, adding a passkey) count under the member, so the anonymous starts
+/// sent from a shared address never use them up. Every other start counts under its address
+/// (see [`VolumeLimiter::allow_from`]).
+fn count_start(
+    starts: &VolumeLimiter,
+    realm: &RealmCtx,
     ip: &ClientIp,
     kind: CeremonyKind,
     user_id: Option<UserId>,
     per_min: u32,
-) -> Result<Vec<(RateKey, u32)>, StartError> {
-    if matches!(
+    now: i64,
+) -> Result<Decision, StartError> {
+    if !matches!(
         kind,
         CeremonyKind::Reauthenticate | CeremonyKind::RegisterAdd
     ) {
-        let Some(user) = user_id else {
-            let what = "a signed-in ceremony was started without its member";
-            return Err(StartError::Failed(crate::ceremony::rp::internal(
-                what.into(),
-            )));
-        };
-        return Ok(vec![(RateKey::User(user), per_min)]);
+        return Ok(starts.allow_from(&realm.realm_id, ip, now, per_min));
     }
-    let mut keys = vec![(RateKey::Ip(ip.rate_key()), per_min)];
-    if let Some(w) = ip.wide_rate_key() {
-        keys.push((RateKey::Ip(w), wide_starts(per_min)));
-    }
-    Ok(keys)
+    let Some(user) = user_id else {
+        let what = "a signed-in ceremony was started without its member";
+        return Err(StartError::Failed(crate::ceremony::rp::internal(
+            what.into(),
+        )));
+    };
+    Ok(starts.allow(&realm.realm_id, &RateKey::User(user), now, per_min))
 }
 
 #[derive(Debug)]
@@ -147,8 +140,8 @@ pub async fn start(
     let starts = &state.volume().ceremony_start;
     let per_min = eff.ceremony_starts_per_ip_per_min;
     // Counted under every key or none, so a start one key refuses uses up none of the others.
-    let keys = start_keys(ip, kind, user_id, per_min)?;
-    if let Decision::Throttled { retry_after } = starts.allow_all(&realm.realm_id, &keys, now) {
+    let counted = count_start(starts, realm, ip, kind, user_id, per_min, now)?;
+    if let Decision::Throttled { retry_after } = counted {
         rate::throttled_by(realm, Some("ceremony_starts_per_ip_per_min"));
         return Err(StartError::Throttled(retry_after));
     }

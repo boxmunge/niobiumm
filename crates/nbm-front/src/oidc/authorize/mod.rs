@@ -237,7 +237,7 @@ pub(crate) fn throttle(
     ctx: &PageCtx,
     ip: &ClientIp,
 ) -> Result<(), Response> {
-    limited(state, realm, ctx, &RateKey::Ip(ip.rate_key()))
+    limited(state, realm, ctx, Counted::From(ip))
 }
 
 /// The same limit per member, counted just before a code is written, so one member's codes
@@ -251,14 +251,22 @@ pub(crate) fn throttle_member(
     ctx: &PageCtx,
     user: UserId,
 ) -> Result<(), Response> {
-    limited(state, realm, ctx, &RateKey::User(user))
+    limited(state, realm, ctx, Counted::By(&RateKey::User(user)))
+}
+
+/// What an authorize request is counted under.
+enum Counted<'a> {
+    /// Its address keys.
+    From(&'a ClientIp),
+    /// A member's key.
+    By(&'a RateKey),
 }
 
 fn limited(
     state: &AppState,
     realm: &RealmCtx,
     ctx: &PageCtx,
-    key: &RateKey,
+    counted: Counted<'_>,
 ) -> Result<(), Response> {
     let limit = realm
         .config
@@ -266,11 +274,12 @@ fn limited(
         .effective_limits()
         .authorize_per_ip_per_min;
     let now = realm.clock.now();
-    match state
-        .volume()
-        .authorize
-        .allow(&realm.realm_id, key, now, limit)
-    {
+    let authorize = &state.volume().authorize;
+    let decision = match counted {
+        Counted::From(ip) => authorize.allow_from(&realm.realm_id, ip, now, limit),
+        Counted::By(key) => authorize.allow(&realm.realm_id, key, now, limit),
+    };
+    match decision {
         Decision::Allowed => Ok(()),
         Decision::Throttled { retry_after } => {
             rate::throttled_by(realm, Some("authorize_per_ip_per_min"));

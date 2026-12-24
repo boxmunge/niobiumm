@@ -21,7 +21,7 @@ use crate::mw::headers::CspNonce;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::oidc::token::grant::{code_matches, take_code};
 use crate::pages::{respond, PageCtx};
-use crate::rate::{Decision, RateKey, GATE_CALLBACK};
+use crate::rate::{Decision, GATE_CALLBACK};
 use crate::realm_ctx::RealmCtx;
 use crate::session::cookie::{hash, new_secret};
 use axum::extract::{RawQuery, State};
@@ -92,14 +92,13 @@ pub async fn callback(
     nonce: CspNonce,
     rid: RequestId,
 ) -> Response {
-    let key = RateKey::Ip(ip.rate_key());
     let now = state.clock().now();
     // A fixed limit, so no `throttled` line (spec §13).
     if let Decision::Throttled { retry_after } =
         state
             .volume()
             .gate_callback
-            .allow(&ctx.realm_id, &key, now, GATE_CALLBACK)
+            .allow_from(&ctx.realm_id, &ip, now, GATE_CALLBACK)
     {
         return page::throttled(&nonce, retry_after);
     }

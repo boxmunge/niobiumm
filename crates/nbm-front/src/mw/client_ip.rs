@@ -57,6 +57,24 @@ impl ClientIp {
     }
 }
 
+impl ClientIp {
+    /// The network the address belongs to, as the shared counts of a full limiter table tell
+    /// sources apart: the `/24` for IPv4, the `/48` for IPv6.
+    #[must_use]
+    pub fn network_key(&self) -> IpRateKey {
+        match self.0 {
+            IpAddr::V4(a) => {
+                let o = a.octets();
+                IpRateKey(format!("{}.{}.{}.0/24", o[0], o[1], o[2]))
+            }
+            IpAddr::V6(a) => {
+                let s = a.segments();
+                IpRateKey(format!("{:x}:{:x}:{:x}::/48", s[0], s[1], s[2]))
+            }
+        }
+    }
+}
+
 /// The single value of header `name`, or `None` if it is absent, repeated or not UTF-8.
 fn single<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     let mut it = h.get_all(name).iter();

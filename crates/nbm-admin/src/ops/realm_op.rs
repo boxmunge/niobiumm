@@ -32,12 +32,13 @@ pub(crate) async fn hold<'a>(ctx: &'a Ctx, slug: &RealmSlug) -> Result<Held<'a>,
 }
 
 /// [`hold`] for `realm.tombstone`, which changes the realm set: the configuration lock first,
-/// then the realm's lock (the order every such op uses). On a realm set aside at start-up,
-/// whose unfinished operation nothing retries, that operation's record is dropped (logged)
-/// under the locks, since the realm is being retired.
+/// then the realm's lock (the order every such op uses). On a realm set aside at start-up, or
+/// whose finalise is parked, the unfinished operation's record (which nothing retries) is
+/// moved aside under the locks (`retiring`): it goes with the tombstone's clean-up, and comes
+/// back if the tombstone is refused before its commit point.
 ///
 /// # Errors
-/// As [`hold`]; `internal` when the record can't be removed.
+/// As [`hold`]; `internal` when the record can't be moved aside.
 pub(crate) async fn hold_config_retiring<'a>(
     ctx: &'a Ctx,
     slug: &RealmSlug,
@@ -78,8 +79,14 @@ async fn held<'a>(
             "Nothing was changed; the realm no longer exists.",
         ));
     }
-    if retiring && ctx.starting.set_aside(&id).is_some() {
-        drop_intent(&ctx.paths, &id)?;
+    let stuck = ctx.starting.set_aside(&id).is_some() || ctx.parked.is_parked(&id);
+    if retiring && stuck {
+        super::retiring::move_aside(&ctx.paths, &id)?;
+    }
+    if let Some(why) = ctx.parked.why(&id) {
+        if !retiring {
+            return Err(parked_conflict(name, &why));
+        }
     }
     no_open_intent(&ctx.paths, &id, name)?;
     Ok(Held {
@@ -118,20 +125,17 @@ pub(crate) fn no_open_intent(paths: &Paths, id: &RealmId, realm: &str) -> Result
     Ok(())
 }
 
-/// Removes the realm's open intent record, if it has one, naming its op in the log.
-fn drop_intent(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    let witness = paths.witness_dir();
-    let op = match nbm_journal::read_intent(&witness, id) {
-        Ok(None) => return Ok(()),
-        Ok(Some(rec)) => rec.op,
-        Err(e) => format!("operation whose record can't be read ({e})"),
-    };
-    eprintln!(
-        "admin: realm.tombstone of {id}, set aside at start-up: its unfinished {op} is dropped"
-    );
-    nbm_journal::remove_intent(&witness, id).map_err(|e| {
-        crate::server::io_fail("cannot remove", &witness_intent_path(&witness, id), &e)
-    })
+/// The `conflict` for a realm whose interrupted operation waits for an explicit call.
+fn parked_conflict(realm: &str, why: &NbmError) -> NbmError {
+    NbmError::new(
+        ErrorCode::Conflict,
+        Some("/args/realm".into()),
+        format!(
+            "An interrupted operation on realm {realm} waits and is not retried automatically: {}",
+            why.message
+        ),
+        format!("{} Or tombstone the realm.", why.fix),
+    )
 }
 
 /// The `conflict` [`no_open_intent`] refuses with.

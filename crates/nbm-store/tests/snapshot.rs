@@ -213,12 +213,16 @@ fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
     let src = admin(&path);
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
-    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
+    // A refusal to retry, not a store that failed its checks.
+    assert!(
+        matches!(&r, Err(StoreError::Refused(e)) if e.code == nbm_types::ErrorCode::Conflict),
+        "{r:?}"
+    );
     assert!(!dest.exists());
 }
 
-/// The same claim backed by a `-wal` extended with holes to the claimed size: the bound
-/// counts the space the files take on disk, so the store is still refused before any copy.
+/// The same claim backed by a main file extended with holes to the claimed size: the bound
+/// counts the data the files hold, so the store is still refused before any copy.
 #[test]
 fn snapshot_bound_counts_allocated_space_not_length() {
     let (d, live) = fresh();
@@ -250,7 +254,7 @@ fn snapshot_bound_counts_allocated_space_not_length() {
     let dest = d.path().join("snap.sqlite");
     let r = write_snapshot(&src, &dest, NEW_G, None);
     assert!(
-        matches!(&r, Err(StoreError::Tampered(m)) if m.contains("more than its files hold")),
+        matches!(&r, Err(StoreError::Refused(e)) if e.message.contains("bytes of data its files hold")),
         "{r:?}"
     );
     assert!(!dest.exists());

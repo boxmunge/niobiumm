@@ -253,8 +253,8 @@ async fn base_config(
         .pool
         .run(move || super::hosts::check_hosts(&paths, &realms, &cfg).map(|()| cfg))
         .await;
-    if matches!(checked, Err(Fail::Parked(_))) {
-        ctx.parked.park(id);
+    if let Err(Fail::Parked(why)) = &checked {
+        ctx.parked.park(id, why.clone());
     }
     checked
 }

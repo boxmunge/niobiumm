@@ -14,6 +14,7 @@ pub mod passkey;
 pub mod seed;
 pub mod snapshot;
 pub mod view;
+pub mod wal;
 
 pub use harness::{Harness, Role};
 

@@ -30,7 +30,14 @@ fn intent_gone(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
 pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Result<Outcome, Fail> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
     if !tombstoned {
-        ctx.pool.run(move || intent_gone(&paths, &id)).await?;
+        // An operation's record a refused tombstone set aside comes back with the realm.
+        ctx.pool
+            .run(move || {
+                intent_gone(&paths, &id)?;
+                crate::ops::retiring::put_back(&paths, &id);
+                Ok::<(), NbmError>(())
+            })
+            .await?;
         return Ok(Outcome::Discarded);
     }
     // As in the op: front stops serving the realm first, then the keys go; the intent

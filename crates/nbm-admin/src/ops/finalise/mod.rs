@@ -14,6 +14,7 @@ mod steps;
 mod supersede;
 
 pub(crate) use checks::content_detail;
+pub(crate) use members::path as members_path;
 pub(crate) use resume::resume;
 pub(crate) use steps::run_steps;
 
@@ -145,13 +146,19 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     // on a realm awaiting finalise is taken over (see `supersede`).
     let mut open = pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await?;
     // On a realm set aside at start-up nothing retries an open intent. With a snapshot put
-    // back, an interrupted finalise is ended and this call starts from the checks, and
+    // back again, an interrupted finalise is ended and this call starts from the checks, and
     // another op's intent is taken over as usual; otherwise the record is kept and
     // realm.retry_start_up is the way on. The state is read before anything is removed.
     if let (Some(step), Some(rec)) = (ctx.starting.set_aside(&id), open.as_ref()) {
         let awaiting = inspect_realm(ctx, id, false).await.state == RealmState::AwaitingFinalise;
         let fresh = rec.op == "restore.finalise";
-        if !awaiting || !(fresh || supersede::takes_over(&rec.op)) {
+        let taken = if fresh {
+            let r = rec.clone();
+            awaiting && pool(ctx, move |p| put_back_again(p, &id, &r)).await?
+        } else {
+            awaiting && supersede::takes_over(&rec.op)
+        };
+        if !taken {
             return Err(crate::set_aside::intent_refusal(&slug, &step, &rec.op));
         }
         if fresh {
@@ -177,12 +184,22 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     match inspect_realm(ctx, id, false).await.state {
         RealmState::AwaitingFinalise => {}
         RealmState::Ready => {
+            // Its files read as ready, yet it is still set aside: the release after a
+            // finalise or tombstone was cut short, or it was set aside with nothing to restore.
+            if let Some(step) = ctx.starting.set_aside(&id) {
+                return Err(refuse(
+                    ErrorCode::Conflict,
+                    "/args/realm",
+                    format!("Realm {slug} isn't waiting for a restore to be finalised: its files read as ready, but it is still set aside from start-up (its {step})."),
+                    "Run realm.retry_start_up, then restart admin: the next start brings the realm back.",
+                ));
+            }
             return Err(refuse(
                 ErrorCode::Conflict,
                 "/args/realm",
                 format!("Realm {slug} isn't waiting for a restore to be finalised."),
                 "Nothing to finalise: put a snapshot back first, then run restore.finalise.",
-            ))
+            ));
         }
         RealmState::Starting => return Err(super::apply::refuse_state(RealmState::Starting)),
         state => return Err(not_ready(&slug, state.as_str())),
@@ -261,6 +278,25 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     .await?;
     fault_point!("finalise.intent");
     run_steps(ctx, id, &slug, rec).await
+}
+
+/// Whether the store under an open finalise's record is a snapshot put back since: its
+/// main file's `meta` row carries neither G′ nor the generation check 2 recorded together
+/// with this finalise's restore epoch. A realm reads `awaiting_finalise` for the whole of
+/// its own finalise, so the state alone can't tell. A row that can't be read keeps the record.
+fn put_back_again(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<bool, NbmError> {
+    let st = state_of(rec)?;
+    let m = match nbm_store::cut_checkpoint::main_file_meta(&p.store(id), id) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("admin: restore.finalise of {id}: the store's meta row: {e}");
+            return Ok(false);
+        }
+    };
+    let gen = hex32(&m.generation);
+    let own = gen == st.generation
+        || (gen == st.store_generation && m.restore_epoch == Some(st.restore_epoch));
+    Ok(!own)
 }
 
 /// The restore epoch: steps 6–7 are recognised by it in the store, so it must

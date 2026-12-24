@@ -9,7 +9,7 @@ use crate::state::{Inspection, RealmState};
 use crate::timefmt::{rfc3339, rfc3339_u64};
 use nbm_proto::SignerRequest;
 use nbm_store::{KeyState, RealmConfig, STORE_SCHEMA};
-use nbm_types::RealmId;
+use nbm_types::{NbmError, RealmId};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -238,6 +238,45 @@ fn unknown_stores(paths: &Paths, known: &BTreeSet<String>) -> Vec<Value> {
     out
 }
 
+/// An instance warning `realm_start_up_failed` for each realm set aside at start-up that is
+/// no longer live (its tombstone, or the undoing of its creation, was being finished): it is
+/// in no realm's list, yet its clean-up waits for `realm.retry_start_up`.
+fn aside_not_live(paths: &Paths, live: &BTreeSet<String>) -> Vec<Value> {
+    let aside = match crate::set_aside::load(paths) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("admin: health: the set-aside file: {}", e.message);
+            return Vec::new();
+        }
+    };
+    aside
+        .iter()
+        .filter(|(id, _)| !live.contains(&id.to_string()))
+        .map(|(id, held)| {
+            let way = if held.retry {
+                "realm.retry_start_up has released it: restart admin, and its next start finishes the clean-up."
+            } else {
+                "Run realm.retry_start_up, then restart admin: the next start finishes the clean-up."
+            };
+            warning(
+                "realm_start_up_failed",
+                format!("Realm {id} is no longer live, but two starts of admin in a row ended during its {}, so the clean-up of its files and keys is set aside. {way}", held.step),
+            )
+        })
+        .collect()
+}
+
+/// The `intent_open` warning of a realm whose interrupted operation waits for an explicit
+/// call says why, and what to do, instead of "being resumed".
+fn parked_text(warnings: &mut [Value], why: &NbmError) {
+    for w in warnings.iter_mut().filter(|w| w["code"] == "intent_open") {
+        w["message"] = Value::String(format!(
+            "An interrupted operation waits and is not retried automatically: {} {}",
+            why.message, why.fix
+        ));
+    }
+}
+
 /// `journal_space_low` while the journal or witness filesystem is under the floor, or when its
 /// free space can't be measured (admin then pauses grants as if it were low).
 fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> Option<Value> {
@@ -275,6 +314,9 @@ pub async fn health(ctx: &Ctx) -> Value {
             .and_then(|k| rfc3339_u64(k.active_since.saturating_add(ROTATE_AFTER_SECS)).ok());
         let mut warnings =
             realm_warnings(id, f, throttled.contains(&id.to_string()), now, starting);
+        if let Some(why) = ctx.parked.why(id) {
+            parked_text(&mut warnings, &why);
+        }
         warnings.extend(
             ctx.starting
                 .set_aside(id)
@@ -304,6 +346,7 @@ pub async fn health(ctx: &Ctx) -> Value {
                 .open(paths.instance_journal())
                 .is_ok();
             let mut warnings = unknown_stores(&paths, &known);
+            warnings.extend(aside_not_live(&paths, &known));
             warnings.extend(space_warning(
                 crate::space::free(&paths),
                 crate::space::reserve_path(&paths).exists(),

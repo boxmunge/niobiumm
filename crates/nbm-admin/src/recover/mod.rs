@@ -105,30 +105,36 @@ pub(crate) enum Fail {
     Parked(NbmError),
 }
 
-/// Realms whose interrupted operation waits for an explicit call ([`Fail::Parked`]), so the
-/// tick and recovery's retry don't redo its work every minute. Kept for this process only: a
-/// start of admin tries each once.
+/// Realms whose interrupted operation waits for an explicit call ([`Fail::Parked`]), with
+/// why, so the tick and recovery's retry don't redo its work every minute and reports can say
+/// what it waits for. Kept for this process only: a start of admin tries each once.
 #[derive(Debug, Default)]
-pub struct Parked(std::sync::Mutex<std::collections::BTreeSet<RealmId>>);
+pub struct Parked(std::sync::Mutex<std::collections::BTreeMap<RealmId, NbmError>>);
 
 impl Parked {
-    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<RealmId>> {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<RealmId, NbmError>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    pub(crate) fn park(&self, id: RealmId) {
-        self.set().insert(id);
+    pub(crate) fn park(&self, id: RealmId, why: NbmError) {
+        self.map().insert(id, why);
     }
 
     pub(crate) fn unpark(&self, id: &RealmId) {
-        self.set().remove(id);
+        self.map().remove(id);
     }
 
     #[must_use]
     pub fn is_parked(&self, id: &RealmId) -> bool {
-        self.set().contains(id)
+        self.map().contains_key(id)
+    }
+
+    /// Why the realm's interrupted operation waits, while it is parked.
+    #[must_use]
+    pub(crate) fn why(&self, id: &RealmId) -> Option<NbmError> {
+        self.map().get(id).cloned()
     }
 }
 

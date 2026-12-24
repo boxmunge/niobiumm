@@ -68,27 +68,21 @@ pub fn main_file_reads(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Since when reads of each store have kept failing, and when the last one failed, by store
-/// path.
-static FAILING_SINCE: Mutex<BTreeMap<PathBuf, (Instant, Instant)>> = Mutex::new(BTreeMap::new());
+/// Since when reads of each store have kept failing, by store path.
+static FAILING_SINCE: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 
-fn failing_since() -> MutexGuard<'static, BTreeMap<PathBuf, (Instant, Instant)>> {
+fn failing_since() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
     FAILING_SINCE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Notes that a read of the store at `path` could not finish for now, and returns whether
-/// its reads have kept failing for [`UNSETTLED_LIMIT`] (the store reads as unreadable). A
-/// failure more than [`UNSETTLED_LIMIT`] after the previous one starts a new run, so two
-/// isolated failures far apart are not taken for one long one.
+/// its reads have kept failing for [`UNSETTLED_LIMIT`] (the store reads as unreadable). Only
+/// a read that finishes ([`read_finished`]) ends the run, however far apart the failed reads
+/// are, so a store that stays unreadable is reported as such to a reader that polls slowly.
 pub(crate) fn read_failed(path: &Path) -> bool {
     let now = Instant::now();
-    let mut all = failing_since();
-    let run = all.entry(path.to_path_buf()).or_insert((now, now));
-    if now.saturating_duration_since(run.1) > UNSETTLED_LIMIT {
-        run.0 = now;
-    }
-    run.1 = now;
-    now.saturating_duration_since(run.0) >= UNSETTLED_LIMIT
+    let since = *failing_since().entry(path.to_path_buf()).or_insert(now);
+    now.saturating_duration_since(since) >= UNSETTLED_LIMIT
 }
 
 /// Notes that a read of the store at `path` finished.
@@ -103,19 +97,17 @@ pub fn age_failures(path: &Path, by: Duration) {
     if let Some(Verdict::Failing { last, .. }) = verdicts().get_mut(path) {
         *last = last.checked_sub(by).unwrap_or(*last);
     }
-    if let Some((since, _)) = failing_since().get_mut(path) {
+    if let Some(since) = failing_since().get_mut(path) {
         *since = since.checked_sub(by).unwrap_or(*since);
     }
 }
 
-/// Test hook: as [`age_failures`], but as if the store's reads had stopped failing `by` ago
-/// (its last failed read looks `by` older too).
+/// Test hook: as if the store's reads had kept failing for `by` and the last failure was
+/// `by` ago too, with nothing read since; only a finished read ends a run, so this is
+/// [`age_failures`].
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn quiet_failures(path: &Path, by: Duration) {
     age_failures(path, by);
-    if let Some((_, last)) = failing_since().get_mut(path) {
-        *last = last.checked_sub(by).unwrap_or(*last);
-    }
 }
 
 fn key(store: &Path, gen: Option<[u8; 32]>) -> Option<Key> {
@@ -150,18 +142,16 @@ fn has_frames(store: &Path) -> bool {
 /// `front`'s writes between checkpoints leave.
 pub const WAL_CEILING: u64 = 256 << 20;
 
-/// Refuses, for now, a `-wal` larger than [`WAL_CEILING`] and twice the disk space the main
-/// file takes. Opening a store reads every frame of its `-wal` in one step that no deadline
-/// reaches, so the size is checked first; a `-wal` that big only lasts while something keeps
+/// Refuses, for now, a `-wal` larger than [`WAL_CEILING`] and twice the data the main file
+/// holds (its bytes that are not holes, so compression doesn't shrink it). Opening a store
+/// reads every frame of its `-wal` in one step that no deadline reaches, so the size is
+/// checked first; a `-wal` that big only lasts while something keeps
 /// it from being checkpointed.
 fn refuse_oversized_wal(store: &Path) -> Result<(), StoreError> {
-    use std::os::unix::fs::MetadataExt;
     let Ok(wal) = std::fs::symlink_metadata(wal_of(store)) else {
         return Ok(());
     };
-    let main = std::fs::symlink_metadata(store)
-        .map(|m| m.blocks().saturating_mul(512))
-        .unwrap_or(0);
+    let main = nbm_store::snapshot::data_bytes(store).unwrap_or(0);
     let most = WAL_CEILING.max(main.saturating_mul(2));
     if wal.len() > most {
         return Err(unsettled(
@@ -216,7 +206,12 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
         let n = reads.entry(store.clone()).or_insert(0);
         *n = n.saturating_add(1);
     }
-    let read = nbm_store::wal_guard::refuse_foreign_wal(&store, id, gen);
+    let read = match nbm_store::wal_guard::refuse_foreign_wal(&store, id, gen) {
+        Err(e @ (StoreError::Tampered(_) | StoreError::Io { .. })) => {
+            finish_cut_checkpoint(&store, id, gen, e)
+        }
+        read => read,
+    };
     let mut v = verdicts();
     match read {
         Ok(()) => {
@@ -249,6 +244,36 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
     }
 }
 
+/// A main file judged alone as another store's, or not read steadily, beside a `-wal` with
+/// frames may be this store's own with a checkpoint cut short (`nbm_store::cut_checkpoint`).
+/// When its `meta` row carries the witness generation the checkpoint is finished under
+/// admin's own open, which checks the store with its frames, and the main file is checked
+/// again. Otherwise the first verdict (`first`) stands, except that a tampered verdict whose
+/// `meta` row can't be read becomes a check that could not finish.
+fn finish_cut_checkpoint(
+    store: &Path,
+    id: &RealmId,
+    gen: Option<[u8; 32]>,
+    first: StoreError,
+) -> Result<(), StoreError> {
+    let trusted: Vec<[u8; 32]> = gen.into_iter().collect();
+    match nbm_store::cut_checkpoint::finish_cut_checkpoint(store, id, &trusted) {
+        Ok(true) => {
+            eprintln!(
+                "admin: {}: a checkpoint cut short was finished; the store is checked again",
+                store.display()
+            );
+            nbm_store::wal_guard::refuse_foreign_wal(store, id, gen)
+        }
+        Ok(false) => Err(first),
+        Err(e @ StoreError::Tampered(_)) => Err(e),
+        Err(e) => match first {
+            StoreError::Tampered(_) => Err(unsettled(store, &e.to_string())),
+            first => Err(first),
+        },
+    }
+}
+
 /// Opens the store of `id` for admin, after checking that a `-wal` with frames beside it is
 /// its own. Every admin open of a realm's store goes through here (a test holds nbm-admin to
 /// that), so no path opens a put-back store with another store's `-wal` in place.
@@ -260,30 +285,36 @@ pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreEr
     open_store(&paths.store(id), id, OpenMode::Admin)
 }
 
-/// Opens the store of `id` in place for a `restore.finalise` that resumes before its seal,
-/// only while its main file carries `generation` (the one the open finalise intent recorded
-/// at check 2). Until the seal that intent, not the witness, names the store's generation,
-/// and check 2 refused any `-wal` with frames, so frames beside that main file come from
-/// the finalise's own steps. Closing the store, or an open that fails its checks, leaves the
+/// Opens the store of `id` in place for a `restore.finalise` that resumes, only while its
+/// main file's `meta` row carries one of `generations`: the one the open finalise intent
+/// recorded at check 2, or the one its seal writes (G′, when the seal's checkpoint was cut
+/// short after the `meta` page). Until the seal that intent, not the witness, names the
+/// store's generation, and check 2 refused any `-wal` with frames, so frames beside that main
+/// file come from the finalise's own steps. The row is read without the schema check, since a
+/// checkpoint cut short can leave the main file failing it alone; the open then checks the
+/// store with its frames. Closing the store, or an open that fails its checks, leaves the
 /// `-wal` as it is. `None` for any other main file, whose `-wal` stays untouched.
 ///
 /// # Errors
-/// `Io` when the main file could not be read steadily; then as `open_store` in Admin mode.
+/// `Io` when the main file's `meta` row can't be read for now; then as `open_store` in Admin
+/// mode.
 pub(crate) fn open_resuming_finalise(
     paths: &Paths,
     id: &RealmId,
-    generation: &str,
+    generations: [&str; 2],
 ) -> Result<Option<Store>, StoreError> {
     let path = paths.store(id);
-    match nbm_store::wal_guard::main_file_generation(&path, id) {
-        Ok(g) if nbm_store::witness::hex32(&g) == generation => {
-            // No checkpoint on close is set before anything is read, so an open whose checks
-            // fail leaves the frames where they are too.
-            Ok(Some(nbm_store::open_store_keeping_wal(&path, id)?))
-        }
-        Ok(_) | Err(StoreError::Tampered(_)) => Ok(None),
-        Err(e) => Err(e),
+    let m = match nbm_store::cut_checkpoint::main_file_meta(&path, id) {
+        Ok(m) => m,
+        Err(StoreError::Tampered(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !generations.contains(&nbm_store::witness::hex32(&m.generation).as_str()) {
+        return Ok(None);
     }
+    // No checkpoint on close is set before anything is read, so an open whose checks fail
+    // leaves the frames where they are too.
+    Ok(Some(nbm_store::open_store_keeping_wal(&path, id)?))
 }
 
 #[cfg(test)]

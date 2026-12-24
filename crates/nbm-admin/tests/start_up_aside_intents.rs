@@ -119,3 +119,164 @@ async fn finalise_on_a_realm_set_aside_keeps_a_sealed_finalise_for_retry_start_u
     );
     assert_eq!(s["state"], "ready", "{s}");
 }
+
+/// A realm set aside with an unfinished member.disable, in a restarted admin.
+async fn aside_with_an_unfinished_disable() -> (common::crash::Restarted, String) {
+    let l = live().await;
+    let id = shop(&l).await;
+    rusqlite::Connection::open(l.env.store_path(&id))
+        .unwrap()
+        .execute_batch(&member_sql(U, "Una", false, 1, 1))
+        .unwrap();
+    let crashed = Env::new();
+    let fired = arm("commit.intent_written", &l.env, &crashed);
+    let a = json!({"realm": "shop", "user_id": U});
+    let _ = l.admin.call("member.disable", a).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let r = restart(crashed).await;
+    started(&r.env).await;
+    assert!(intent_open(&r.env, &id));
+    (r, id)
+}
+
+fn intent_op(env: &Env, id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(env.lib(&format!("witness/{id}.intent"))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["op"].as_str().map(str::to_owned)
+}
+
+fn disabled(env: &Env, id: &str) -> bool {
+    rusqlite::Connection::open(env.store_path(id))
+        .unwrap()
+        .query_row(
+            "SELECT state = 'disabled' FROM users WHERE user_id = ?1",
+            [U],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+}
+
+/// A tombstone of a set-aside realm that is cut short before its commit point is undone by
+/// recovery, and the unfinished operation's record comes back with the realm.
+#[tokio::test]
+async fn a_tombstone_cut_short_before_its_commit_gives_the_record_back() {
+    let _g = SERIAL.lock().await;
+    let (r, id) = aside_with_an_unfinished_disable().await;
+    let crashed = Env::new();
+    let fired = arm("tombstone.intent", &r.env, &crashed);
+    let _ = r
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    assert!(!rs
+        .env
+        .lib(&format!("witness/{id}.intent.retiring"))
+        .exists());
+    assert!(
+        intent_op(&rs.env, &id).as_deref() == Some("member.disable") || disabled(&rs.env, &id),
+        "the unfinished member.disable was lost"
+    );
+}
+
+/// A tombstoned realm set aside while its clean-up ran is no longer listed, so health says so
+/// in an instance warning naming realm.retry_start_up.
+#[tokio::test]
+async fn a_set_aside_realm_that_is_no_longer_live_is_named_in_health() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let crashed = Env::new();
+    let fired = arm("tombstone.commit", &l.env, &crashed);
+    let _ = l
+        .admin
+        .call(
+            "realm.tombstone",
+            json!({"realm": "shop", "confirm": "shop"}),
+        )
+        .await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let r = restart(crashed).await;
+    started(&r.env).await;
+    let h = ok("health", &r.admin.call("health", json!({})).await);
+    let named = h["warnings"].as_array().unwrap().iter().any(|w| {
+        w["code"] == "realm_start_up_failed"
+            && w["message"].as_str().unwrap().contains(&id)
+            && w["message"]
+                .as_str()
+                .unwrap()
+                .contains("realm.retry_start_up")
+    });
+    assert!(named, "{h}");
+}
+
+/// restore.finalise on a set-aside realm whose open finalise stopped before its seal, with no
+/// snapshot put back again, keeps the record and names realm.retry_start_up; once the
+/// snapshot is put back again, it starts from the checks.
+#[tokio::test]
+async fn finalise_on_a_realm_set_aside_keeps_an_open_finalise_before_its_seal() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let snap = snapshot(&l, "shop").await;
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    let crashed = Env::new();
+    let fired = arm("finalise.keys_set", &r.env, &crashed);
+    let _ = finalise(&r.admin, json!({"realm": "shop"})).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let rs = restart(crashed).await;
+    started(&rs.env).await;
+    let f = finalise(&rs.admin, json!({"realm": "shop"})).await;
+    assert_eq!(f["error"]["code"], "conflict", "{f}");
+    assert!(
+        f["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("realm.retry_start_up"),
+        "{f}"
+    );
+    assert_eq!(intent_op(&rs.env, &id).as_deref(), Some("restore.finalise"));
+    std::fs::copy(&snap, rs.env.store_path(&id)).unwrap();
+    let _ = std::fs::remove_file(rs.env.store_path(&id).with_extension("sqlite-wal"));
+    ok(
+        "restore.finalise",
+        &finalise(&rs.admin, json!({"realm": "shop"})).await,
+    );
+}
+
+/// restore.finalise on a set-aside realm whose files read as ready names the way back.
+#[tokio::test]
+async fn finalise_on_a_ready_realm_still_set_aside_names_retry_start_up() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let crashed = Env::new();
+    let fired = arm("admin.before_reply", &l.env, &crashed);
+    let _ = l.admin.call("health", json!({})).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    ended_twice_in_recovery(&crashed, &id);
+    let r = restart(crashed).await;
+    started(&r.env).await;
+    let f = finalise(&r.admin, json!({"realm": "shop"})).await;
+    assert_eq!(f["error"]["code"], "conflict", "{f}");
+    assert!(
+        f["error"]["fix"]
+            .as_str()
+            .unwrap()
+            .contains("realm.retry_start_up"),
+        "{f}"
+    );
+}

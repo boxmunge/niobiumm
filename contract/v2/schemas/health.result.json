@@ -34,7 +34,8 @@
               "unknown_store",
               "journal_space_low",
               "signer_audit_counts_only",
-              "admin_starting"
+              "admin_starting",
+              "realm_start_up_failed"
             ]
           },
           "message": {

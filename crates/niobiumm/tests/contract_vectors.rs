@@ -217,7 +217,8 @@ fn contract_version_notes() {
         "held_user_reinvited",
         "least recently used",
         "generation",
-        "within 30 seconds of its rotation",
+        "the 30 seconds after a rotation",
+        "one refresh at a time per session",
         "§2.3",
         "§9.2 step 3",
         "sqlite-journal",
@@ -229,6 +230,7 @@ fn contract_version_notes() {
         "set-aside",
         "realm.retry_start_up",
         "stopping <step> <realm_id> <ends>",
+        "carry <step> <realm_id>",
         "retry <step> <realm_id>",
     ] {
         assert!(s26.contains(part), "Changes in 2.6 names {part}");

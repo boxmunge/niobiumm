@@ -142,6 +142,27 @@ pub(crate) fn remove(path: &Path) -> Result<(), NbmError> {
     }
 }
 
+/// The `admin_run_dir_refused` instance warning of `health`, while the run directory `dir`
+/// is refused: no end of a start is counted then and no realm can be set aside.
+/// None while the directory is missing (start-up makes it).
+pub(crate) fn warning(dir: &Path) -> Option<serde_json::Value> {
+    if dir
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    let why = check_dir(&dir.join("starting")).err()?;
+    Some(serde_json::json!({
+        "code": "admin_run_dir_refused",
+        "message": format!(
+            "admin does not use its run directory ({}), so the ends of its starts are not counted and no realm is set aside: a realm whose start-up work ends admin is run again at every start. {}",
+            nbm_types::logtext::one_line(&why.message, 300),
+            why.fix
+        ),
+    }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -174,10 +195,17 @@ mod tests {
         let d = dir("nbm-runfiles-mode");
         let note = d.path().join("starting");
         std::fs::write(&note, b"").unwrap();
+        assert!(warning(d.path()).is_none());
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
         assert!(read(&note).is_err());
         assert!(replace(&note, "x").is_err());
         assert!(remove(&note).is_err());
+        let w = warning(d.path()).unwrap();
+        assert_eq!(w["code"], "admin_run_dir_refused");
+        assert!(w["message"]
+            .as_str()
+            .unwrap()
+            .contains("writable by group or others"));
         std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(read(&note).unwrap().as_deref(), Some(""));
     }

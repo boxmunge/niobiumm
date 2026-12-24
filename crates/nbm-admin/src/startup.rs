@@ -6,12 +6,11 @@
 //! start once it is done, reports read no store until then, and other ops are refused. So
 //! when a start ends without a stop while the note names one realm's step, that step was the
 //! only work running. Such ends are counted per realm in `crate::start_ends` (whichever of
-//! the realm's steps, whatever ended in between) until that realm's start-up work finishes;
-//! the second sets the realm aside (`crate::set_aside`): admin does no work on it, front
-//! treats it as not ready, it reports `start_up_failed`, and its ops other than
-//! `realm.retry_start_up`, `restore.finalise` and `realm.tombstone` are refused. Ends while
-//! no realm step runs are counted apart until the whole work finishes; the second sets aside
-//! every realm not already set aside.
+//! the realm's steps, whatever ended in between) until the whole start-up work finishes; the
+//! second sets the realm aside (`crate::set_aside`): admin does no work on it, front treats it
+//! as not ready, it reports `start_up_failed`, and its ops other than `realm.retry_start_up`,
+//! `restore.finalise` and `realm.tombstone` are refused. An end while no realm step runs
+//! charges no realm and sets nothing aside.
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::RecoveryReport;
@@ -46,8 +45,6 @@ pub struct Starting {
     /// The ends counted (`crate::start_ends`), and whether this start's own count is still
     /// to be written (it is, as the work begins).
     ends: Mutex<(Ends, bool)>,
-    /// Why a realm held aside may still read ready in the registry front reads, while so.
-    registry_stale: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -105,8 +102,8 @@ impl Starting {
         lock(&self.failed).clone()
     }
 
-    /// The start-up step that ended admin twice in a row while it worked on `id`, when `id`
-    /// is set aside.
+    /// The start-up step during which the second end of admin while it worked on `id` came,
+    /// when `id` is set aside.
     #[must_use]
     pub fn set_aside(&self, id: &RealmId) -> Option<String> {
         lock(&self.aside).get(id).map(|h| h.step.clone())
@@ -144,24 +141,14 @@ impl Starting {
         Ok(())
     }
 
-    /// Why a realm held aside may still read ready to front, while so.
-    #[must_use]
-    pub(crate) fn registry_stale(&self) -> Option<String> {
-        lock(&self.registry_stale).clone()
-    }
-
-    pub(crate) fn set_registry_stale(&self, why: Option<String>) {
-        *lock(&self.registry_stale) = why;
-    }
-
     /// The ends counted for `id`.
     fn ends_of(&self, id: &RealmId) -> u32 {
         lock(&self.ends).0.realms.get(id).copied().unwrap_or(0)
     }
 
-    /// Writes the counts when they changed: this start's own count as the work begins, a
-    /// realm's line going when its work finishes, the file going when all of it is done. A
-    /// file that can't be written is logged; the work carries on.
+    /// Writes the counts when they changed: this start's own count as the work begins, the
+    /// file going when all of the work is done. A file that can't be written is logged; the
+    /// work carries on.
     fn save_ends(&self, paths: &Paths, change: impl FnOnce(&mut Ends) -> bool) {
         let mut ends = lock(&self.ends);
         let changed = change(&mut ends.0);
@@ -262,11 +249,12 @@ pub(crate) async fn release_after(ctx: &Ctx, id: RealmId) {
 }
 
 /// How many times start-up tries to give front the realms held aside before it leaves the
-/// retry to the tick.
+/// retry to the tick (and, while start-up work is retried, to each retry).
 const REGISTRY_TRIES: u32 = 3;
 
 /// Rebuilds the registry with the realms held aside, trying [`REGISTRY_TRIES`] times while a
-/// realm held aside may still read ready; why it may is kept for `health` (the tick retries).
+/// realm held aside may still read ready; why it may is kept for `health`
+/// (`crate::registry::stale`).
 async fn rebuild_registry(ctx: &Ctx) {
     let _config = ctx.config_lock.lock().await;
     for attempt in 1..=REGISTRY_TRIES {
@@ -279,9 +267,7 @@ async fn rebuild_registry(ctx: &Ctx) {
             .pool
             .run(move || crate::registry::rebuild_logged(&paths, &realms, &aside))
             .await;
-        let done = stale.is_none();
-        ctx.starting.set_registry_stale(stale);
-        if done {
+        if stale.is_none() {
             return;
         }
         if attempt < REGISTRY_TRIES {
@@ -464,6 +450,11 @@ pub(crate) fn spawn_in_background(ctx: &Arc<Ctx>) -> JoinHandle<()> {
                 e.fix
             );
             ctx.starting.set_failed(Some(e.message));
+            // The tick does not run yet: a realm held aside that may still read ready to
+            // front is retried here.
+            if crate::registry::stale(&ctx.paths).is_some() {
+                rebuild_registry(&ctx).await;
+            }
             tokio::time::sleep(RETRY_EVERY).await;
         }
         ctx.starting.set_failed(None);
@@ -526,7 +517,9 @@ async fn realm_step<F: Future>(
 /// flushes every realm, each realm's step noted while it runs; realms set aside are skipped.
 /// As the work starts, the count of the last start's end is written and then the note is
 /// emptied (created if need be). A failed run leaves it empty: nothing is running on a realm
-/// while it is retried. Once the work is done, nothing stays counted.
+/// while it is retried. Counts stay until the whole work is done (a realm's own steps
+/// finishing clears nothing, so ends alternating between realms stay bounded at two per
+/// realm), and then nothing stays counted.
 pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
     ctx.starting.save_ends(&ctx.paths, |_| false);
     ctx.starting.note_blank(&ctx.paths);
@@ -573,14 +566,10 @@ async fn work_steps(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
     let too_new = registry_after_recovery(ctx).await;
     if !too_new {
         for id in &ids {
-            let flushed = realm_step(ctx, "flush", *id, || async {
+            realm_step(ctx, "flush", *id, || async {
                 crate::flush::log_flush(*id, crate::flush::flush_realm(ctx, *id).await);
-            });
-            // The flush is a realm's last step: its start-up work has finished.
-            if flushed.await?.is_some() {
-                ctx.starting
-                    .save_ends(&ctx.paths, |e| e.realms.remove(id).is_some());
-            }
+            })
+            .await?;
         }
     }
     Ok(recovery)
@@ -604,11 +593,9 @@ async fn registry_after_recovery(ctx: &Ctx) -> bool {
         }
     } else if !reg_realms.is_empty() || has_registry {
         let aside = ctx.starting.aside();
-        let stale = ctx
-            .pool
+        ctx.pool
             .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms, &aside))
             .await;
-        ctx.starting.set_registry_stale(stale);
     }
     too_new
 }

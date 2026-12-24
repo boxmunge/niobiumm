@@ -375,6 +375,26 @@ thread_local! {
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
 pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
+    open_store_with(path, realm_id, mode, false)
+}
+
+/// [`open_store`] in Admin mode, with no checkpoint when the connection closes, set before
+/// the first read: however the open ends (a failed check included), closing the connection
+/// leaves the `-wal` as it is, so the caller can read what its frames hold before it decides
+/// to checkpoint them.
+///
+/// # Errors
+/// As [`open_store`]; `Sqlite` when the setting can't be made.
+pub fn open_store_keeping_wal(path: &Path, realm_id: &RealmId) -> Result<Store, StoreError> {
+    open_store_with(path, realm_id, OpenMode::Admin, true)
+}
+
+fn open_store_with(
+    path: &Path,
+    realm_id: &RealmId,
+    mode: OpenMode,
+    keep_wal: bool,
+) -> Result<Store, StoreError> {
     let admin = mode == OpenMode::Admin;
     if admin {
         check_store_place(path)?;
@@ -392,6 +412,10 @@ pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Sto
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
+    if keep_wal {
+        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map_err(sqlite)?;
+    }
     if admin {
         // Opening reads nothing. Whatever file the connection landed on, the name still holds
         // admin's store and the placeholder before anything is read (see `hot_journal`).

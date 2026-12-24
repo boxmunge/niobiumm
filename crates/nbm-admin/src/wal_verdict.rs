@@ -207,8 +207,8 @@ pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreEr
 /// only while its main file carries `generation` (the one the open finalise intent recorded
 /// at check 2). Until the seal that intent, not the witness, names the store's generation,
 /// and check 2 refused any `-wal` with frames, so frames beside that main file come from
-/// the finalise's own steps. Closing the returned store leaves its `-wal` as it is. `None`
-/// for any other main file, whose `-wal` stays untouched.
+/// the finalise's own steps. Closing the store, or an open that fails its checks, leaves the
+/// `-wal` as it is. `None` for any other main file, whose `-wal` stays untouched.
 ///
 /// # Errors
 /// `Io` when the main file could not be read steadily; then as `open_store` in Admin mode.
@@ -220,9 +220,9 @@ pub(crate) fn open_resuming_finalise(
     let path = paths.store(id);
     match nbm_store::wal_guard::main_file_generation(&path, id) {
         Ok(g) if nbm_store::witness::hex32(&g) == generation => {
-            let store = open_store(&path, id, OpenMode::Admin)?;
-            store.keep_wal_on_close()?;
-            Ok(Some(store))
+            // No checkpoint on close is set before anything is read, so an open whose checks
+            // fail leaves the frames where they are too.
+            Ok(Some(nbm_store::open_store_keeping_wal(&path, id)?))
         }
         Ok(_) | Err(StoreError::Tampered(_)) => Ok(None),
         Err(e) => Err(e),

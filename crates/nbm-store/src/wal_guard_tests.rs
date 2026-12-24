@@ -172,3 +172,24 @@ fn the_main_file_is_read_with_views_off_and_its_schema_checked() {
     assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
     assert!(e.to_string().contains("schema check failed"), "{e}");
 }
+
+/// An open that keeps the `-wal` leaves its frames and the main file as they were even when
+/// the store fails its checks (here a table the schema doesn't have, held in the `-wal`).
+#[test]
+fn an_open_keeping_the_wal_that_fails_its_checks_leaves_both_files_as_they_were() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .unwrap();
+        c.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE extra (x);")
+            .unwrap();
+    }
+    let (main, wal) = (fs::read(&path).unwrap(), fs::read(sidecar(&path, "-wal")).unwrap());
+    assert!(!wal.is_empty());
+    let e = crate::open_store_keeping_wal(&path, &id()).err().unwrap();
+    assert!(matches!(e, StoreError::Tampered(_)), "{e}");
+    assert!(fs::read(&path).unwrap() == main, "main file unchanged");
+    assert!(fs::read(sidecar(&path, "-wal")).unwrap() == wal, "-wal unchanged");
+}

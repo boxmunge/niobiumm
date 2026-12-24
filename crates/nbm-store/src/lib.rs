@@ -63,7 +63,7 @@ pub use migrate::migrate_with;
 pub use migrate::{compiled_migrations, migrate, MigrateOutcome, Migration};
 #[cfg(feature = "test-hooks")]
 pub use open::create_store_at;
-pub use open::{create_store, open_store, OpenMode, Store};
+pub use open::{create_store, open_store, open_store_keeping_wal, OpenMode, Store};
 pub use pool::Pool;
 pub use registry::{
     read_registry, write_registry, PendingRealm, Registry, RegistryEntry, RegistryState,

@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::OwnedMutexGuard;
+use tokio::sync::{OwnedMutexGuard, OwnedSemaphorePermit as Turn};
 
 /// The intent op of the `snapshot.taken` commit.
 pub(crate) const SNAPSHOT_OP: &str = "export.snapshot";
@@ -206,6 +206,26 @@ impl Job {
     }
 }
 
+/// The realm's lock with a copy turn (at most two copies run at once, so exports never
+/// take every store thread), within the deadline. Neither is held while waiting for the
+/// other: a realm locked for long holds up only its own exports, and a ready realm's ops
+/// never wait for other realms' copies.
+async fn lock_and_turn(ctx: &Ctx, j: &Job) -> Result<(OwnedMutexGuard<()>, Turn), NbmError> {
+    loop {
+        let realm = lock(ctx, j).await?;
+        if let Some(t) = ctx.exports.try_turn() {
+            return Ok((realm, t));
+        }
+        drop(realm);
+        drop(tokio::select! {
+            t = tokio::time::timeout(j.left(), ctx.exports.turn()) => {
+                t.map_err(|_| j.settling("other exports' copies did not end in time"))?
+            }
+            () = j.exports.until_stopped() => return Err(j.stopped()),
+        });
+    }
+}
+
 /// The realm's lock, waited for within the deadline; a stop ends the wait.
 async fn lock(ctx: &Ctx, j: &Job) -> Result<OwnedMutexGuard<()>, NbmError> {
     tokio::select! {
@@ -261,14 +281,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     if job.stopping() {
         return Err(job.stopped());
     }
-    // At most two copies run at once, so exports never take every store thread.
-    let _turn = tokio::select! {
-        t = tokio::time::timeout(job.left(), ctx.exports.turn()) => {
-            t.map_err(|_| job.settling("other exports' copies did not end in time"))?
-        }
-        () = job.exports.until_stopped() => return Err(job.stopped()),
-    };
-    let realm = lock(ctx, &job).await?;
+    let (realm, _turn) = lock_and_turn(ctx, &job).await?;
     no_open_intent(&ctx.paths, &id, slug)?;
     not_taken(&staged)?;
     let file = staged.name.clone();

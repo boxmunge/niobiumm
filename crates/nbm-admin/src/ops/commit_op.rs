@@ -80,10 +80,7 @@ pub(crate) fn write_config_copy(
         "UPDATE config_copy SET revision = ?1, json = ?2, written_at = ?3",
         rusqlite::params![revision, json, now],
     )
-    .map_err(|e| StoreError::Sqlite {
-        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-        source: e,
-    })?;
+    .map_err(|e| StoreError::sqlite(tx, e))?;
     Ok(())
 }
 

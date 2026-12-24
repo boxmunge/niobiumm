@@ -80,7 +80,7 @@ fn checked(
 /// Reads only `sqlite_master`, never a table of the store: `Ok` when it roots `meta` at page
 /// 2, `Tampered` when it roots it elsewhere, any other error when it can't be read.
 fn schema_roots_meta_at_two(path: &Path) -> Result<(), StoreError> {
-    let conn = open_main_file(path)?;
+    let conn = open_main_file(path, crate::wal_guard::MAIN_FILE_LIMIT)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| StoreError::sqlite(&conn, e))?;

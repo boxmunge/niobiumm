@@ -31,12 +31,18 @@ impl Pool {
     }
 
     /// As [`Pool::run`], for a read that holds no realm lock: at most two run at once, so
-    /// reads never take every thread.
+    /// reads never take every thread. The read's slot goes back when `f` ends, even when
+    /// the caller stopped waiting for it.
     pub async fn run_read<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> T {
-        let Ok(_read) = self.reads.clone().acquire_owned().await else {
+        let Ok(read) = self.reads.clone().acquire_owned().await else {
             std::panic::resume_unwind(Box::new("store pool semaphore closed"));
         };
-        self.run(f).await
+        self.run(move || {
+            let out = f();
+            drop(read);
+            out
+        })
+        .await
     }
 
     /// Returns once every job running when it was called has finished (jobs that start after
@@ -109,5 +115,27 @@ mod tests {
         for h in held {
             h.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_given_up_on_keeps_its_slot_until_it_ends() {
+        let pool = Pool::new();
+        let gate = Arc::new(Semaphore::new(0));
+        for _ in 0..MAX_READS {
+            let g = gate.clone();
+            let read = pool.run_read(move || {
+                while g.try_acquire().is_err() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
+            assert!(tokio::time::timeout(Duration::from_millis(100), read)
+                .await
+                .is_err());
+        }
+        let late = tokio::time::timeout(Duration::from_millis(300), pool.run_read(|| 1)).await;
+        assert!(late.is_err(), "the abandoned reads still run");
+        gate.add_permits(MAX_READS);
+        let next = tokio::time::timeout(Duration::from_secs(5), pool.run_read(|| 2)).await;
+        assert_eq!(next.unwrap(), 2);
     }
 }

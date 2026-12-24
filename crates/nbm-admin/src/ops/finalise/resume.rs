@@ -53,6 +53,11 @@ async fn finish(
     .await
 }
 
+/// The arguments an open finalise intent records.
+pub(super) fn recorded(rec: &IntentRecord) -> Result<Args, NbmError> {
+    serde_json::from_value(rec.args_redacted.clone()).map_err(|_| bad_intent("args"))
+}
+
 /// The next call on an open finalise intent: equal parsed arguments resume it, others are
 /// refused naming the recorded ones.
 pub(super) async fn resume_call(
@@ -63,9 +68,7 @@ pub(super) async fn resume_call(
     who: Requester,
     rec: IntentRecord,
 ) -> Result<Value, NbmError> {
-    let recorded: Args =
-        serde_json::from_value(rec.args_redacted.clone()).map_err(|_| bad_intent("args"))?;
-    if !recorded.same_call(args) {
+    if !recorded(&rec)?.same_call(args) {
         let recorded = serde_json::to_string(&rec.args_redacted).map_err(|_| bad_intent("args"))?;
         return Err(refuse(
             ErrorCode::Conflict,
@@ -73,7 +76,7 @@ pub(super) async fn resume_call(
             format!(
                 "An interrupted finalise of {slug} with other arguments is still open: {recorded}."
             ),
-            "Run restore.finalise again with those arguments; it resumes where it stopped.",
+            "Run restore.finalise with those arguments to finish it first (its store is the one it reset), then call again with the new ones.",
         ));
     }
     let rec = finished_by(rec, who)?;

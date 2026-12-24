@@ -64,10 +64,7 @@ pub(crate) fn settle(paths: &Paths, id: &RealmId, store: &mut Store) -> Result<(
         tx.query_row("SELECT EXISTS (SELECT 1 FROM journal_outbox)", [], |r| {
             r.get::<_, bool>(0)
         })
-        .map_err(|e| StoreError::Sqlite {
-            path: tx.path().map(PathBuf::from).unwrap_or_default(),
-            source: e,
-        })
+        .map_err(|e| StoreError::sqlite(tx, e))
     })?;
     if waiting {
         mark(paths, id)

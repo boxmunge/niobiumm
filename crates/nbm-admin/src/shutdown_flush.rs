@@ -38,9 +38,12 @@ pub async fn shutdown_flush(
             log_flush(id, Ok(Flush::NotReady(RealmState::JournalTooNew)));
             continue;
         }
-        // An open finalise owns the store until it seals, and nothing is staged for it.
+        // A running or open finalise owns the store until it seals, and nothing is staged
+        // for it.
         let p = ctx.paths.clone();
-        if ctx.pool.run(move || finalise_open(&p, &id)).await {
+        if ctx.finalising.lock().is_ok_and(|f| f.contains(&id))
+            || ctx.pool.run(move || finalise_open(&p, &id)).await
+        {
             eprintln!("admin: the final flush leaves {id} alone: its restore.finalise is open");
             continue;
         }

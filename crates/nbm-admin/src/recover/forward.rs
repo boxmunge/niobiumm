@@ -213,10 +213,7 @@ pub(super) async fn roll_forward(
 }
 
 pub(crate) fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-        source: e,
-    }
+    StoreError::sqlite(tx, e)
 }
 
 /// Refuses (as tampering) a store whose `journal_head` is neither the witness head (the

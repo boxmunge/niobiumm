@@ -77,13 +77,7 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
     if ctx.starting.set_aside(&id).is_some() {
         return;
     }
-    match recover_realm(ctx, id).await {
-        Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
-        Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {
-            report.failures.push((id, format!("{op}: {}", e.message)));
-        }
-        None => {}
-    }
+    recover(ctx, id, report).await;
     match flush_realm(ctx, id).await {
         Ok(Flush::Refused) => report.refused.push(id),
         other => log_flush(id, other),
@@ -176,13 +170,18 @@ async fn retry_ended(
         }
     };
     for id in ids.into_iter().filter(|id| !live.contains_key(id)) {
-        match recover_realm(ctx, id).await {
-            Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
-            Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {
-                report.failures.push((id, format!("{op}: {}", e.message)));
-            }
-            None => {}
+        recover(ctx, id, report).await;
+    }
+}
+
+/// Retries the realm's interrupted op, if any, noting the outcome.
+async fn recover(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
+    match recover_realm(ctx, id).await {
+        Some((_, Outcome::RolledForward | Outcome::Discarded)) => report.recovered.push(id),
+        Some((op, Outcome::Unresolved(e) | Outcome::Refused(e))) => {
+            report.failures.push((id, format!("{op}: {}", e.message)));
         }
+        None => {}
     }
 }
 

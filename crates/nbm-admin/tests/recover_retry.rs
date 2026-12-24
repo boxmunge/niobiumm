@@ -42,6 +42,7 @@ async fn ctx_for(env: &Env) -> Ctx {
         pool: nbm_store::Pool::new(),
         starting: Default::default(),
         parked: Default::default(),
+        finalising: Default::default(),
         exports: Default::default(),
     }
 }

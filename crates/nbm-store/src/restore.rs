@@ -3,11 +3,8 @@
 use crate::error::StoreError;
 use crate::meta;
 use crate::open::Store;
+use nbm_types::{ErrorCode, NbmError};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
-
-fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
-    StoreError::sqlite(tx, e)
-}
 
 /// How long one `PRAGMA integrity_check` may run: it reads the whole store, so it gets far
 /// more than the statement limit (a store at the 4 GiB cap needs about 7 MB/s).
@@ -25,12 +22,14 @@ pub fn integrity_check(store: &Store, limit: std::time::Duration) -> Result<(), 
 ///
 /// # Errors
 /// `Tampered("integrity_check: <first message>")` unless the single row `ok` comes back, or
-/// SQLite reports corruption while running it; `Sqlite` on other failures, an interrupted
-/// statement (out of time, or stopped) included.
+/// SQLite reports corruption while running it; an interrupted check (out of time, or
+/// stopped) is `export_too_slow` naming the store's size and the time it ran, never a
+/// damaged store; `Sqlite` on other failures.
 pub(crate) fn check_integrity(
     conn: &Connection,
     limit: std::time::Duration,
 ) -> Result<(), StoreError> {
+    let started = std::time::Instant::now();
     let tampered = |m: String| StoreError::Tampered(format!("integrity_check: {m}"));
     let run = || -> rusqlite::Result<Vec<String>> {
         let mut stmt = conn.prepare("PRAGMA integrity_check(1)")?;
@@ -48,8 +47,26 @@ pub(crate) fn check_integrity(
         {
             Err(tampered(m.unwrap_or_else(|| f.to_string())))
         }
+        Err(e) if e.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) => {
+            let size = conn.path().and_then(|p| std::fs::metadata(p).ok());
+            Err(StoreError::Refused(too_slow(
+                size.map_or(0, |m| m.len()),
+                started.elapsed(),
+                limit,
+            )))
+        }
         Err(e) => Err(StoreError::sqlite(conn, e)),
     }
+}
+
+/// The integrity check of a store of `size` bytes ran out of its `limit` after `took`.
+fn too_slow(size: u64, took: std::time::Duration, limit: std::time::Duration) -> NbmError {
+    NbmError::new(
+        ErrorCode::ExportTooSlow,
+        Some("/args/realm".into()),
+        format!("The restored store holds {size} bytes, and its integrity check did not finish within the {} seconds it has ({} s elapsed): the data disk is too slow for a store of this size. Nothing was changed; this does not mean the store is damaged.", limit.as_secs(), took.as_secs()),
+        "Run restore.finalise again when the disk is less busy, or give admin's data a faster disk.",
+    )
 }
 
 /// Finalise step 6: deletes every session, refresh token, family, code, gate session and
@@ -71,7 +88,7 @@ pub fn reset_runtime(tx: &Transaction, epoch: i64) -> Result<u64, StoreError> {
             [epoch],
             |r| r.get(0),
         )
-        .map_err(|e| sq(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     // Dependants first.
     for table in [
         "refresh_tokens",
@@ -83,19 +100,19 @@ pub fn reset_runtime(tx: &Transaction, epoch: i64) -> Result<u64, StoreError> {
         "journal_outbox",
     ] {
         tx.execute(&format!("DELETE FROM {table}"), [])
-            .map_err(|e| sq(tx, e))?;
+            .map_err(|e| StoreError::sqlite(tx, e))?;
     }
     tx.execute(
         "UPDATE invites SET voided_at = ?1 WHERE consumed_at IS NULL AND voided_at IS NULL",
         [epoch],
     )
-    .map_err(|e| sq(tx, e))?;
+    .map_err(|e| StoreError::sqlite(tx, e))?;
     meta::set_restore_epoch(tx, epoch)?;
     tx.execute(
         "UPDATE meta SET attested_head_seq = NULL, attested_head_hash = NULL",
         [],
     )
-    .map_err(|e| sq(tx, e))?;
+    .map_err(|e| StoreError::sqlite(tx, e))?;
     u64::try_from(live).map_err(|_| StoreError::Tampered("negative session count".into()))
 }
 
@@ -142,7 +159,8 @@ pub fn apply(tx: &Transaction, e: &Effect<'_>, at: i64) -> Result<bool, StoreErr
         if !user_exists(tx, user)? {
             return Ok(false);
         }
-        tx.execute(sql, p).map_err(|err| sq(tx, err))?;
+        tx.execute(sql, p)
+            .map_err(|err| StoreError::sqlite(tx, err))?;
         Ok(true)
     };
     match *e {
@@ -167,7 +185,7 @@ pub fn apply(tx: &Transaction, e: &Effect<'_>, at: i64) -> Result<bool, StoreErr
                     |_| Ok(()),
                 )
                 .optional()
-                .map_err(|err| sq(tx, err))?;
+                .map_err(|err| StoreError::sqlite(tx, err))?;
             if owned.is_none() {
                 return Ok(false);
             }
@@ -205,7 +223,7 @@ pub fn user_exists(tx: &Transaction, user: &str) -> Result<bool, StoreError> {
     tx.query_row("SELECT 1 FROM users WHERE user_id = ?1", [user], |_| Ok(()))
         .optional()
         .map(|r| r.is_some())
-        .map_err(|e| sq(tx, e))
+        .map_err(|e| StoreError::sqlite(tx, e))
 }
 
 /// Whether a credential row with this credential id exists.
@@ -217,7 +235,7 @@ pub fn credential_exists(tx: &Transaction, cred: &[u8]) -> Result<bool, StoreErr
     )
     .optional()
     .map(|r| r.is_some())
-    .map_err(|e| sq(tx, e))
+    .map_err(|e| StoreError::sqlite(tx, e))
 }
 
 /// Marks the active users before a replay, in a TEMP table: no ids are held in a Rust
@@ -228,7 +246,7 @@ pub fn mark_active(tx: &Transaction) -> Result<(), StoreError> {
         "DROP TABLE IF EXISTS temp.replay_active;
          CREATE TEMP TABLE replay_active AS SELECT user_id FROM users WHERE state = 'active';",
     )
-    .map_err(|e| sq(tx, e))
+    .map_err(|e| StoreError::sqlite(tx, e))
 }
 
 /// How many users [`mark_active`] marked are no longer active.
@@ -240,7 +258,7 @@ pub fn no_longer_active(tx: &Transaction) -> Result<u64, StoreError> {
             [],
             |r| r.get(0),
         )
-        .map_err(|e| sq(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     u64::try_from(n).map_err(|_| StoreError::Tampered("negative user count".into()))
 }
 
@@ -248,6 +266,6 @@ pub fn no_longer_active(tx: &Transaction) -> Result<u64, StoreError> {
 pub fn credential_count(tx: &Transaction) -> Result<u64, StoreError> {
     let n: i64 = tx
         .query_row("SELECT count(rowid) FROM credentials", [], |r| r.get(0))
-        .map_err(|e| sq(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     u64::try_from(n).map_err(|_| StoreError::Tampered("negative credential count".into()))
 }

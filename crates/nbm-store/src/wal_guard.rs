@@ -101,8 +101,11 @@ pub const MAIN_FILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(
 pub const MAIN_FILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A connection that reads the main file alone (`immutable=1`: no lock, no `-wal`), with
-/// admin's connection settings.
-pub(crate) fn open_main_file(path: &Path) -> Result<Connection, StoreError> {
+/// admin's connection settings and a statement limit of `limit`.
+pub(crate) fn open_main_file(
+    path: &Path,
+    limit: std::time::Duration,
+) -> Result<Connection, StoreError> {
     let mut uri = String::from("file:");
     for c in path.to_string_lossy().chars() {
         match c {
@@ -121,7 +124,7 @@ pub(crate) fn open_main_file(path: &Path) -> Result<Connection, StoreError> {
         path: path.to_path_buf(),
         source: e,
     })?;
-    configure_admin_conn_with(&mut conn, MAIN_FILE_LIMIT)?;
+    configure_admin_conn_with(&mut conn, limit)?;
     Ok(conn)
 }
 
@@ -130,7 +133,7 @@ fn read_main_generation(
     path: &Path,
     realm_id: &RealmId,
 ) -> Result<Result<[u8; 32], String>, StoreError> {
-    let conn = open_main_file(path)?;
+    let conn = open_main_file(path, MAIN_FILE_LIMIT)?;
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;

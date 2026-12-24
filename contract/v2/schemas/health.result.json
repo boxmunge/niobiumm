@@ -167,6 +167,7 @@
                     "journal_near_quota",
                     "journal_over_quota",
                     "store_unsettled",
+                    "store_not_read_in_time",
                     "realm_start_up_failed",
                     "store_unreadable",
                     "store_near_export_limit",

@@ -125,6 +125,10 @@ fn realm_warnings(
                 "Admin could not read the realm's store for now, so the realm reports starting and its ops are refused for a retry until a read succeeds: {why}"
             ),
         )),
+        (None, _) if f.late => w.push(warning(
+            "store_not_read_in_time",
+            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only. Its ops are not affected and nothing is wrong with the store.", super::read::REPORT_BUDGET.as_secs()),
+        )),
         (None, _) => {}
     }
     // Start-up migrates the stores: one below the schema before then has not failed.

@@ -254,10 +254,7 @@ fn build(
             | OpenFlags::SQLITE_OPEN_NOFOLLOW
             | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
-    .map_err(|e| StoreError::Sqlite {
-        path: dest.to_path_buf(),
-        source: e,
-    })?;
+    .map_err(crate::error::sq(dest))?;
     configure_admin_conn(&mut dst)?;
     dst.busy_timeout(std::time::Duration::from_millis(5000))
         .map_err(|e| StoreError::sqlite(&dst, e))?;
@@ -320,7 +317,7 @@ fn check_copy(
 ) -> Result<(), StoreError> {
     let bad = |what: &str| StoreError::Tampered(format!("{}: the copy {what}", dest.display()));
     {
-        let conn = open_main_file(dest)?;
+        let conn = open_main_file(dest, crate::wal_guard::MAIN_FILE_LIMIT)?;
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| StoreError::sqlite(&conn, e))?;

@@ -3,10 +3,9 @@
 //! it for the copy it journals, and `restore.finalise` recomputes it on the store put back, so
 //! a store is placed by a snapshot's entry only while it still holds what that copy held.
 //! Rows are read in key order and hashed as they stream: no row is kept in memory.
-use crate::admin_conn::configure_admin_conn;
 use crate::error::StoreError;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, OpenFlags, Transaction};
+use rusqlite::{Connection, Transaction};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -77,25 +76,7 @@ pub fn member_digest(tx: &Transaction) -> Result<[u8; 32], StoreError> {
 /// # Errors
 /// `Sqlite` when the file can't be opened or read.
 pub fn file_member_digest(path: &Path) -> Result<[u8; 32], StoreError> {
-    let mut uri = String::from("file:");
-    for c in path.to_string_lossy().chars() {
-        match c {
-            '%' => uri.push_str("%25"),
-            '?' => uri.push_str("%3f"),
-            '#' => uri.push_str("%23"),
-            c => uri.push(c),
-        }
-    }
-    uri.push_str("?immutable=1");
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
-        | OpenFlags::SQLITE_OPEN_URI
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(&uri, flags).map_err(|e| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
-    configure_admin_conn(&mut conn)?;
+    let conn = crate::wal_guard::open_main_file(path, crate::admin_conn::ADMIN_STATEMENT_LIMIT)?;
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| StoreError::sqlite(&conn, e))?;

@@ -4,7 +4,8 @@ use super::replay::{replay, walk, Pass1, Plan};
 use super::seal::{seal, summary};
 use super::{
     bad_intent, go_on, journal_changed, members, members_changed, pool, refuse, remove_rec, run,
-    stamp_state, state_of, store_changed, to_value, write_rec, FinaliseState, Step, ZERO_HEAD,
+    stamp_state, state_of, stopping, store_changed, to_value, write_rec, FinaliseState, Step,
+    ZERO_HEAD,
 };
 use crate::ctx::Ctx;
 use crate::fault_point;
@@ -78,8 +79,12 @@ fn resume_point(
     }
 }
 
-/// Ends the finalise: the intent goes, and `f` says why.
+/// Ends the finalise: the intent goes, and `f` says why. Never on a stop: whatever failed
+/// then may be the stop itself, so the intent stays for the next call.
 async fn end(ctx: &Ctx, id: RealmId, f: Fail) -> Fail {
+    if ctx.exports.stopping() {
+        return Fail::Retry(stopping());
+    }
     match pool(ctx, move |p| remove_rec(p, &id)).await {
         Ok(()) => f,
         Err(e) => Fail::Retry(e),

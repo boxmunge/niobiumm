@@ -108,3 +108,14 @@ async fn shutdown_flush_takes_a_marker_whose_rows_were_already_journaled() {
     assert!(marker.symlink_metadata().is_err());
     assert!(!unflushed(&env, SHOP));
 }
+
+/// A finalise that holds its realm, before its intent exists, is left alone: no missed flush.
+#[tokio::test]
+async fn shutdown_flush_leaves_a_running_finalise_alone() {
+    let (env, _s) = two_realms().await;
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let _held = ctx.locks.lock(&rid(SHOP)).await;
+    ctx.finalising.lock().unwrap().insert(rid(SHOP));
+    let missed = shutdown_flush(&ctx, Duration::from_millis(300), LONG).await;
+    assert!(missed.is_empty(), "{missed:?}");
+}

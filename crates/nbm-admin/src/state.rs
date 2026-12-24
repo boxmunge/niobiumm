@@ -59,6 +59,9 @@ pub struct Inspection {
     /// Reads of the store have kept failing for `wal_verdict::UNSETTLED_LIMIT` (health:
     /// `store_unreadable` instead of `store_unsettled`).
     pub unreadable: bool,
+    /// A report's time for the stores ran out before this realm's read was done (health:
+    /// `store_not_read_in_time`); that says nothing about the store.
+    pub late: bool,
     pub missing_assets: Vec<String>,
     /// The realm journal's size in bytes; `None` when it can't be read.
     pub journal_bytes: Option<u64>,
@@ -204,6 +207,8 @@ fn log_unsettled(id: &RealmId, why: &str, now: i64) {
 fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> (StoreRead, bool) {
     let path = paths.store(id);
     match read_once(paths, id, now, roles) {
+        // A report that ran out of time learnt nothing about the store.
+        read @ StoreRead::Unchecked(_) if report_over() => (read, false),
         StoreRead::Unchecked(why) => {
             log_unsettled(id, &why, now);
             let long = crate::wal_verdict::read_failed(&path);
@@ -251,6 +256,31 @@ fn read_once(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead
     }
 }
 
+thread_local! {
+    /// When the report reading on this thread must be done (see [`for_report`]).
+    static REPORT_END: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn report_over() -> bool {
+    REPORT_END
+        .with(std::cell::Cell::get)
+        .is_some_and(|end| std::time::Instant::now() >= end)
+}
+
+/// [`inspect`] for a report that must be done by `end`: `None` when no time is left, and a
+/// read that `end` cut short is `late`, kept out of the store's failed-read count.
+#[must_use]
+pub fn for_report(end: std::time::Instant, f: impl FnOnce() -> Inspection) -> Option<Inspection> {
+    let left = end
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|l| !l.is_zero())?;
+    REPORT_END.with(|c| c.set(Some(end)));
+    let mut out = nbm_store::within(left, f);
+    REPORT_END.with(|c| c.set(None));
+    out.late = std::time::Instant::now() >= end && out.unsettled.take().is_some();
+    Some(out)
+}
+
 /// The most one inspection of a realm may spend on its store, every statement and lock wait
 /// together. An honest store of any supported size is read well within it; past it the
 /// realm reads as `starting` (`store_unsettled`) for that inspection.
@@ -280,6 +310,7 @@ impl Inspection {
             intent_open: false,
             unsettled: None,
             unreadable: false,
+            late: false,
             missing_assets: Vec::new(),
             journal_bytes: None,
         }

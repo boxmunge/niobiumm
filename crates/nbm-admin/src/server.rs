@@ -227,6 +227,7 @@ impl Server {
             pool: Pool::new(),
             starting: crate::startup::Starting::default(),
             parked: crate::recover::Parked::default(),
+            finalising: std::sync::Mutex::default(),
             exports: crate::export_watch::Exports::default(),
         });
         let swept = crate::export_file::sweep_partials(&ctx.paths.export_dir())?;

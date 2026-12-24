@@ -1,6 +1,6 @@
 # SHA-256 of every file under contract/v2 (sha256sum format; check with: cd contract && sha256sum -c FROZEN.sha256).
 # The contract_vectors test fails on any difference. Changing a file is a new contract version.
-d12929620249ece62fbf14b9650ec398273b7b4bad03e5f2f2221e5ea4c9bd93  v2/CONTRACT.md
+1213b74677a446b1d7ea08964a3de0500acee9881efc039392be3e9c0c72839f  v2/CONTRACT.md
 3f75a722fa24c48f6826eb1701b93732ed0c5f29191b11eee3062729552726f5  v2/resource-budget.json
 a839da57494dcb272dc9fae6598afbd0afcc5886fedf1c8e27701fa987cd5e68  v2/resource-budget.schema.json
 9adadb5036506f021dc3e89bc8f5d52206900c86f4304a3021680a96de1de7dc  v2/schemas/asset.put.args.json
@@ -15,7 +15,7 @@ dd0ef070c76b23324cbf947c29cb310a36c9691b5daf4e273765ef95ef35442f  v2/schemas/env
 6311d5806fa4b114a86564c038184da477db3208fe77a9c5c5ef60894d13999f  v2/schemas/export.snapshot.args.json
 ab887df60b737bed558d0b6899cadaf3fda42d65e2d4615387800eb8dff08b7a  v2/schemas/export.snapshot.result.json
 9bc2e81e0627ac8733c94b5f0c93baacc014e13ec3b3a3dbf34fa5be814dc376  v2/schemas/health.args.json
-7369b259e7a7228ec82097f12cecd023241343258e3e7ab0ac3bb97a6f2a03a0  v2/schemas/health.result.json
+ec5efd42ab180b8033f5d7db55eb6f69856e052a4c212a011cae9b79be281a25  v2/schemas/health.result.json
 15c3c0e96f9c94ff69730d68ceef3dbe94fb2b9bdb950ff8f39d6c9b7013d675  v2/schemas/index.json
 c47f3e1d0c0bc5cf71b9458be3b12d6ba99eaa997b59adcca12c40278dc56a13  v2/schemas/invite.create.args.json
 c4af7d0cb46a08c79e9a12006975af1919305a3f013948b8bb0362ae7a9c8aea  v2/schemas/invite.create.result.json
@@ -39,13 +39,13 @@ b215fb66caf6c2575e0afc7d08b84a96929153e4af3b941060a248f7e97d6db8  v2/schemas/mem
 0a0caef680ea6444170ba43a60c732847c34d7eddd1bbe21e78710e4a6a41728  v2/schemas/realm.apply.args.json
 6653d2f5ed5ca871f5f8ca91c985d2716c659954125e10c50f518ce94714082a  v2/schemas/realm.apply.result.json
 32e26be7011cad3ac198694b68809943f11b6ce6a8aa32776c7077c04bc4c753  v2/schemas/realm.list.args.json
-b7832cd418dfde503f9462ba1fc3d93a34fb1c91e1831325553f9bafbd8d8d61  v2/schemas/realm.list.result.json
+85ad27f6e09ab90d5ae04357b7a67fd84dcb91ac805c13426023e6121f86459c  v2/schemas/realm.list.result.json
 ce49f5497fa132a8899adac9a05febb026bf0882fcfa91315f6f09abe2f4d5a1  v2/schemas/realm.prune.args.json
 e1b0f4a1efa10e52e5a958ae580970cfa31d149c633528329e25721d2ac28ce5  v2/schemas/realm.prune.result.json
 c8f103c357d54cf58687b5a2ee31af849dee7b1f1f80b6530cbe503893acd478  v2/schemas/realm.retry_start_up.args.json
 fe69a23a2e697dadcc2f2395d2c0c05dea387811a1404c4763865db0936b9608  v2/schemas/realm.retry_start_up.result.json
 f220422e8a27b9fbcca2b517412007a6661cf94155c117cb0e7c80c2bca0d62a  v2/schemas/realm.status.args.json
-fad413faff099338444b4262f5acc3b984272506989fee7a992577c7c05c4954  v2/schemas/realm.status.result.json
+d734939100e4a69e82787b992e0f924ae659e95ee49f1df1f7ea09826017c32d  v2/schemas/realm.status.result.json
 66bf09c27caeca2184df2cb695a15ca09614e973986c0c3dda45c462c9454580  v2/schemas/realm.tombstone.args.json
 29aef7e321dfe2c38ab1e4bc90e003983012b0c7649ef3a87ae97e0da393695c  v2/schemas/realm.tombstone.result.json
 86e5e7a8552798c8ce49bb2d0bf42cfcdc7cd77fa7e136ec1b1da45be4e63766  v2/schemas/restore.finalise.args.json

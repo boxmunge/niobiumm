@@ -1,8 +1,7 @@
 //! `ping`, `realm.list` and the realm lookup shared by the read ops.
 use crate::ctx::{Ctx, Lookup};
-use crate::state::{inspect, Inspection, RealmState};
+use crate::state::{for_report, inspect, Inspection, RealmState};
 use nbm_journal::RealmEntry;
-use nbm_store::within;
 use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -34,7 +33,8 @@ pub fn report_end() -> Instant {
 /// What a report reads of one realm by `end`: nothing while start-up work runs (`starting`,
 /// taken before the read), so that work is the only thing on the stores then, and nothing
 /// of a realm set aside, which admin no longer opens. A realm not read by `end` reads as
-/// `starting`, its store unsettled; the read itself stops then too.
+/// `starting` and `late` (see [`starting_reason`]); the read itself stops then too, and
+/// keeps its read slot until it has.
 pub async fn report_realm(
     ctx: &Ctx,
     id: RealmId,
@@ -45,31 +45,46 @@ pub async fn report_realm(
     if starting || ctx.starting.set_aside(&id).is_some() {
         return Inspection::unread(RealmState::Starting);
     }
-    let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
-    let left = end.saturating_duration_since(Instant::now());
+    let (paths, now, until) = (ctx.paths.clone(), ctx.clock.now(), end.into_std());
     let read = ctx
         .pool
-        .run_read(move || within(left, || inspect(&paths, &id, too_new, now)));
-    tokio::time::timeout(left, read).await.unwrap_or_else(|_| {
-        let mut out = Inspection::unread(RealmState::Starting);
-        out.unsettled = Some(format!(
-            "the store was not read within the {} s a report spends on stores",
-            REPORT_BUDGET.as_secs()
-        ));
-        out
-    })
+        .run_read(move || for_report(until, || inspect(&paths, &id, too_new, now)));
+    let left = end.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(left, read).await {
+        Ok(Some(found)) => found,
+        _ => Inspection {
+            late: true,
+            ..Inspection::unread(RealmState::Starting)
+        },
+    }
+}
+
+/// Why a report shows a realm as `starting`: `admin`'s start-up work runs, its store was not
+/// read within the report's time, or the store could not be read for now.
+pub fn starting_reason(shown: &str, starting: bool, f: &Inspection) -> Option<&'static str> {
+    match (shown, starting) {
+        ("starting", true) => Some("admin_starting"),
+        ("starting", false) if f.late => Some("store_not_read_in_time"),
+        ("starting", false) => Some("store_unsettled"),
+        _ => None,
+    }
 }
 
 /// Every realm with its report inspection ([`report_realm`]), sorted by slug, all read
-/// within [`REPORT_BUDGET`].
+/// within [`REPORT_BUDGET`]. Each realm gets an even share of the time still left, so a
+/// slow store early in the order can't leave the later realms unread.
 pub async fn inspect_all(ctx: &Ctx, starting: bool) -> Vec<(RealmId, RealmEntry, Inspection)> {
     let (realms, too_new) = ctx.realms.all();
     let mut rows: Vec<_> = realms.into_iter().collect();
     rows.sort_by(|a, b| a.1.slug.cmp(&b.1.slug));
-    let end = report_end();
+    let (end, mut left) = (report_end(), u32::try_from(rows.len()).unwrap_or(u32::MAX));
     let mut out = Vec::with_capacity(rows.len());
     for (id, entry) in rows {
-        let found = report_realm(ctx, id, too_new, starting, end).await;
+        let now = Instant::now();
+        let share = end.saturating_duration_since(now).checked_div(left);
+        left = left.saturating_sub(1);
+        let until = share.and_then(|s| now.checked_add(s)).unwrap_or(end);
+        let found = report_realm(ctx, id, too_new, starting, until).await;
         out.push((id, entry, found));
     }
     out
@@ -101,12 +116,14 @@ pub async fn realm_list(ctx: &Ctx) -> Result<Value, NbmError> {
     let starting = ctx.starting.is_on();
     let mut rows = Vec::new();
     for (id, entry, found) in inspect_all(ctx, starting).await {
+        let shown = crate::startup::shown(&ctx.starting, &id, starting, found.state);
         rows.push(json!({
             "realm_id": id,
             "realm": entry.slug,
             "auth_host": entry.auth_host,
             "display_name": found.config.as_ref().map(|c| c.realm.display_name.clone()),
-            "state": crate::startup::shown(&ctx.starting, &id, starting, found.state),
+            "state": shown,
+            "starting_reason": starting_reason(shown, starting, &found),
             "revision": found.config.as_ref().map(|c| c.realm.revision),
             "clients": found.config.as_ref()
                 .map(|c| c.clients.iter().filter(|c| c.kind == nbm_store::ClientKind::App).count()),

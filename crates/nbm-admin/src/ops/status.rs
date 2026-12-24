@@ -1,5 +1,5 @@
 //! `realm.status` (contract §6.6).
-use super::read::{report_realm, resolve};
+use super::read::{report_realm, resolve, starting_reason};
 use crate::ctx::Ctx;
 use crate::envelope::parse_args;
 use crate::keys::key_info;
@@ -97,14 +97,17 @@ pub async fn realm_status(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
     // Taken before the read: a read made while start-up work runs may predate it.
     let starting = ctx.starting.is_on();
     let f = report_realm(ctx, id, too_new, starting, super::read::report_end()).await;
-    let now = ctx.clock.now();
+    let (now, shown) = (
+        ctx.clock.now(),
+        crate::startup::shown(&ctx.starting, &id, starting, f.state),
+    );
     let issuer = f.config.as_ref().map_or_else(
         || format!("https://{}/r/{}", entry.auth_host, entry.slug),
         |c| c.realm.issuer.clone(),
     );
     let mut out = json!({
         "realm_id": id, "realm": entry.slug, "issuer": issuer, "auth_host": entry.auth_host,
-        "state": crate::startup::shown(&ctx.starting, &id, starting, f.state),
+        "state": shown, "starting_reason": starting_reason(shown, starting, &f),
         "display_name": null, "revision": null, "session": null, "brand": null,
         "brand_assets_missing": null, "roles": null, "clients": null, "keys": null,
         "created_at": null,

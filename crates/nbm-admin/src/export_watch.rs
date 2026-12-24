@@ -88,6 +88,12 @@ impl Exports {
         t
     }
 
+    /// A copy turn, if one is free now.
+    #[must_use]
+    pub fn try_turn(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        Arc::clone(&self.turns).try_acquire_owned().ok()
+    }
+
     #[must_use]
     pub fn running(&self) -> Running {
         self.running.fetch_add(1, Ordering::SeqCst);

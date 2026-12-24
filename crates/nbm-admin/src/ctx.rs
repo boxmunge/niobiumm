@@ -370,6 +370,9 @@ pub struct Ctx {
     pub starting: crate::startup::Starting,
     /// Interrupted operations that wait for an explicit call (see `recover::Parked`).
     pub parked: crate::recover::Parked,
+    /// Realms whose `restore.finalise` runs now, intent written or not: the final flush
+    /// leaves them alone.
+    pub finalising: std::sync::Mutex<std::collections::BTreeSet<RealmId>>,
     /// Running and recent `export.snapshot` copies (see `export_watch`).
     pub exports: crate::export_watch::Exports,
 }

@@ -82,9 +82,7 @@ pub fn admin_lines(plan: &ApplyPlan) -> Result<Vec<(Event, Value, Value)>, NbmEr
             .iter_mut()
             .find(|(e, _, _)| *e == Event::RealmApplied)
             .ok_or_else(|| {
-                NbmError::new(
-                    nbm_types::ErrorCode::Internal,
-                    None,
+                NbmError::internal(
                     "an apply removes clients without a new revision",
                     "Report this as a bug; nothing was changed.",
                 )

@@ -1,6 +1,6 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
-use crate::error::StoreError;
+use crate::error::{sq, StoreError};
 use crate::hot_journal::{ensure_placeholder, first_read, refuse_journal, require_placeholder};
 use crate::migrate::compiled_migrations;
 use crate::place::{check_private_parent, check_store_place};
@@ -61,9 +61,14 @@ fn apply_pragmas(conn: &Connection) -> Result<(), StoreError> {
     // transaction back; keep sub-journals, statement journals and sorts in memory.
     conn.pragma_update(None, "temp_store", "MEMORY")
         .map_err(err)?;
+    wal_mode(conn)
+}
+
+/// Puts `conn`'s database in WAL mode; `Tampered` when it stays in another mode.
+pub(crate) fn wal_mode(conn: &Connection) -> Result<(), StoreError> {
     let mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
-        .map_err(err)?;
+        .map_err(|e| StoreError::sqlite(conn, e))?;
     if mode.eq_ignore_ascii_case("wal") {
         Ok(())
     } else {
@@ -268,15 +273,9 @@ fn build(
     let mut salt = [0u8; 32];
     getrandom::fill(&mut salt)
         .map_err(|e| StoreError::io(path, std::io::Error::other(e.to_string())))?;
-    let mut conn = Connection::open_with_flags(path, flags()).map_err(|e| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let mut conn = Connection::open_with_flags(path, flags()).map_err(sq(path))?;
     apply_pragmas(&conn)?;
-    let err = |e| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source: e,
-    };
+    let err = sq(path);
     let tx = conn.transaction().map_err(err)?;
     tx.execute_batch(SCHEMA_V1).map_err(err)?;
     for m in compiled_migrations().iter().filter(|m| m.to <= version) {
@@ -406,10 +405,7 @@ fn open_store_with(
     } else {
         refuse_journal(path)?;
     }
-    let sqlite = |e| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source: e,
-    };
+    let sqlite = sq(path);
     #[cfg(test)]
     BEFORE_CONNECT.with(|h| h.borrow_mut().take().map(|f| f(path)));
     // Taken before the connection opens and dropped after it closes, on every outcome.
@@ -567,10 +563,7 @@ impl Store {
             ..
         } = self;
         let path = conn.path().map(PathBuf::from).unwrap_or_default();
-        let sq = |e| StoreError::Sqlite {
-            path: path.clone(),
-            source: e,
-        };
+        let sq = sq(&path);
         let admin = *mode == OpenMode::Admin;
         let run = || {
             let tx = conn

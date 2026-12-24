@@ -192,9 +192,7 @@ pub(crate) fn journal_held(
 ) -> Result<bool, nbm_types::NbmError> {
     let read = |r: Result<bool, nbm_store::witness::WitnessError>| {
         r.map_err(|e| {
-            nbm_types::NbmError::new(
-                nbm_types::ErrorCode::Internal,
-                None,
+            nbm_types::NbmError::internal(
                 format!("the journal's hold markers can't be read: {e}"),
                 "Check the witness directory permissions; admin retries.",
             )

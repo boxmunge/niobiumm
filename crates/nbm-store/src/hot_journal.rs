@@ -17,7 +17,7 @@
 //!
 //! [`ReadGuard`] and the header read remain for `to_wal`, which reads a put-back store that
 //! is not in WAL mode.
-use crate::error::StoreError;
+use crate::error::{sq, StoreError};
 use crate::open::sidecar;
 use rusqlite::{Connection, OpenFlags};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -256,13 +256,6 @@ pub(crate) struct ReadGuard {
     held: Connection,
     /// Dropped after `held`: counts the connection for `open_conns`.
     _counted: crate::open_conns::Held,
-}
-
-fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
-    move |source| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 fn first_byte_read(conn: &Connection) -> rusqlite::Result<i64> {

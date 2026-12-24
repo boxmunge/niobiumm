@@ -55,6 +55,9 @@ pub(crate) fn migrate_store(store: &mut Store) -> Result<MigrateOutcome, StoreEr
         store,
         nbm_store::compiled_migrations(),
         nbm_store::STORE_SCHEMA,
-        Some(|_| Err(StoreError::Migration("injected fault".into()))),
+        Some(|_| {
+            crate::fault::hit("migration.failing");
+            Err(StoreError::Migration("injected fault".into()))
+        }),
     )
 }

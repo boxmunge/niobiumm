@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -128,16 +128,6 @@ fn integrity(slug: &str) -> NbmError {
     )
 }
 
-/// The integrity check of a store of `size` bytes ran out of its `limit` after `took`.
-fn too_slow(slug: &str, size: u64, took: Duration, limit: Duration) -> NbmError {
-    refuse(
-        ErrorCode::ExportTooSlow,
-        "/args/realm",
-        format!("The restored store of {slug} holds {size} bytes, and its integrity check did not finish within the {} seconds it has ({} s elapsed): the data disk is too slow for a store of this size. Nothing was changed; this does not mean the store is damaged.", limit.as_secs(), took.as_secs()),
-        "Run restore.finalise again when the disk is less busy, or give admin's data a faster disk.",
-    )
-}
-
 /// The seal appends an audit row chained on the last one, so a forged last row must be
 /// refused now, before anything changes.
 fn audit_tail(tx: &Transaction) -> Result<(), StoreError> {
@@ -192,16 +182,7 @@ fn store_read(
         other => to_nbm(other),
     })?;
     let store = crate::wal_verdict::open_checked(paths, id).map_err(&to_nbm)?;
-    let started = Instant::now();
-    restore::integrity_check(&store, limit).map_err(|e| match e {
-        StoreError::Sqlite { source, .. }
-            if source.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) =>
-        {
-            let size = std::fs::metadata(paths.store(id)).map_or(0, |m| m.len());
-            too_slow(slug, size, started.elapsed(), limit)
-        }
-        e => to_nbm(e),
-    })?;
+    restore::integrity_check(&store, limit).map_err(&to_nbm)?;
     store
         .read_tx(|tx| {
             audit_tail(tx)?;

@@ -134,7 +134,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     if let Some(h) = a.expected_instance_head.clone() {
         pool(ctx, move |p| instance_head::check(p, &h)).await?;
     }
-    let _realm = ctx.locks.lock(&id).await;
+    let (_realm, _running) = (ctx.locks.lock(&id).await, Running::new(ctx, id));
     // An explicit call is what a parked finalise waits for; it parks again if still held.
     ctx.parked.unpark(&id);
     let who = Requester::of(req);
@@ -159,6 +159,18 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         }
         if fresh {
             eprintln!("admin: restore.finalise of {slug}: the interrupted finalise of the realm set aside at start-up ({step}) is ended; this call starts from the checks");
+            pool(ctx, move |p| remove_rec(p, &id)).await?;
+            open = None;
+        }
+    }
+    // New arguments over an open finalise whose store was put back since: that finalise
+    // would end on the changed store at its resume, so it ends now and this call starts
+    // from the checks.
+    if let Some(rec) = open.clone().filter(|r| r.op == "restore.finalise") {
+        if !resume::recorded(&rec)?.same_call(&a)
+            && pool(ctx, move |p| put_back_again(p, &id, &rec)).await?
+        {
+            eprintln!("admin: restore.finalise of {slug}: the open finalise with other arguments is ended, its store put back since; this call starts from the checks");
             pool(ctx, move |p| remove_rec(p, &id)).await?;
             open = None;
         }
@@ -435,6 +447,22 @@ async fn pool<T: Send + 'static>(
     run(ctx, f).await
 }
 
+/// Marks the realm's `restore.finalise` as running while held (`Ctx::finalising`).
+struct Running<'a>(&'a Ctx, RealmId);
+
+impl<'a> Running<'a> {
+    fn new(ctx: &'a Ctx, id: RealmId) -> Self {
+        ctx.finalising.lock().map(|mut f| f.insert(id)).ok();
+        Self(ctx, id)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.finalising.lock().map(|mut f| f.remove(&self.1)).ok();
+    }
+}
+
 /// Runs `f` on the store pool. Once admin is stopping, its statements and copies stop at
 /// their next check, and whatever it then fails with is the stop's refusal.
 async fn run<T: Send + 'static, E: From<NbmError> + Send + 'static>(
@@ -463,10 +491,10 @@ fn go_on(ctx: &Ctx) -> Result<(), NbmError> {
     Ok(())
 }
 
-fn stopping() -> NbmError {
+pub(super) fn stopping() -> NbmError {
     internal(
-        "admin is stopping, so restore.finalise stopped; what it did so far is kept.".into(),
-        "Run restore.finalise again with the same arguments once admin is back; it goes on from where it stopped.",
+        "admin is stopping, so restore.finalise stopped; every step it finished is kept.".into(),
+        "Run restore.finalise again with the same arguments once admin is back; it goes on after its last finished step, or starts from its checks if it had not finished them.",
     )
 }
 

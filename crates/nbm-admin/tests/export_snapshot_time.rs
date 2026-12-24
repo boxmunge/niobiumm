@@ -311,3 +311,32 @@ async fn a_copy_of_a_realm_awaiting_finalise_keeps_the_realms_lock() {
     assert!(r.get("taken_seq").is_none(), "{r}");
     drop(ctx.locks.lock(&id).await);
 }
+
+/// Exports waiting for a realm locked for long hold no copy turn, so another realm's export
+/// runs at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exports_waiting_for_a_locked_realm_leave_the_others_their_turn() {
+    let (env, _signer) = two_realms().await;
+    let ctx = Arc::new(ctx_for(&env, Moving::at(NOW)).await);
+    let held = ctx.locks.lock(&common::rid(SHOP)).await;
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let c = Arc::clone(&ctx);
+            tokio::spawn(async move { call(&c, "export.snapshot", shop()).await })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let blog = call(&ctx, "export.snapshot", json!({"realm": "blog"}));
+    let r = tokio::time::timeout(Duration::from_secs(10), blog).await;
+    ok(
+        "export.snapshot",
+        &r.expect("blog's export waited for shop's"),
+    );
+    drop(held);
+    // The clock stands still, so the second copy of the same second finds the name taken.
+    let mut done = Vec::new();
+    for w in waiting {
+        done.push(w.await.unwrap()["ok"].clone());
+    }
+    assert!(done.contains(&json!(true)), "{done:?}");
+}

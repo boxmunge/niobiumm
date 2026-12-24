@@ -6,7 +6,7 @@
 //! guarded copy, and the switch of the copy. Every connection gets admin's settings
 //! (`admin_conn`) before it reads the file.
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
-use crate::error::StoreError;
+use crate::error::{sq, StoreError};
 use crate::hot_journal::{
     ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard,
 };
@@ -24,13 +24,6 @@ fn ro_flags() -> OpenFlags {
     OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
-}
-
-fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
-    move |source| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source,
-    }
 }
 
 /// Whether something other than admin's placeholder (`hot_journal`) is at the journal's name
@@ -215,19 +208,9 @@ pub fn switch_copy(copy: &Path, realm_id: &RealmId) -> Result<(), StoreError> {
     let mut conn = Connection::open_with_flags(copy, flags).map_err(sq(copy))?;
     configure_admin_conn(&mut conn)?;
     let checked = (|| {
-        let err = |e| StoreError::sqlite(&conn, e);
         verify(&conn, &realm_id.to_string(), &[])?;
         crate::restore::check_integrity(&conn, crate::restore::INTEGRITY_LIMIT)?;
-        let mode: String = conn
-            .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
-            .map_err(err)?;
-        if mode.eq_ignore_ascii_case("wal") {
-            Ok(())
-        } else {
-            Err(StoreError::Tampered(format!(
-                "journal_mode is {mode}, not wal"
-            )))
-        }
+        crate::open::wal_mode(&conn)
     })();
     checked
         .map_err(|e| explain_interrupt(copy, e))

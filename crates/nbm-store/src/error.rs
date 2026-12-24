@@ -39,11 +39,19 @@ impl StoreError {
     }
 
     /// Wraps a SQLite error with the path of the connection it came from.
-    pub(crate) fn sqlite(conn: &rusqlite::Connection, source: rusqlite::Error) -> Self {
+    pub fn sqlite(conn: &rusqlite::Connection, source: rusqlite::Error) -> Self {
         Self::Sqlite {
             path: conn.path().map(PathBuf::from).unwrap_or_default(),
             source,
         }
+    }
+}
+
+/// Wraps a SQLite error with `path`.
+pub(crate) fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + Copy + '_ {
+    move |source| StoreError::Sqlite {
+        path: path.to_path_buf(),
+        source,
     }
 }
 

@@ -1,6 +1,7 @@
 //! Revoking a client's refresh families inside an op's commit transaction, set-wise: one
 //! statement and a count, never one journal line per family, so the commit's size never
 //! depends on how many families the client holds.
+use crate::recover::forward::sq;
 use nbm_journal::Event;
 use nbm_store::StoreError;
 use nbm_types::ClientId;
@@ -10,13 +11,6 @@ use serde_json::{json, Value};
 /// The `details` key of a `client.secret_rotated` line that revoked the client's families.
 /// Recovery revokes them again from such a line (see `recover::forward`).
 pub const FAMILIES_REVOKED: &str = "families_revoked";
-
-fn sq(tx: &Transaction, e: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-        source: e,
-    }
-}
 
 /// Revokes every live family of `client` created at or before `up_to` with `reason` (at
 /// `now`) and returns how many it revoked. Revoking in the commit's own transaction means a

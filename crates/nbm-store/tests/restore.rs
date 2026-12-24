@@ -331,6 +331,26 @@ fn integrity_check_passes_clean_store() {
     restore::integrity_check(&s, restore::INTEGRITY_LIMIT).unwrap();
 }
 
+/// Running out of time is the disk's pace, answered as `export_too_slow` with the store's
+/// size and the time it ran, never as a damaged store or a statement limit.
+#[test]
+fn integrity_check_out_of_time_is_too_slow_not_damage() {
+    let (_d, path) = fresh();
+    let mut s = admin(&path);
+    for i in 0..200 {
+        let id = format!("01jf20000000000000000{i:05}");
+        sql(&mut s, &member_sql(&id, &"n".repeat(900), false, 1, 1));
+    }
+    let e = restore::integrity_check(&s, std::time::Duration::from_nanos(1)).unwrap_err();
+    let StoreError::Refused(e) = e else {
+        panic!("expected a refusal, got {e:?}")
+    };
+    assert_eq!(e.code, nbm_types::ErrorCode::ExportTooSlow, "{e:?}");
+    assert!(e.message.contains(" bytes"), "{}", e.message);
+    assert!(e.message.contains("does not mean the store is damaged"));
+    restore::integrity_check(&s, restore::INTEGRITY_LIMIT).unwrap();
+}
+
 #[test]
 fn integrity_check_finds_damaged_page() {
     use std::io::{Seek, SeekFrom, Write};

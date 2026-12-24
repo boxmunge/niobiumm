@@ -173,11 +173,7 @@ pub(crate) fn cut_off(
         }
         _ => {}
     }
-    if paths.store(id).exists() {
-        if let Err(e) = end_everything(paths, id, now) {
-            eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
-        }
-    }
+    end_sessions(paths, id, now);
 }
 
 /// Ends every session, family and gate session, then deletes the store, configuration,
@@ -186,11 +182,7 @@ pub(crate) fn clean_up(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmE
     // The store is about to go, so a failure to end its sessions first changes nothing
     // anyone can observe: it is logged, and the deletion proceeds.
     // Recovery repeats this after the store may already be gone.
-    if paths.store(id).exists() {
-        if let Err(e) = end_everything(paths, id, now) {
-            eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
-        }
-    }
+    end_sessions(paths, id, now);
     let witness = paths.witness_dir();
     let files = [
         paths.config(id),
@@ -238,13 +230,19 @@ fn failed(path: &std::path::Path, e: &std::io::Error) -> NbmError {
     )
 }
 
+/// Ends every session, family and gate session of a store still there; a failure is logged.
+fn end_sessions(paths: &Paths, id: &RealmId, now: i64) {
+    if paths.store(id).exists() {
+        if let Err(e) = end_everything(paths, id, now) {
+            eprintln!("admin: ending the sessions of the tombstoned realm {id}: {e}");
+        }
+    }
+}
+
 fn end_everything(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmError> {
     let mut store = crate::wal_verdict::open_checked(paths, id)?;
     store.write_tx(|tx| {
-        let sq = |e| nbm_store::StoreError::Sqlite {
-            path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-            source: e,
-        };
+        let sq = |e| nbm_store::StoreError::sqlite(tx, e);
         tx.execute(
             "UPDATE sessions SET ended_at = ?1, end_reason = 'realm_tombstoned' WHERE ended_at IS NULL",
             [now],

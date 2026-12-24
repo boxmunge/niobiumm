@@ -318,6 +318,7 @@ async fn ctx_for(env: &Env) -> Ctx {
         pool: nbm_store::Pool::new(),
         starting: Default::default(),
         parked: Default::default(),
+        finalising: Default::default(),
         exports: Default::default(),
     }
 }
@@ -398,6 +399,22 @@ async fn call_with_other_args_conflicts() {
     assert!(copy.lib(&format!("witness/{id}.intent")).exists());
 }
 
+/// New arguments after the snapshot was put back again under an open finalise: the old
+/// finalise ends and the call runs with the new arguments.
+#[tokio::test]
+async fn new_arguments_after_a_snapshot_put_back_again_start_a_fresh_finalise() {
+    let _g = SERIAL.lock().await;
+    let (_l, r, id, snap) = setup().await;
+    let copy = crash_at(&r, "finalise.keys_listed").await;
+    std::fs::copy(&snap, copy.store_path(&id)).unwrap();
+    let _ = std::fs::remove_file(copy.store_path(&id).with_extension("sqlite-wal"));
+    let rs = restart(copy).await;
+    let other = json!({"realm": "shop", "accept_journal_gap": true});
+    ok("restore.finalise", &finalise(&rs.admin, other).await);
+    assert!(!rs.env.lib(&format!("witness/{id}.intent")).exists());
+    common::crash::assert_consistent(&rs.env, &id);
+}
+
 /// A failed migration on the resume path: crashed at `intent` over an older-schema snapshot,
 /// the resuming call's migration fails. The finalise ends, its intent gone, the store as it was.
 #[tokio::test]
@@ -428,6 +445,32 @@ async fn resumed_migration_failure_ends_discarded_with_the_store_unchanged() {
             .await,
     );
     assert_eq!(s["state"], "awaiting_finalise", "{s}");
+}
+
+/// A stop while the migration step runs: the answer is the stop's, not a failed
+/// migration, and the intent stays at its last finished step for the next call.
+#[tokio::test]
+async fn a_stop_during_migration_keeps_the_intent() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = shop(&l).await;
+    let snap = snapshot(&l, "shop").await;
+    nbm_testkit::seed::downgrade_to_v1(&snap);
+    let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+    let ctx = Arc::clone(&r.admin.ctx);
+    nbm_journal::fault::set_observer(Some(Box::new(move |name| {
+        if name == "migration.failing" {
+            ctx.exports.stop();
+        }
+    })));
+    std::env::set_var("NBM_TEST_FAIL_MIGRATION", "1");
+    let v = finalise(&r.admin, json!({"realm": "shop"})).await;
+    std::env::remove_var("NBM_TEST_FAIL_MIGRATION");
+    disarm();
+    let m = v["error"]["message"].as_str().unwrap();
+    assert!(m.contains("stopping"), "{v}");
+    let rec = read_intent(&r.env.lib("witness"), &rid(&id));
+    assert_eq!(rec.unwrap().unwrap().step, "checked");
 }
 
 /// A rebuilt box's finalise crashes after its seal's journal

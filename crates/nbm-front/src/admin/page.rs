@@ -126,6 +126,7 @@ pub(super) const ADMIN_MSGS: &[Msg] = &[
     Msg::AdminLinkCopy,
     Msg::AdminLinkCopied,
     Msg::AdminLinkDone,
+    Msg::AdminLinkWithheld,
 ];
 
 /// The admin page's reads: one page of members and of invitations (one row more than shown,

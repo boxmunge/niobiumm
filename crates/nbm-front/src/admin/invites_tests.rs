@@ -387,10 +387,11 @@ async fn pending_page_invites_are_capped_per_admin_and_per_realm() {
     assert_eq!(v["error"]["code"], "invites_full");
 }
 
-/// A page reinvite makes a page invitation: it is paced and capped with the admin's other
-/// page invitations.
+/// A page reinvite's new invitation is paced and capped with the admin's other page
+/// invitations. Past them, another member's passkeys and sessions still go, with no new
+/// invitation and the reply says so; an admin reinviting themself is refused and keeps them.
 #[tokio::test]
-async fn page_reinvites_are_paced_with_page_invites() {
+async fn page_reinvites_past_the_pace_remove_access_without_an_invitation() {
     let front = Front::new();
     let a = user(1);
     let mut b = signed_in_as(&front, &a, true, 0).await;
@@ -405,10 +406,26 @@ async fn page_reinvites_are_paced_with_page_invites() {
         now - 10,
         now + 1_000,
     );
-    let before = written(&front);
+    let pending = |front: &Front| front.query_i64("SELECT count(*) FROM invites");
+    let before = pending(&front);
     let reinvite = "/r/shop/admin/members/reinvite";
     let (status, v, _) = act(&front, &mut b, reinvite, json!({"user_id": bob})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["withheld"], true, "{v}");
+    assert!(v.get("url").is_none(), "{v}");
+    assert_eq!(pending(&front), before);
+    assert_eq!(
+        front.query_i64(&format!(
+            "SELECT count(*) FROM credentials WHERE user_id = '{bob}'"
+        )),
+        0
+    );
+    let (status, v, _) = act(&front, &mut b, reinvite, json!({"user_id": a})).await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{v}");
     assert_eq!(v["error"]["code"], "throttled");
-    assert_eq!(written(&front), before);
+    assert!(
+        front.query_i64(&format!(
+            "SELECT count(*) FROM credentials WHERE user_id = '{a}'"
+        )) > 0
+    );
 }

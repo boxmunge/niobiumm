@@ -155,15 +155,15 @@ fn reinvite_guard_signable() {
         + &disabled(C);
     let mut s = Seeded::new(&sql);
     s.refused(Refusal::LastSignableAdmin, |tx| {
-        reinvite(tx, &uid(A), &invite_for(A, 1), NOW)
+        reinvite(tx, &uid(A), Some(&invite_for(A, 1)), NOW)
     });
     s.refused(Refusal::LastSignableAdmin, |tx| may_reinvite(tx, &uid(A)));
     s.refused(Refusal::Disabled, |tx| {
-        reinvite(tx, &uid(C), &invite_for(C, 2), NOW)
+        reinvite(tx, &uid(C), Some(&invite_for(C, 2)), NOW)
     });
     s.refused(Refusal::Disabled, |tx| may_reinvite(tx, &uid(C)));
     let done = s
-        .tx(|tx| reinvite(tx, &uid(B), &invite_for(B, 3), NOW))
+        .tx(|tx| reinvite(tx, &uid(B), Some(&invite_for(B, 3)), NOW))
         .unwrap();
     assert_eq!(done.passkeys_removed, 0);
 }
@@ -235,7 +235,7 @@ fn reinvite_removes_all_passkeys_and_inserts_bound_invite() {
         + &holdings_sql(A, B);
     let mut s = Seeded::new(&sql);
     let new = invite_for(A, 7);
-    let done = s.tx(|tx| reinvite(tx, &uid(A), &new, NOW)).unwrap();
+    let done = s.tx(|tx| reinvite(tx, &uid(A), Some(&new), NOW)).unwrap();
     assert_eq!(done.passkeys_removed, 2);
     assert_eq!(done.ended.sessions, 2);
     assert_eq!(done.ended.invites, 1);
@@ -434,7 +434,9 @@ fn unknown_member_is_no_such_member() {
     s.refused(none, |tx| may_reinvite(tx, &n));
     s.refused(none, |tx| disable(tx, &n, NOW));
     s.refused(none, |tx| enable(tx, &n, NOW));
-    s.refused(none, |tx| reinvite(tx, &n, &invite_for(NOBODY, 1), NOW));
+    s.refused(none, |tx| {
+        reinvite(tx, &n, Some(&invite_for(NOBODY, 1)), NOW)
+    });
     s.refused(none, |tx| {
         set_roles(tx, &n, &roles(&["a"]), &roles(&["a"]), NOW)
     });
@@ -449,7 +451,7 @@ fn reinvite_with_invite_bound_elsewhere_panics() {
         Seeded::new(&(member_sql(A, "Ann", false, 1, 1) + &member_sql(B, "Bob", false, 1, 2)));
     let _ = s
         .store
-        .write_tx(|tx| reinvite(tx, &uid(A), &invite_for(B, 1), NOW));
+        .write_tx(|tx| reinvite(tx, &uid(A), Some(&invite_for(B, 1)), NOW));
 }
 
 #[test]

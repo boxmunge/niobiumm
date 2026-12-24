@@ -43,6 +43,7 @@ const ADMIN_ALLOWED: &[&str] = &[
     "admin.link.copy",
     "admin.link.copied",
     "admin.link.done",
+    "admin.link.withheld",
     "pagehide",
     "invite",
     "reinvite",

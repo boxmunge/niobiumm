@@ -131,6 +131,11 @@ const adminPage = (ui) => {
       ui.showError(answer);
       return;
     }
+    if (answer.data.withheld) {
+      // The member's access is gone, but no invitation was made: the page says why.
+      ui.show(ui.say("admin.link.withheld"));
+      return;
+    }
     if (!answer.data.url) {
       done = true;
       location.assign(answer.data.next);

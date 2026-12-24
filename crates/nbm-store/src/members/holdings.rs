@@ -117,22 +117,34 @@ pub fn pending_invite_ids_for(
     )
 }
 
-/// Ids of unconsumed, unvoided invites `user` created from the admin page, expired ones
-/// included: what a member who stops being a realm admin can no longer stand behind.
+/// Ids of invites `user` created from the admin page that are still pending at `now`
+/// (unconsumed, unvoided, unexpired): what a member who stops being a realm admin can no
+/// longer stand behind. An expired invite can't be used, so it needs no voiding; the page's
+/// per-admin cap bounds how many are pending.
 ///
 /// # Errors
 /// `Sqlite` on failure; `Tampered` if an id does not parse.
 pub fn pending_invite_ids_created_by(
     tx: &Transaction,
     user: &UserId,
+    now: i64,
 ) -> Result<Vec<InviteId>, StoreError> {
-    invite_ids(
-        tx,
-        "SELECT substr(invite_id, 1, 31) FROM invites WHERE client_id IS NULL \
-         AND created_by = 'admin_page:' || ?1 \
-         AND consumed_at IS NULL AND voided_at IS NULL ORDER BY invite_id",
-        user,
-    )
+    let mut stmt = tx
+        .prepare(
+            "SELECT substr(invite_id, 1, 31) FROM invites WHERE client_id IS NULL \
+             AND created_by = 'admin_page:' || ?1 \
+             AND consumed_at IS NULL AND voided_at IS NULL AND expires_at > ?2 \
+             ORDER BY invite_id",
+        )
+        .map_err(|e| sql(tx, e))?;
+    let rows = stmt
+        .query_map(params![user.to_string(), now], |r| r.get::<_, String>(0))
+        .map_err(|e| sql(tx, e))?;
+    rows.map(|r| {
+        let s = r.map_err(|e| sql(tx, e))?;
+        InviteId::parse(&s).map_err(|_| tampered("invites", &s, "the invite id does not parse"))
+    })
+    .collect()
 }
 
 fn invite_ids(tx: &Transaction, query: &str, user: &UserId) -> Result<Vec<InviteId>, StoreError> {

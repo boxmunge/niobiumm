@@ -136,8 +136,11 @@ fn page_invite_needs_its_maker_to_still_be_an_admin_when_consumed() {
     };
     assert!(consume_at(&mut s, 1).is_some());
     s.write_tx(|tx| {
-        tx.execute(&format!("UPDATE users SET realm_admin = 0 WHERE user_id = '{B}'"), [])
-            .unwrap();
+        tx.execute(
+            &format!("UPDATE users SET realm_admin = 0 WHERE user_id = '{B}'"),
+            [],
+        )
+        .unwrap();
         Ok(())
     })
     .unwrap();

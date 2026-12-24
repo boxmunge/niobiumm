@@ -180,7 +180,10 @@ fn remove_empty_dir(j: &Path) -> Result<(), StoreError> {
     }
     match unlinkat(CWD, j, AtFlags::REMOVEDIR) {
         Ok(()) => {
-            eprintln!("store: {} was an empty directory; it was removed", j.display());
+            eprintln!(
+                "store: {} was an empty directory; it was removed",
+                j.display()
+            );
             Ok(())
         }
         Err(rustix::io::Errno::NOENT) => Ok(()),

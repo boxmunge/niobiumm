@@ -226,7 +226,10 @@ async fn tombstone_whose_line_was_not_synced_is_settled_by_the_next_start() {
     let intent = l.env.lib(&format!("witness/{id}.intent"));
     assert!(intent.exists());
     let retried = nbm_admin::recover_realm(&l.admin.ctx, rid(&id)).await;
-    assert!(matches!(retried, Some((_, nbm_admin::Outcome::Unresolved(_)))));
+    assert!(matches!(
+        retried,
+        Some((_, nbm_admin::Outcome::Unresolved(_)))
+    ));
     assert!(intent.exists());
     let copy = Env::new();
     copy_root(&l.env, &copy);

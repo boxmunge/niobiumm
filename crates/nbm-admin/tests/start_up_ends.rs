@@ -119,9 +119,10 @@ async fn a_count_ends_when_the_realm_start_up_work_finishes() {
 #[tokio::test]
 async fn two_ends_outside_any_realm_step_set_every_realm_aside() {
     let env = two_realms().await;
-    end_at(&env, "between-steps", "").await;
-    // The second start counts the first end as its work begins, then ends outside a step too.
-    let held = hold(&env, "between-steps");
+    // Held where the work has begun and no realm step runs: an end there is outside any step.
+    end_at(&env, "start-up", "").await;
+    // The second start counts the first end as its work begins, then ends there too.
+    let held = hold(&env, "start-up");
     let rt = start_killable(&env);
     let ends = ends_file(&env);
     wait_until("the first end is counted", || {

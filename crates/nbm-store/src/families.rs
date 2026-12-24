@@ -26,10 +26,10 @@ const MAX_SUPERSEDED_PER_GRANT: i64 = 16;
 /// `MAX_SUPERSEDED_PER_GRANT` of them, with their tokens, before one more is created. Returns
 /// how many it removed.
 ///
-/// Recency is `idle_expires_at`, which each refresh of an offline family moves forward; a
-/// session-bound family's is its session's absolute expiry. A removed family's tokens are
-/// refused as unknown (`invalid_grant`), as a revoked family's are; nothing needs its row, so
-/// it is deleted at once rather than kept for the purge.
+/// A family's last use is its latest rotation (the `used_at` of its previous token), or its
+/// creation before its first refresh, for offline and session-bound families alike. A removed
+/// family's tokens are refused as unknown (`invalid_grant`), as a revoked family's are;
+/// nothing needs its row, so it is deleted at once rather than kept for the purge.
 ///
 /// # Errors
 /// `Sqlite` on failure.
@@ -39,31 +39,37 @@ pub fn supersede_past_limit(
     client: &ClientId,
     now: i64,
 ) -> Result<u64, StoreError> {
-    // Tokens first: the selection reads only `families`, so both statements pick the same rows.
-    let pick = "SELECT family_id FROM families WHERE user_id = ?1 AND client_id = ?2 \
+    // The ranking reads the tokens, so the rows are picked once, before anything is deleted.
+    let pick = "SELECT family_id FROM families f WHERE user_id = ?1 AND client_id = ?2 \
                 AND revoked_at IS NULL AND ?3 < idle_expires_at AND ?3 < absolute_expires_at \
-                ORDER BY idle_expires_at DESC, created_at DESC, family_id DESC \
-                LIMIT ?4 OFFSET ?5";
-    let (user_s, client_s) = (user.to_string(), client.to_string());
-    let args = params![
-        user_s,
-        client_s,
-        now,
-        MAX_SUPERSEDED_PER_GRANT,
-        MAX_LIVE_FAMILIES_PER_CLIENT.saturating_sub(1),
-    ];
-    tx.execute(
-        &format!("DELETE FROM refresh_tokens WHERE family_id IN ({pick})"),
-        args,
-    )
-    .map_err(|e| sql(tx, e))?;
-    let n = tx
-        .execute(
-            &format!("DELETE FROM families WHERE family_id IN ({pick})"),
-            args,
-        )
-        .map_err(|e| sql(tx, e))?;
-    u64::try_from(n).map_err(|_| tampered("families", &user_s, "a count is negative"))
+                ORDER BY COALESCE((SELECT MAX(used_at) FROM refresh_tokens t \
+                WHERE t.family_id = f.family_id), created_at) DESC, \
+                created_at DESC, family_id DESC LIMIT ?4 OFFSET ?5";
+    let user_s = user.to_string();
+    let picked = {
+        let mut st = tx.prepare(pick).map_err(|e| sql(tx, e))?;
+        let rows = st
+            .query_map(
+                params![
+                    user_s,
+                    client.to_string(),
+                    now,
+                    MAX_SUPERSEDED_PER_GRANT,
+                    MAX_LIVE_FAMILIES_PER_CLIENT.saturating_sub(1),
+                ],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(|e| sql(tx, e))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| sql(tx, e))?
+    };
+    for fid in &picked {
+        tx.execute("DELETE FROM refresh_tokens WHERE family_id = ?1", [fid])
+            .map_err(|e| sql(tx, e))?;
+        tx.execute("DELETE FROM families WHERE family_id = ?1", [fid])
+            .map_err(|e| sql(tx, e))?;
+    }
+    u64::try_from(picked.len()).map_err(|_| tampered("families", &user_s, "a count overflows"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

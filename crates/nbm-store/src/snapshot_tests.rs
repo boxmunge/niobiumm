@@ -44,7 +44,7 @@ fn pause_steps(by: Duration) {
 /// the source's read transaction is held, so the writes never restart it.
 #[test]
 fn a_slowed_copy_finishes_while_the_store_is_written() {
-    let (d, path) = store_of(2_000);
+    let (_d, path) = store_of(2_000);
     let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let writer = {
@@ -63,7 +63,7 @@ fn a_slowed_copy_finishes_while_the_store_is_written() {
         })
     };
     pause_steps(Duration::from_millis(40));
-    let dest = d.path().join("snap.sqlite");
+    let dest = path.with_file_name("snap.sqlite");
     let made = within(Duration::from_secs(60), || {
         write_snapshot(&store, &dest, [2; 32], None)
     });
@@ -78,10 +78,10 @@ fn a_slowed_copy_finishes_while_the_store_is_written() {
 /// with nothing kept.
 #[test]
 fn a_copy_past_its_budget_is_refused_to_retry() {
-    let (d, path) = store_of(2_000);
+    let (_d, path) = store_of(2_000);
     let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
     pause_steps(Duration::from_millis(50));
-    let dest = d.path().join("snap.sqlite");
+    let dest = path.with_file_name("snap.sqlite");
     let started = std::time::Instant::now();
     let made = within(Duration::from_millis(200), || {
         write_snapshot(&store, &dest, [2; 32], None)
@@ -99,7 +99,7 @@ fn a_copy_past_its_budget_is_refused_to_retry() {
 /// refused, not read whole.
 #[test]
 fn the_copy_reads_no_value_past_admins_length_limit() {
-    let (d, path) = store_of(1);
+    let (_d, path) = store_of(1);
     let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
     Connection::open(&path)
         .unwrap()
@@ -107,7 +107,7 @@ fn the_copy_reads_no_value_past_admins_length_limit() {
             "PRAGMA ignore_check_constraints = ON;              UPDATE meta SET rate_salt = zeroblob(2 * 1024 * 1024);",
         )
         .unwrap();
-    let dest = d.path().join("snap.sqlite");
+    let dest = path.with_file_name("snap.sqlite");
     let e = write_snapshot(&store, &dest, [2; 32], None).unwrap_err();
     let too_big = matches!(&e, StoreError::Sqlite { source, .. }
         if source.sqlite_error_code() == Some(rusqlite::ErrorCode::TooBig));
@@ -118,9 +118,9 @@ fn the_copy_reads_no_value_past_admins_length_limit() {
 /// A closed copy whose `meta` page does not hold its new row is refused.
 #[test]
 fn a_copy_whose_meta_page_holds_another_row_is_refused() {
-    let (d, path) = store_of(1);
+    let (_d, path) = store_of(1);
     let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
-    let dest = d.path().join("snap.sqlite");
+    let dest = path.with_file_name("snap.sqlite");
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -137,7 +137,7 @@ fn a_copy_whose_meta_page_holds_another_row_is_refused() {
 /// A source whose `meta` table is rooted anywhere but page 2 is not copied.
 #[test]
 fn a_store_whose_meta_is_not_on_page_two_is_not_copied() {
-    let (d, path) = store_of(1);
+    let (_d, path) = store_of(1);
     let store = open_store(&path, &id(), OpenMode::Admin).unwrap();
     let c = Connection::open(&path).unwrap();
     let other: i64 = c
@@ -152,7 +152,7 @@ fn a_store_whose_meta_is_not_on_page_two_is_not_copied() {
     ))
     .unwrap();
     drop(c);
-    let dest = d.path().join("snap.sqlite");
+    let dest = path.with_file_name("snap.sqlite");
     let e = write_snapshot(&store, &dest, [2; 32], None).unwrap_err();
     assert!(matches!(e, StoreError::Tampered(_)), "{e:?}");
     assert!(!dest.exists());

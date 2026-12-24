@@ -143,10 +143,12 @@ fn find_reads_the_family() {
             idle_expires_at: NOW + OFFLINE_IDLE,
             absolute_expires_at: NOW + OFFLINE_ABSOLUTE,
             revoked: false,
+            token_hash: T0,
             standing: Standing::Current,
             tokens: Tokens {
                 generation: 0,
                 current: T0,
+                sibling: None,
                 previous: None,
             },
         }
@@ -222,10 +224,14 @@ fn an_older_generation_is_a_reuse_however_late_it_comes() {
     assert_eq!(token_rows(&s).len(), 2);
 }
 
+const T3: [u8; 32] = [10; 32];
+const T4: [u8; 32] = [11; 32];
+
 /// The previous generation's token, back within the retry window, is a retry: its rotation
-/// replaces the current token in the same generation. The window runs from the rotation.
+/// adds a sibling beside the current token in the same generation, and both stay current.
+/// The window runs from the rotation, and only one retry is served in it.
 #[test]
-fn a_retry_replaces_the_current_token_within_the_window() {
+fn a_retry_adds_a_sibling_within_the_window() {
     let (_d, mut s) = with_family(true);
     rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
     let inside = NOW + 10 + RETRY_WINDOW_SECS - 1;
@@ -234,20 +240,66 @@ fn a_retry_replaces_the_current_token_within_the_window() {
         (row.standing, row.next_generation()),
         (Standing::Retry, Some(1))
     );
-    rotate_from(&mut s, (0, T0), T2, inside, None).unwrap();
+    let r = rotate_from(&mut s, (0, T0), T2, inside, None).unwrap();
+    assert!(r.retry);
     assert_eq!(
         token_rows(&s),
         vec![
             (T0.to_vec(), None, Some(NOW + 10), 0),
+            (T1.to_vec(), Some(T0.to_vec()), None, 1),
             (T2.to_vec(), Some(T0.to_vec()), None, 1),
         ]
     );
     assert_eq!(standing_at(&s, 1, T2, inside), Standing::Current);
-    assert_eq!(standing_at(&s, 1, T1, inside), Standing::Unrecognised);
+    assert_eq!(standing_at(&s, 1, T1, inside), Standing::Current);
+    assert_eq!(standing_at(&s, 1, T3, inside), Standing::Unrecognised);
+    let again = find_at(&s, 0, T0, inside).unwrap();
+    assert_eq!(
+        (again.standing, again.next_generation()),
+        (Standing::Contested, None)
+    );
     assert_eq!(
         standing_at(&s, 0, T0, NOW + 10 + RETRY_WINDOW_SECS),
         Standing::Older
     );
+}
+
+/// Rotating either token of a generation deletes the previous row and the other token. The
+/// other one is then refused within the window of that rotation and a reuse after it.
+#[test]
+fn rotating_one_sibling_leaves_the_other_contested_then_older() {
+    for (taken, other) in [(T1, T2), (T2, T1)] {
+        let (_d, mut s) = with_family(true);
+        rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+        rotate_from(&mut s, (0, T0), T2, NOW + 11, None).unwrap();
+        rotate_from(&mut s, (1, taken), T3, NOW + 20, None).unwrap();
+        assert_eq!(
+            token_rows(&s),
+            vec![
+                (taken.to_vec(), None, Some(NOW + 20), 1),
+                (T3.to_vec(), Some(taken.to_vec()), None, 2),
+            ]
+        );
+        let edge = NOW + 20 + RETRY_WINDOW_SECS;
+        assert_eq!(standing_at(&s, 1, other, edge - 1), Standing::Contested);
+        assert_eq!(standing_at(&s, 1, other, edge), Standing::Older);
+        assert_eq!(standing_at(&s, 0, T0, edge - 1), Standing::Older);
+    }
+}
+
+/// A family holds three token rows at most, however retries and rotations interleave.
+#[test]
+fn a_family_keeps_three_token_rows_at_most() {
+    let (_d, mut s) = with_family(true);
+    let t = |i: u8| [i + 20; 32];
+    let mut held = (0u32, T0);
+    for i in 0..40u8 {
+        let now = NOW + 100 * i64::from(i);
+        rotate_from(&mut s, held, t(2 * i), now, None).unwrap();
+        rotate_from(&mut s, held, t(2 * i + 1), now + 1, None).unwrap();
+        assert_eq!(token_rows(&s).len(), 3);
+        held = (held.0 + 1, if i % 2 == 0 { t(2 * i) } else { t(2 * i + 1) });
+    }
 }
 
 #[test]
@@ -283,24 +335,95 @@ fn undo_rotation_puts_the_tokens_back() {
     rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
     let before = token_rows(&s);
     let r = rotate_from(&mut s, (1, T1), T2, NOW + 20, None).unwrap();
-    assert!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(
+        s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(),
+        Undo::Undone
+    );
     assert_eq!(token_rows(&s), before);
     // A retry's rotation is undone the same way.
     let r = rotate_from(&mut s, (0, T0), T2, NOW + 20, None).unwrap();
-    assert!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(
+        s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(),
+        Undo::Undone
+    );
     assert_eq!(token_rows(&s), before);
     // The same token rotates again.
     assert!(rotate_from(&mut s, (1, T1), T2, NOW + 30, None).is_some());
 }
 
+/// A rotation from a token with a sibling, undone, brings back the sibling too.
 #[test]
-fn undo_refused_when_family_revoked() {
+fn undo_brings_back_a_sibling_the_rotation_removed() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    rotate_from(&mut s, (0, T0), T2, NOW + 11, None).unwrap();
+    let before = token_rows(&s);
+    let r = rotate_from(&mut s, (1, T2), T3, NOW + 20, None).unwrap();
+    assert_eq!(
+        s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(),
+        Undo::Undone
+    );
+    assert_eq!(token_rows(&s), before);
+}
+
+/// A rotation commits but is not delivered; a retry of the same token is served; then the
+/// first rotation is undone. Only its own token goes: the retry's token stays current.
+#[test]
+fn undo_after_a_served_retry_removes_only_the_undelivered_token() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    let r = rotate_from(&mut s, (1, T1), T2, NOW + 20, None).unwrap();
+    rotate_from(&mut s, (1, T1), T3, NOW + 21, None).unwrap();
+    assert_eq!(
+        s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(),
+        Undo::Undone
+    );
+    assert_eq!(
+        token_rows(&s),
+        vec![
+            (T1.to_vec(), None, Some(NOW + 20), 1),
+            (T3.to_vec(), Some(T1.to_vec()), None, 2),
+        ]
+    );
+    assert_eq!(standing_at(&s, 2, T3, NOW + 22), Standing::Current);
+    // The other order: the retry's token is the undelivered one.
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    let r = rotate_from(&mut s, (0, T0), T2, NOW + 11, None).unwrap();
+    assert_eq!(
+        s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(),
+        Undo::Undone
+    );
+    assert_eq!(standing_at(&s, 1, T1, NOW + 12), Standing::Current);
+    assert_eq!(token_rows(&s).len(), 2);
+}
+
+/// Both a rotation and its retry go undelivered and are undone, in either order: the
+/// presented token is current again.
+#[test]
+fn undoing_a_rotation_and_its_retry_puts_the_presented_token_back() {
+    for retry_first in [false, true] {
+        let (_d, mut s) = with_family(true);
+        rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+        let a = rotate_from(&mut s, (1, T1), T2, NOW + 20, None).unwrap();
+        let b = rotate_from(&mut s, (1, T1), T3, NOW + 21, None).unwrap();
+        let order = if retry_first { [&b, &a] } else { [&a, &b] };
+        for r in order {
+            assert_eq!(s.write_tx(|tx| undo_rotation(tx, r)).unwrap(), Undo::Undone);
+        }
+        assert_eq!(standing_at(&s, 1, T1, NOW + 22), Standing::Current);
+        assert!(rotate_from(&mut s, (1, T1), T4, NOW + 22, None).is_some());
+    }
+}
+
+#[test]
+fn undo_does_nothing_when_family_revoked() {
     let (_d, mut s) = with_family(true);
     let r = rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
     s.write_tx(|tx| revoke_family(tx, GID, "reuse", NOW + 11))
         .unwrap();
     let before = token_rows(&s);
-    assert!(!s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(), Undo::Gone);
     assert_eq!(token_rows(&s), before);
 }
 
@@ -310,7 +433,19 @@ fn undo_refused_once_the_new_token_rotated() {
     let r = rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
     rotate_from(&mut s, (1, T1), T2, NOW + 11, None).unwrap();
     let before = token_rows(&s);
-    assert!(!s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(), Undo::Stuck);
+    assert_eq!(token_rows(&s), before);
+}
+
+/// The undelivered token is gone once its sibling rotated: nothing to undo or end.
+#[test]
+fn undo_does_nothing_once_a_sibling_rotated_past_the_token() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    let r = rotate_from(&mut s, (0, T0), T2, NOW + 11, None).unwrap();
+    rotate_from(&mut s, (1, T1), T3, NOW + 12, None).unwrap();
+    let before = token_rows(&s);
+    assert_eq!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap(), Undo::Gone);
     assert_eq!(token_rows(&s), before);
 }
 

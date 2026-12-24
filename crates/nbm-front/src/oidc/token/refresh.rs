@@ -3,8 +3,8 @@
 //! transaction runs the refusals in order, the scope check, the rotation and
 //! the session touch. Signing follows the commit; if it fails, or the tokens can no longer
 //! be handed over (the request stopped waiting), a second transaction undoes the rotation so
-//! the client can retry with the same token, or, when that cannot apply, revokes the family
-//! `not_delivered`.
+//! the client can retry with the same token, or, when the undelivered token was already
+//! rotated from, revokes the family `not_delivered`.
 use super::claims::{self, TOKEN_TTL};
 use super::client_auth::{self, Presented};
 use super::grant::broken;
@@ -230,18 +230,20 @@ async fn rotate_and_sign(
     }
 }
 
-/// The new token never left the process, so the state before the request is restored.
-/// When the undo does not apply, or its write fails, the family is revoked `not_delivered` in
-/// a transaction of its own, so it never stays rotated and unrevoked. Nothing is staged.
-/// Returns the error to answer with.
+/// The new token never left the process, so it is taken back: the state before the request
+/// is restored, or only the new token goes when a retry's token was delivered beside it.
+/// Nothing is written when the new token is already gone or the family is revoked. When the
+/// new token was rotated from, or the undo's write fails, the family is revoked
+/// `not_delivered` in a transaction of its own, so it never stays rotated and unrevoked.
+/// Nothing is staged. Returns the error to answer with.
 async fn undo(realm: &RealmCtx, rotation: Rotation, gid: Ulid, now: i64, e: NbmError) -> NbmError {
     let failed = match realm
         .store
         .write(move |tx| refresh::undo_rotation(tx, &rotation))
         .await
     {
-        Ok(true) => return e,
-        Ok(false) => None,
+        Ok(refresh::Undo::Undone | refresh::Undo::Gone) => return e,
+        Ok(refresh::Undo::Stuck) => None,
         Err(u) => Some(u),
     };
     let revoked = realm
@@ -257,7 +259,7 @@ async fn undo(realm: &RealmCtx, rotation: Rotation, gid: Ulid, now: i64, e: NbmE
         (failed, Err(r)) => broken(format!(
             "{}; the undelivered rotation was neither undone ({}) nor revoked: {}",
             e.message,
-            failed.map_or_else(|| "not applicable".to_owned(), |u| u.message),
+            failed.map_or_else(|| "it was rotated from".to_owned(), |u| u.message),
             r.message
         )),
     }
@@ -334,6 +336,12 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
     }
     if row.standing == Standing::Older {
         return revoke(tx, &row, RevokeReason::Reuse, ask);
+    }
+    // Within the retry window, a previous-generation token that gets nothing more (the
+    // rotated token after its one retry, or the other token of the rotated generation) is
+    // refused with nothing written: the family stays live.
+    if row.standing == Standing::Contested {
+        return refuse(Refusal::Grant);
     }
     // A family whose generation can't grow can't rotate again.
     let Some(next) = row.next_generation() else {

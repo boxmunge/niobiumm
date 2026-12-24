@@ -3,15 +3,17 @@
 //! family). Only SHA-256 hashes of refresh tokens are stored.
 //!
 //! A refresh token carries its family's secret id, its generation and random bytes. The
-//! store knows a family by the SHA-256 of that id ([`FamilyKey`]) and keeps at most two
+//! store knows a family by the SHA-256 of that id ([`FamilyKey`]) and keeps at most three
 //! `refresh_tokens` rows for it, whatever its age:
 //! - the current token: `used_at` NULL, `parent_hash` the previous generation's hash;
+//! - after a retry, a second token of the current generation beside it (its sibling), with
+//!   the same parent; both stay valid until one of them rotates;
 //! - after the first rotation, the previous generation's token: `used_at` the time it was
 //!   rotated, which starts the retry window.
 //!
 //! In these rows `created_at` holds the token's generation (the table's shape is unchanged).
-//! A token of an older generation than the current one is a reuse whenever it comes back,
-//! because the generation, not a kept row, tells it apart.
+//! A token of an older generation than the current one is a reuse whenever it comes back
+//! after the retry window, because the generation, not a kept row, tells it apart.
 use crate::error::StoreError;
 use crate::members::{flag, sql, tampered, user_id};
 use nbm_types::{ClientId, NbmError, Ulid, UserId};
@@ -22,7 +24,7 @@ pub type FamilyKey = [u8; 32];
 
 /// How long (seconds) after a rotation the previous generation's token is taken as a retry
 /// (a lost reply, two refreshes at once) rather than a reuse. A retry gets a fresh token of
-/// the current generation, which replaces the current one.
+/// the current generation beside the current one; only one retry is served per rotation.
 pub const RETRY_WINDOW_SECS: i64 = 30;
 
 /// What a presented refresh token says about itself.
@@ -39,9 +41,14 @@ pub struct Presented {
 pub enum Standing {
     /// The current token.
     Current,
-    /// The previous generation's token, within [`RETRY_WINDOW_SECS`] of its rotation.
+    /// The previous generation's token, within [`RETRY_WINDOW_SECS`] of its rotation, while
+    /// the current generation has no sibling yet.
     Retry,
-    /// An older generation: a reuse.
+    /// A token of the previous generation within [`RETRY_WINDOW_SECS`] of the rotation that
+    /// gets nothing more: the rotated token after its one retry, or the other token of the
+    /// rotated generation. Refused with nothing written; the family stays live.
+    Contested,
+    /// An older generation, outside the retry window when it is the previous one: a reuse.
     Older,
     /// Not a token this family issued as it stands (a newer generation, or the current
     /// generation with another hash).
@@ -53,6 +60,8 @@ pub enum Standing {
 pub struct Tokens {
     pub generation: u32,
     pub current: [u8; 32],
+    /// The second token of the current generation a retry added, if any.
+    pub sibling: Option<[u8; 32]>,
     /// The previous generation's hash and when it was rotated.
     pub previous: Option<([u8; 32], i64)>,
 }
@@ -70,6 +79,8 @@ pub struct RefreshRow {
     pub idle_expires_at: i64,
     pub absolute_expires_at: i64,
     pub revoked: bool,
+    /// The presented token's hash.
+    pub token_hash: [u8; 32],
     pub standing: Standing,
     pub tokens: Tokens,
 }
@@ -83,7 +94,7 @@ impl RefreshRow {
         match self.standing {
             Standing::Current => self.tokens.generation.checked_add(1),
             Standing::Retry => Some(self.tokens.generation),
-            Standing::Older | Standing::Unrecognised => None,
+            Standing::Contested | Standing::Older | Standing::Unrecognised => None,
         }
     }
 }
@@ -122,14 +133,14 @@ pub fn family_text(key: &FamilyKey) -> String {
     key.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The family's token rows, checked to be one current token and at most one previous
-/// generation's.
+/// The family's token rows, checked to be one or two current tokens of one generation and
+/// at most one previous generation's (a second current token needs a previous one).
 fn tokens(tx: &Transaction, fid: &str) -> Result<Tokens, StoreError> {
     let bad = |what| tampered("refresh_tokens", fid, what);
     let mut st = tx
         .prepare(
             "SELECT token_hash, used_at, created_at FROM refresh_tokens WHERE family_id = ?1 \
-             ORDER BY used_at IS NOT NULL LIMIT 3",
+             ORDER BY used_at IS NOT NULL, token_hash LIMIT 4",
         )
         .map_err(|e| sql(tx, e))?;
     let rows = st
@@ -143,20 +154,26 @@ fn tokens(tx: &Transaction, fid: &str) -> Result<Tokens, StoreError> {
         .map_err(|e| sql(tx, e))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| sql(tx, e))?;
-    let (current, previous) = match rows.as_slice() {
-        [c] => (c, None),
-        [c, p] => (c, Some(p)),
+    let (unused, used): (Vec<_>, Vec<_>) = rows.iter().partition(|r| r.1.is_none());
+    let (current, sibling, previous) = match (unused.as_slice(), used.as_slice()) {
+        ([c], []) => (c, None, None),
+        ([c], [p]) => (c, None, Some(p)),
+        ([c, s], [p]) => (c, Some(s), Some(p)),
+        ([], _) => return Err(bad("a family has no current token")),
         _ => {
             return Err(bad(
-                "a family does not hold one current token and at most one previous",
+                "a family does not hold one current token, at most one beside it from a \
+                 retry, and at most one previous",
             ))
         }
     };
-    if current.1.is_some() {
-        return Err(bad("a family has no current token"));
-    }
     let generation =
         u32::try_from(current.2).map_err(|_| bad("a token generation is out of range"))?;
+    let sibling = match sibling {
+        None => None,
+        Some((h, _, g)) if *g == current.2 => Some(hash32("refresh_tokens", fid, h)?),
+        Some(_) => return Err(bad("two current tokens are of different generations")),
+    };
     let previous = match previous {
         None => None,
         Some((h, Some(at), g)) if i64::from(generation) == g.saturating_add(1) => {
@@ -167,18 +184,24 @@ fn tokens(tx: &Transaction, fid: &str) -> Result<Tokens, StoreError> {
     Ok(Tokens {
         generation,
         current: hash32("refresh_tokens", fid, &current.0)?,
+        sibling,
         previous,
     })
 }
 
 fn standing(t: &Tokens, p: &Presented, now: i64) -> Standing {
-    if p.generation == t.generation && p.token_hash == t.current {
+    let held = p.token_hash == t.current || t.sibling == Some(p.token_hash);
+    if p.generation == t.generation && held {
         return Standing::Current;
     }
     if let Some((hash, rotated_at)) = t.previous {
-        let retry = (0..RETRY_WINDOW_SECS).contains(&now.saturating_sub(rotated_at));
-        if retry && p.token_hash == hash && p.generation.checked_add(1) == Some(t.generation) {
-            return Standing::Retry;
+        let within = (0..RETRY_WINDOW_SECS).contains(&now.saturating_sub(rotated_at));
+        if within && p.generation.checked_add(1) == Some(t.generation) {
+            return if p.token_hash == hash && t.sibling.is_none() {
+                Standing::Retry
+            } else {
+                Standing::Contested
+            };
         }
     }
     if p.generation < t.generation {
@@ -241,6 +264,7 @@ pub fn find(
         idle_expires_at: life.0,
         absolute_expires_at: life.1,
         revoked,
+        token_hash: p.token_hash,
         standing: standing(&tokens, p, now),
         tokens,
     }))
@@ -251,16 +275,19 @@ pub fn find(
 pub struct Rotation {
     pub family: FamilyKey,
     pub before: Tokens,
-    /// The new current token's hash.
+    /// The new token's hash.
     pub after: [u8; 32],
+    /// Whether the rotation was a retry's (it added a sibling).
+    pub retry: bool,
 }
 
 /// Rotates `row`'s family to the token `new` of generation [`RefreshRow::next_generation`],
-/// conditionally on its tokens being still as `row` read them. From the current token the
-/// family moves to the next generation and the presented token becomes the previous one;
-/// from a retry `new` replaces the current token in the same generation. For an offline
-/// family it moves the idle expiry to `offline_idle_until`. Returns `None`, having written
-/// nothing, when the tokens changed since (a concurrent use won).
+/// conditionally on its tokens being still as `row` read them. From a current token the
+/// family moves to the next generation: the presented token becomes the previous one and
+/// every other row goes. From a retry `new` joins the current token as its sibling in the
+/// same generation. For an offline family it moves the idle expiry to
+/// `offline_idle_until`. Returns `None`, having written nothing, when the tokens changed
+/// since (a concurrent use won).
 ///
 /// # Errors
 /// `Sqlite` on failure; `Refused` (the transaction rolls back) for a standing that can't
@@ -274,40 +301,37 @@ pub fn rotate(
 ) -> Result<Option<Rotation>, StoreError> {
     let Some(next) = row.next_generation() else {
         return Err(StoreError::Refused(NbmError::invalid(
-            "Only the current token, or the previous one as a retry, rotates.",
+            "Only a current token, or the previous one as a retry, rotates.",
             "Report this: the service tried to rotate a token that can't rotate.",
         )));
     };
     let fid = family_text(&row.family);
     let t = &row.tokens;
     let g = i64::from(t.generation);
-    let (taken, parent) = if row.standing == Standing::Current {
+    let retry = row.standing == Standing::Retry;
+    let (taken, parent) = if retry {
+        (
+            unchanged_sole_current(tx, &fid, t)?,
+            t.previous.map(|(h, _)| h),
+        )
+    } else {
         let marked = tx
             .execute(
                 "UPDATE refresh_tokens SET used_at = ?1, parent_hash = NULL \
                  WHERE family_id = ?2 AND token_hash = ?3 AND used_at IS NULL AND created_at = ?4",
-                params![now, fid, t.current.as_slice(), g],
+                params![now, fid, row.token_hash.as_slice(), g],
             )
             .map_err(|e| sql(tx, e))?;
         if marked == 1 {
             tx.execute(
                 "DELETE FROM refresh_tokens WHERE family_id = ?1 AND token_hash != ?2",
-                params![fid, t.current.as_slice()],
+                params![fid, row.token_hash.as_slice()],
             )
             .map_err(|e| sql(tx, e))?;
         }
-        (marked, Some(t.current))
-    } else {
-        let removed = tx
-            .execute(
-                "DELETE FROM refresh_tokens \
-                 WHERE family_id = ?1 AND token_hash = ?2 AND used_at IS NULL AND created_at = ?3",
-                params![fid, t.current.as_slice(), g],
-            )
-            .map_err(|e| sql(tx, e))?;
-        (removed, t.previous.map(|(h, _)| h))
+        (marked == 1, Some(row.token_hash))
     };
-    if taken != 1 {
+    if !taken {
         return Ok(None);
     }
     insert_token(tx, &fid, new, parent.as_ref(), None, i64::from(next))?;
@@ -329,7 +353,23 @@ pub fn rotate(
         family: row.family,
         before: *t,
         after: *new,
+        retry,
     }))
+}
+
+/// Whether the family still holds `t.current` as its only unused token, at `t`'s generation.
+fn unchanged_sole_current(tx: &Transaction, fid: &str, t: &Tokens) -> Result<bool, StoreError> {
+    let mut st = tx
+        .prepare("SELECT token_hash, created_at FROM refresh_tokens WHERE family_id = ?1 AND used_at IS NULL")
+        .map_err(|e| sql(tx, e))?;
+    let unused = st
+        .query_map([fid], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
+        })
+        .map_err(|e| sql(tx, e))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| sql(tx, e))?;
+    Ok(unused == [(t.current.to_vec(), i64::from(t.generation))])
 }
 
 fn insert_token(
@@ -360,37 +400,92 @@ pub(crate) fn insert_first(tx: &Transaction, fid: &str, hash: &[u8; 32]) -> Resu
     insert_token(tx, fid, hash, None, None, 0)
 }
 
-/// Undoes a committed rotation whose token was never delivered: puts the family's tokens
-/// back as they were before it. Applies, and returns `true`, only when the rotation's token
-/// is still the family's current one and the family is not revoked; otherwise writes
-/// nothing.
+/// What [`undo_rotation`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Undo {
+    /// The undelivered token is gone and the family's tokens are as before the rotation, or,
+    /// when a retry's token was delivered beside it, as that delivery left them.
+    Undone,
+    /// Nothing to undo: the undelivered token no longer exists (a sibling rotated past it),
+    /// or the family is revoked.
+    Gone,
+    /// The undelivered token was rotated from, so it can't be undone: the family must end.
+    Stuck,
+}
+
+/// Undoes a committed rotation whose token was never delivered. When another token of the
+/// same generation stands beside it, only the undelivered row goes. Otherwise the family's
+/// tokens go back to how they were before the rotation; for a retry's rotation whose
+/// sibling was itself undone, that is the presented token as the current one.
 ///
 /// # Errors
 /// `Sqlite` on failure.
-pub fn undo_rotation(tx: &Transaction, r: &Rotation) -> Result<bool, StoreError> {
+pub fn undo_rotation(tx: &Transaction, r: &Rotation) -> Result<Undo, StoreError> {
     let fid = family_text(&r.family);
-    let applies: bool = tx
+    let live: bool = tx
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM families WHERE family_id = ?1 AND revoked_at IS NULL) \
-             AND EXISTS (SELECT 1 FROM refresh_tokens WHERE token_hash = ?2 AND family_id = ?1 \
-               AND used_at IS NULL)",
-            params![fid, r.after.as_slice()],
+            "SELECT EXISTS (SELECT 1 FROM families WHERE family_id = ?1 AND revoked_at IS NULL)",
+            [&fid],
             |row| row.get(0),
         )
         .map_err(|e| sql(tx, e))?;
-    if !applies {
-        return Ok(false);
+    let after: Option<(Option<i64>, i64)> = tx
+        .query_row(
+            "SELECT used_at, created_at FROM refresh_tokens WHERE token_hash = ?1 AND family_id = ?2",
+            params![r.after.as_slice(), fid],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| sql(tx, e))?;
+    let generation = match after {
+        _ if !live => return Ok(Undo::Gone),
+        None => return Ok(Undo::Gone),
+        Some((Some(_), _)) => return Ok(Undo::Stuck),
+        Some((None, g)) => g,
+    };
+    let beside: bool = tx
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM refresh_tokens WHERE family_id = ?1 AND token_hash != ?2 \
+               AND used_at IS NULL AND created_at = ?3)",
+            params![fid, r.after.as_slice(), generation],
+            |row| row.get(0),
+        )
+        .map_err(|e| sql(tx, e))?;
+    if beside {
+        tx.execute(
+            "DELETE FROM refresh_tokens WHERE family_id = ?1 AND token_hash = ?2",
+            params![fid, r.after.as_slice()],
+        )
+        .map_err(|e| sql(tx, e))?;
+        return Ok(Undo::Undone);
     }
     tx.execute("DELETE FROM refresh_tokens WHERE family_id = ?1", [&fid])
         .map_err(|e| sql(tx, e))?;
     let b = &r.before;
     let g = i64::from(b.generation);
-    let prev = b.previous.map(|(h, _)| h);
-    insert_token(tx, &fid, &b.current, prev.as_ref(), None, g)?;
-    if let Some((hash, rotated_at)) = b.previous {
-        insert_token(tx, &fid, &hash, None, Some(rotated_at), g.saturating_sub(1))?;
+    match (r.retry, b.previous) {
+        (true, Some((presented, _))) => {
+            insert_token(tx, &fid, &presented, None, None, g.saturating_sub(1))?;
+        }
+        (true, None) => {
+            return Err(tampered(
+                "refresh_tokens",
+                &fid,
+                "a retry's rotation has no previous token to undo to",
+            ))
+        }
+        (false, _) => {
+            let prev = b.previous.map(|(h, _)| h);
+            insert_token(tx, &fid, &b.current, prev.as_ref(), None, g)?;
+            if let Some(s) = b.sibling {
+                insert_token(tx, &fid, &s, prev.as_ref(), None, g)?;
+            }
+            if let Some((hash, rotated_at)) = b.previous {
+                insert_token(tx, &fid, &hash, None, Some(rotated_at), g.saturating_sub(1))?;
+            }
+        }
     }
-    Ok(true)
+    Ok(Undo::Undone)
 }
 
 /// Whether credential row `row` still exists and belongs to `user`.

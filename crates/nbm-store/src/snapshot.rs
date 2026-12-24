@@ -62,23 +62,35 @@ pub fn write_snapshot(
 /// mostly holes, which a store never is.
 const DATA_ALLOWANCE: u64 = 4;
 
-/// The most extents [`data_bytes`] walks; the rest of a file past them counts as data.
+/// The most extents [`data_bytes`] walks before it counts the rest of a file as [`Rest`] says.
 const MAX_EXTENTS: usize = 4_096;
+
+/// How [`data_bytes`] counts the rest of a file past [`MAX_EXTENTS`] extents: the caller
+/// chooses the direction its bound may be wrong in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rest {
+    /// As data, so the measure is never less than the file holds: for a bound that allows.
+    Data,
+    /// As no data, so the measure is never more than the file holds: for a bound that
+    /// refuses.
+    NoData,
+}
 
 /// The bytes of the file at `path` that are not holes, measured with `SEEK_DATA` and
 /// `SEEK_HOLE`, so a filesystem that compresses what it stores, or counts its allocation
 /// late, measures a store by what it holds. A filesystem that stores an all-zero block as a
 /// hole counts that block as none. `0` for a file that doesn't exist. After
-/// [`MAX_EXTENTS`] extents the rest of the file counts as data, so the walk stays short.
+/// [`MAX_EXTENTS`] extents the rest of the file counts as `rest` says, so the walk stays
+/// short.
 ///
 /// # Errors
 /// `Io` when the file can't be opened or measured, `Tampered` when it is not a regular file
 /// (it is neither read nor seeked).
-pub fn data_bytes(path: &Path) -> Result<u64, StoreError> {
-    data_bytes_within(path, MAX_EXTENTS)
+pub fn data_bytes(path: &Path, rest: Rest) -> Result<u64, StoreError> {
+    data_bytes_within(path, MAX_EXTENTS, rest)
 }
 
-fn data_bytes_within(path: &Path, max_extents: usize) -> Result<u64, StoreError> {
+fn data_bytes_within(path: &Path, max_extents: usize, rest: Rest) -> Result<u64, StoreError> {
     use rustix::fs::{FileType, Mode, OFlags, SeekFrom};
     let fd = match rustix::fs::open(
         path,
@@ -117,7 +129,10 @@ fn data_bytes_within(path: &Path, max_extents: usize) -> Result<u64, StoreError>
         }
         at = end;
     }
-    Ok(data.saturating_add(len.saturating_sub(at)))
+    Ok(match rest {
+        Rest::Data => data.saturating_add(len.saturating_sub(at)),
+        Rest::NoData => data,
+    })
 }
 
 /// The bytes a file can really hold: its length, but no more than `DATA_ALLOWANCE` times the
@@ -128,7 +143,7 @@ fn held_bytes(path: &Path) -> Result<u64, StoreError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(StoreError::io(path, e)),
     };
-    Ok(len.min(data_bytes(path)?.saturating_mul(DATA_ALLOWANCE)))
+    Ok(len.min(data_bytes(path, Rest::Data)?.saturating_mul(DATA_ALLOWANCE)))
 }
 
 /// The most pages the store's main file and `-wal` together can hold, counted from the data

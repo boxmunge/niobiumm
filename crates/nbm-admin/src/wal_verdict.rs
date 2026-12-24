@@ -151,7 +151,9 @@ fn refuse_oversized_wal(store: &Path) -> Result<(), StoreError> {
     let Ok(wal) = std::fs::symlink_metadata(wal_of(store)) else {
         return Ok(());
     };
-    let main = nbm_store::snapshot::data_bytes(store).unwrap_or(0);
+    // Measured so a main file of many holes reads as no more than it holds.
+    let main =
+        nbm_store::snapshot::data_bytes(store, nbm_store::snapshot::Rest::NoData).unwrap_or(0);
     let most = WAL_CEILING.max(main.saturating_mul(2));
     if wal.len() > most {
         return Err(unsettled(
@@ -349,5 +351,35 @@ mod tests {
             found.is_empty(),
             "open the store with open_checked: {found:?}"
         );
+    }
+
+    /// A main file of many small data runs, extended with a hole, measures as the data it holds,
+    /// so the `-wal` beside it is held to the fixed bound.
+    #[test]
+    fn a_main_file_extended_with_a_hole_does_not_lift_the_wal_bound() {
+        use std::os::unix::fs::FileExt;
+        let d = tempfile::tempdir().unwrap();
+        let probe = d.path().join("probe");
+        let f = std::fs::File::create(&probe).unwrap();
+        f.write_all_at(&[7u8; 4096], 0).unwrap();
+        f.set_len(8 << 20).unwrap();
+        let rest = nbm_store::snapshot::Rest::Data;
+        if nbm_store::snapshot::data_bytes(&probe, rest).unwrap() >= 8 << 20 {
+            // This filesystem reports no holes: there is nothing to measure past.
+            return;
+        }
+        // More data runs than the measure walks, 1 MiB apart so every filesystem with holes
+        // keeps them apart, then a long hole; and a `-wal` past twice the data they hold.
+        let store = d.path().join("s.sqlite");
+        let f = std::fs::File::create(&store).unwrap();
+        for i in 0..8_200u64 {
+            f.write_all_at(&[7u8; 4096], i << 20).unwrap();
+        }
+        f.set_len(32 << 30).unwrap();
+        std::fs::File::create(super::wal_of(&store))
+            .unwrap()
+            .set_len(4 << 30)
+            .unwrap();
+        assert!(super::refuse_oversized_wal(&store).is_err());
     }
 }

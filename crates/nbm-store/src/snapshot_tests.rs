@@ -6,8 +6,8 @@ fn written_bytes_count_as_data() {
     let d = tempfile::tempdir().unwrap();
     let dense = d.path().join("dense");
     fs::write(&dense, vec![7u8; 64 * 1024]).unwrap();
-    assert_eq!(data_bytes(&dense).unwrap(), 64 * 1024);
-    assert_eq!(data_bytes(&d.path().join("absent")).unwrap(), 0);
+    assert_eq!(data_bytes(&dense, Rest::Data).unwrap(), 64 * 1024);
+    assert_eq!(data_bytes(&d.path().join("absent"), Rest::Data).unwrap(), 0);
 }
 
 /// Runs `f` on its own thread and gives up on it after a few seconds.
@@ -28,7 +28,7 @@ fn a_fifo_is_refused_without_being_read() {
         .success());
     let measured = within_seconds({
         let fifo = fifo.clone();
-        move || data_bytes(&fifo)
+        move || data_bytes(&fifo, Rest::Data)
     });
     assert!(matches!(measured, Err(StoreError::Tampered(_))));
     let held = within_seconds(move || held_bytes(&fifo));
@@ -48,13 +48,17 @@ fn the_rest_of_a_file_past_the_extent_limit_counts_as_data() {
         f.write_all_at(&[7u8; 4096], i << 20).unwrap();
     }
     let len = (3u64 << 20) + 4096;
-    let all = data_bytes_within(&path, usize::MAX).unwrap();
-    let capped = data_bytes_within(&path, 2).unwrap();
+    let all = data_bytes_within(&path, usize::MAX, Rest::Data).unwrap();
+    let capped = data_bytes_within(&path, 2, Rest::Data).unwrap();
+    let low = data_bytes_within(&path, 2, Rest::NoData).unwrap();
     assert!(capped >= all);
+    assert!(low <= all);
     if all < len {
-        // Holes are reported: after two extents the rest, from the second one's end on, is data.
+        // Holes are reported: after two extents the rest, from the second one's end on, is
+        // data, or none.
         assert!(capped > all, "{capped} vs {all}");
         assert!(capped <= len);
+        assert_eq!(low, 2 * 4096);
     }
 }
 
@@ -68,7 +72,7 @@ fn holes_count_as_no_data() {
     f.write_all(&[7u8; 4096]).unwrap();
     f.set_len(8 << 20).unwrap();
     drop(f);
-    assert!(data_bytes(&sparse).unwrap() < 1 << 20);
+    assert!(data_bytes(&sparse, Rest::Data).unwrap() < 1 << 20);
 }
 
 /// A store on a filesystem that compresses its files takes far less disk space than its

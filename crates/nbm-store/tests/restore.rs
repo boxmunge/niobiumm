@@ -337,7 +337,9 @@ fn integrity_check_passes_clean_store() {
 fn integrity_check_out_of_time_is_too_slow_not_damage() {
     let (_d, path) = fresh();
     let mut s = admin(&path);
-    for i in 0..200 {
+    // Large enough that the check takes several milliseconds on any machine: the limit is
+    // counted in whole milliseconds, so a store checked within one would finish in time.
+    for i in 0..3000 {
         let id = format!("01jf20000000000000000{i:05}");
         sql(&mut s, &member_sql(&id, &"n".repeat(900), false, 1, 1));
     }

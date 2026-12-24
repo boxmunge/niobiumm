@@ -188,10 +188,10 @@ pub fn run(
             user_id: Some(user),
         }))
     };
-    let passkey = match p.webauthn.finish_passkey_registration(&p.credential, &reg) {
-        Ok(k) => k,
-        Err(e) => return fail(FailReason::Verify(rp::registration_failure(&e))),
-    };
+    let passkey = or_return!(
+        p.webauthn.finish_passkey_registration(&p.credential, &reg),
+        |e| fail(FailReason::Verify(rp::registration_failure(&e)))
+    );
     let now = p.origin.at;
     let Some(invite) = consume(tx, &p.redeems, &invite_id, &user, now)? else {
         return fail(FailReason::InviteGone);

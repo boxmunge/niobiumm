@@ -7,6 +7,20 @@ compile_error!("test-hooks is for debug builds only");
 #[cfg(all(feature = "containment-demo", not(debug_assertions)))]
 compile_error!("containment-demo is for debug builds only");
 
+/// The `Ok` value of a `Result`, or else returns its error (or what `$f` makes of it).
+macro_rules! or_return {
+    ($e:expr) => {
+        or_return!($e, |r| r)
+    };
+    ($e:expr, $f:expr) => {
+        match $e {
+            Ok(v) => v,
+            #[allow(clippy::redundant_closure_call)]
+            Err(e) => return ($f)(e),
+        }
+    };
+}
+
 mod health;
 
 pub mod account;

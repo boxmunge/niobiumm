@@ -20,10 +20,10 @@ fn is_plain_text(resp: &Response) -> bool {
 /// so the page wears the realm's look.
 pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let (mut parts, body) = req.into_parts();
-    let ctx = match PageCtx::from_request_parts(&mut parts, &state).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    let ctx = or_return!(
+        PageCtx::from_request_parts(&mut parts, &state).await,
+        |resp| resp
+    );
     let request_id = parts.extensions.get::<RequestId>().map(|id| id.0);
     let resp = next.run(Request::from_parts(parts, body)).await;
     let status = resp.status();

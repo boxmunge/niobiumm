@@ -85,14 +85,12 @@ async fn authorize(
     let query = query.unwrap_or_default();
     #[cfg(feature = "test-hooks")]
     let query = state.conformance().with_challenge(&query);
-    let req = match params::parse(&query, &realm.config) {
-        Ok(r) => r,
-        Err(r) => return refuse(&realm, &ctx, r),
-    };
-    let live = match session::current(&realm, &headers).await {
-        Ok(s) => s,
-        Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
-    };
+    let req = or_return!(params::parse(&query, &realm.config), |r| refuse(
+        &realm, &ctx, r
+    ));
+    let live = or_return!(session::current(&realm, &headers).await, |e| unavailable(
+        &realm, &ctx, ROUTE, &e
+    ));
     let fresh = needs_fresh(&req, live.as_ref(), now);
     if req.prompt == Prompt::None && live.is_none() {
         // A session cookie held by a disabled member (a crash window) is `access_denied`.

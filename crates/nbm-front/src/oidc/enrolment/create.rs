@@ -127,10 +127,8 @@ async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let (e, bound) = match opened(&state, &realm, &ip, &rid, &headers, &body, START_ROUTE).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (e, bound) =
+        or_return!(opened(&state, &realm, &ip, &rid, &headers, &body, START_ROUTE).await);
     let reg = Registration {
         invite_id: e.invite_id,
         name_hint: e.name_hint,
@@ -191,20 +189,18 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
     let pre = cookie::pre_value(&headers);
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let name = match invite::checked(&req.display_name, &req.credential) {
-        Ok(n) => n,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
+    let name = or_return!(invite::checked(&req.display_name, &req.credential));
     let bound = cookie::hash(pre);
     let route = FINISH_ROUTE;
     let found = claimable(
@@ -217,10 +213,7 @@ async fn finish(
         route,
     )
     .await;
-    let (p, e, grantable) = match found {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (p, e, grantable) = or_return!(found);
     let asked = Asked {
         redeems: Redeems::Enrolment {
             invite: e.invite_id,
@@ -231,10 +224,7 @@ async fn finish(
         name,
         route: FINISH_ROUTE,
     };
-    let plan = match redeem::plan(&realm, &headers, &rid, &ip, asked).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let plan = or_return!(redeem::plan(&realm, &headers, &rid, &ip, asked).await);
     let (cookie_value, absolute) = (plan.fresh.cookie.clone(), plan.fresh.absolute);
     let done = engine::finish(
         &realm,

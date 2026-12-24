@@ -75,10 +75,9 @@ async fn resume(
         let page = respond(&Page::AuthorizeBroken(broken), &ctx, &realm.logger);
         return clearing(&realm, page);
     }
-    let live = match session::current(&realm, &headers).await {
-        Ok(s) => s,
-        Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
-    };
+    let live = or_return!(session::current(&realm, &headers).await, |e| unavailable(
+        &realm, &ctx, ROUTE, &e
+    ));
     let Some(s) = live else {
         return match session::held_by_inactive(&realm, &headers).await {
             Ok(true) => denied(&realm, &ctx, &p),

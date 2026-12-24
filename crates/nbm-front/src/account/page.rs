@@ -92,14 +92,10 @@ pub(super) async fn page(
             Ok((credentials::list(tx, &user)?, admin))
         })
         .await;
-    let (passkeys, realm_admin) = match read {
-        Ok(p) => p,
-        Err(e) => return unavailable(&realm, &e, &page_ctx),
-    };
-    let tokens = match issue_tokens(&state, &realm, &ctx.cookie) {
-        Ok(t) => t,
-        Err(e) => return unavailable(&realm, &e, &page_ctx),
-    };
+    let (passkeys, realm_admin) = or_return!(read, |e| unavailable(&realm, &e, &page_ctx));
+    let tokens = or_return!(issue_tokens(&state, &realm, &ctx.cookie), |e| unavailable(
+        &realm, &e, &page_ctx
+    ));
     let view = AccountView {
         tokens,
         passkeys: passkeys.iter().map(passkey_view).collect(),

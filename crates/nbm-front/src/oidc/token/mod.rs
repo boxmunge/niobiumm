@@ -296,10 +296,10 @@ async fn token(
     Extension(ticket): Extension<ShareTicket>,
     req: Request,
 ) -> Response {
-    let (form, p) = match throttled_form(&state, &realm, &ip, &ticket, req).await {
-        Ok(v) => v,
-        Err(resp) => return resp,
-    };
+    let (form, p) = or_return!(
+        throttled_form(&state, &realm, &ip, &ticket, req).await,
+        |resp| resp
+    );
     let grant_type = form.get("grant_type");
     match grant_type {
         // Consumes the code before it checks the secret (spec §7).

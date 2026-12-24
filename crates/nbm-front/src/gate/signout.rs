@@ -65,10 +65,7 @@ pub async fn get(
     nonce: CspNonce,
     rid: RequestId,
 ) -> Response {
-    let realm = match serving(&ctx, &nonce) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
+    let realm = or_return!(serving(&ctx, &nonce), |resp| resp);
     let so = Signout {
         state: &state,
         realm,
@@ -92,10 +89,7 @@ pub async fn post(
     rid: RequestId,
     body: Bytes,
 ) -> Response {
-    let realm = match serving(&ctx, &nonce) {
-        Ok(r) => r,
-        Err(resp) => return resp,
-    };
+    let realm = or_return!(serving(&ctx, &nonce), |resp| resp);
     let so = Signout {
         state: &state,
         realm,

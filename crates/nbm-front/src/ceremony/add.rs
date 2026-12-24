@@ -61,10 +61,7 @@ async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: StartReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: StartReq = or_return!(api::parse(&body.0));
     let bound = match bound::guard_start(
         &state,
         &realm,
@@ -89,17 +86,11 @@ async fn start(
         return api::throttled(retry_after);
     }
     let fail = |e: NbmError| engine::unavailable(&realm, START_ROUTE, &rid, &e);
-    let held = match realm.store.read(move |tx| load(tx, &user)).await {
-        Ok(h) => h,
-        Err(e) => return fail(e),
-    };
+    let held = or_return!(realm.store.read(move |tx| load(tx, &user)).await, fail);
     let (Some(handle), Some(name), exclude) = held else {
         return fail(rp::internal("a signed-in member has no record".into()));
     };
-    let webauthn = match rp::webauthn_for(&realm.config.realm) {
-        Ok(w) => w,
-        Err(e) => return fail(e),
-    };
+    let webauthn = or_return!(rp::webauthn_for(&realm.config.realm), fail);
     let (mut ccr, reg) = match webauthn.start_passkey_registration(
         Uuid::from_bytes(handle),
         &name,
@@ -169,10 +160,10 @@ fn run(tx: &Transaction, row: TakenRow, p: Plan) -> Result<Result<Done<()>, Fail
     if let Some(reason) = bound::still_signed_in(tx, &p.session, p.epoch, p.now, &user)? {
         return fail(reason);
     }
-    let passkey = match p.webauthn.finish_passkey_registration(&p.credential, &reg) {
-        Ok(k) => k,
-        Err(e) => return fail(FailReason::Verify(rp::registration_failure(&e))),
-    };
+    let passkey = or_return!(
+        p.webauthn.finish_passkey_registration(&p.credential, &reg),
+        |e| fail(FailReason::Verify(rp::registration_failure(&e)))
+    );
     let (backup_eligible, backup_state) = backup_flags(&passkey)?;
     let before = members::user_facts(tx, &user)?
         .ok_or_else(|| tampered("a signed-in member has no record"))?
@@ -218,10 +209,7 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let session = match bound::guard_finish(
         &state,
         &realm,
@@ -243,10 +231,9 @@ async fn finish(
     if resident == Some(false) {
         return ApiError::of(PageCode::PasskeyNotResident).into_response(StatusCode::BAD_REQUEST);
     }
-    let webauthn = match rp::webauthn_for(&realm.config.realm) {
-        Ok(w) => w,
-        Err(e) => return engine::unavailable(&realm, FINISH_ROUTE, &rid, &e),
-    };
+    let webauthn = or_return!(rp::webauthn_for(&realm.config.realm), |e| {
+        engine::unavailable(&realm, FINISH_ROUTE, &rid, &e)
+    });
     let origin = engine::Origin::new(&realm, &ip, &rid);
     let plan = Plan {
         webauthn,

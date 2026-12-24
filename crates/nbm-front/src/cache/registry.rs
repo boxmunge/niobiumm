@@ -90,21 +90,12 @@ impl RegistryCache {
             Ok(None) => {}
             Err(e) => return err(&e, &file),
         }
-        let dir_stamp = match stamp(&dir) {
-            Ok(d) => d,
-            Err(e) => return err(&e, &dir),
-        };
+        let dir_stamp = or_return!(stamp(&dir), |e| err(&e, &dir));
         let mut files = Vec::new();
         if dir_stamp.is_some() {
-            let rd = match std::fs::read_dir(&dir) {
-                Ok(rd) => rd,
-                Err(e) => return err(&e, &dir),
-            };
+            let rd = or_return!(std::fs::read_dir(&dir), |e| err(&e, &dir));
             for item in rd {
-                let item = match item {
-                    Ok(i) => i,
-                    Err(e) => return err(&e, &dir),
-                };
+                let item = or_return!(item, |e| err(&e, &dir));
                 let name = item.file_name().to_string_lossy().into_owned();
                 if rlm_stem(&name).is_some() {
                     match stamp(&item.path()) {

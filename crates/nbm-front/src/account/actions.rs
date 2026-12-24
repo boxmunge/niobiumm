@@ -138,10 +138,7 @@ pub(super) async fn rename(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: RenameReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: RenameReq = or_return!(api::parse(&body.0));
     if let Err(r) = guard(&state, &realm, &headers, &ctx, &req.form_token) {
         return r;
     }
@@ -201,10 +198,7 @@ pub(super) async fn remove(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: RemoveReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: RemoveReq = or_return!(api::parse(&body.0));
     if let Err(r) = guard(&state, &realm, &headers, &ctx, &req.form_token) {
         return r;
     }
@@ -279,10 +273,7 @@ pub(super) async fn sign_out(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: TokenReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: TokenReq = or_return!(api::parse(&body.0));
     if let Err(r) = guard(&state, &realm, &headers, &ctx, &req.form_token) {
         return r;
     }
@@ -309,10 +300,7 @@ pub(super) async fn sign_out_everywhere(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: TokenReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: TokenReq = or_return!(api::parse(&body.0));
     if let Err(r) = guard(&state, &realm, &headers, &ctx, &req.form_token) {
         return r;
     }

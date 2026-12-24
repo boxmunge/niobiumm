@@ -221,14 +221,18 @@ pub async fn layer(State(state): State<AppState>, req: Request, next: Next) -> R
     let Some(raw) = raw else {
         return wiring_bug(&state, &parts, "the original realm path");
     };
-    let (slug, entry) = match locate(&state, &parts, &raw) {
-        Ok(v) => v,
-        Err(r) => return refuse(&state, for_caller(r, &parts), &nonce, None),
-    };
-    let ctx = match admit(&state, &parts, &slug, entry).await {
-        Ok(c) => c,
-        Err(r) => return refuse(&state, for_caller(r, &parts), &nonce, Some(slug)),
-    };
+    let (slug, entry) = or_return!(locate(&state, &parts, &raw), |r| refuse(
+        &state,
+        for_caller(r, &parts),
+        &nonce,
+        None
+    ));
+    let ctx = or_return!(admit(&state, &parts, &slug, entry).await, |r| refuse(
+        &state,
+        for_caller(r, &parts),
+        &nonce,
+        Some(slug)
+    ));
     parts.extensions.insert(ctx);
     let mut resp = next.run(Request::from_parts(parts, body)).await;
     resp.extensions_mut().insert(LogRealm(slug));

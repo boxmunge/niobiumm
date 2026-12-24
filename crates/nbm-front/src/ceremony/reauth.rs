@@ -46,10 +46,7 @@ async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: StartReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: StartReq = or_return!(api::parse(&body.0));
     let bound = match bound::guard_start(
         &state,
         &realm,
@@ -71,10 +68,7 @@ async fn start(
         Ok(ids) => ids,
         Err(e) => return fail(e),
     };
-    let webauthn = match rp::webauthn_for(&realm.config.realm) {
-        Ok(w) => w,
-        Err(e) => return fail(e),
-    };
+    let webauthn = or_return!(rp::webauthn_for(&realm.config.realm), fail);
     let (mut rcr, auth) = match webauthn.start_discoverable_authentication() {
         Ok(v) => v,
         Err(e) => {
@@ -216,10 +210,7 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let session = match bound::guard_finish(
         &state,
         &realm,
@@ -230,10 +221,9 @@ async fn finish(
         Ok(h) => h,
         Err(r) => return r,
     };
-    let webauthn = match rp::webauthn_for(&realm.config.realm) {
-        Ok(w) => w,
-        Err(e) => return engine::unavailable(&realm, FINISH_ROUTE, &rid, &e),
-    };
+    let webauthn = or_return!(rp::webauthn_for(&realm.config.realm), |e| {
+        engine::unavailable(&realm, FINISH_ROUTE, &rid, &e)
+    });
     let plan = Plan {
         webauthn,
         credential: req.credential,

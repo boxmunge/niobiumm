@@ -67,10 +67,7 @@ async fn page(
     ctx: PageCtx,
     headers: HeaderMap,
 ) -> Response {
-    let (b, app) = match pending(&state, &realm, &ctx, &headers, ROUTE) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (b, app) = or_return!(pending(&state, &realm, &ctx, &headers, ROUTE));
     let p = &b.pending;
     let e = match live(&realm, p.client, b.enrolment).await {
         Ok(Some(e)) => e,
@@ -91,10 +88,9 @@ async fn page(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let member = match signed_in(&state, &realm, &headers).await {
-        Ok(m) => m,
-        Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
-    };
+    let member = or_return!(signed_in(&state, &realm, &headers).await, |e| unavailable(
+        &realm, &ctx, ROUTE, &e
+    ));
     let view = EnrolmentView {
         ceremony: CeremonyView {
             start_token: entry.start.clone(),
@@ -161,10 +157,7 @@ async fn cancel(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let (b, _) = match pending(&state, &realm, &ctx, &headers, CANCEL_ROUTE) {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (b, _) = or_return!(pending(&state, &realm, &ctx, &headers, CANCEL_ROUTE));
     let same_txn = posted_txn(&body).is_some_and(|t| t == b.open.id);
     if !cookies::origin_matches(&headers, &realm.host) || !same_txn {
         return respond(&Page::Error(StatusCode::FORBIDDEN), &ctx, &realm.logger);

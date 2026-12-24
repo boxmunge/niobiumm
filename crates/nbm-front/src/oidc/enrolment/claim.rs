@@ -128,16 +128,17 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
     let pre = cookie::pre_value(&headers);
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
     let bound = cookie::hash(pre);
     let route = FINISH_ROUTE;
     let found = claimable(
@@ -150,10 +151,7 @@ async fn finish(
         route,
     )
     .await;
-    let (p, e, grantable) = match found {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    let (p, e, grantable) = or_return!(found);
     let claim = Claim {
         invite: e.invite_id,
         client: p.client,
@@ -209,10 +207,7 @@ async fn onward(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: ContinueReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: ContinueReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::Enrolment;
     let token = &req.form_token;
     if let Err(r) = api::guard(state.mac(), &realm, &headers, form, Some(&s.cookie), token) {

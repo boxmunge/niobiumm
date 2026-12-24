@@ -199,10 +199,7 @@ impl Ask<'_> {
                         return self.page(&BROKEN);
                     }
                     client = Some(h.aud);
-                    let live = match self.current().await {
-                        Ok(l) => l,
-                        Err(r) => return r,
-                    };
+                    let live = or_return!(self.current().await);
                     if let Some(s) = live.filter(|s| s.public_sid == h.sid) {
                         return self.finish(Some(s), client, &p).await;
                     }
@@ -235,10 +232,7 @@ impl Ask<'_> {
         let Ok(p) = parse(pairs) else {
             return self.page(&BROKEN);
         };
-        let live = match self.current().await {
-            Ok(l) => l,
-            Err(r) => return r,
-        };
+        let live = or_return!(self.current().await);
         let client = p.client_id;
         let realm = self.realm;
         let name = cookie::session_name(&realm.slug);

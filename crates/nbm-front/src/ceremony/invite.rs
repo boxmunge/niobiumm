@@ -147,16 +147,17 @@ async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: StartReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: StartReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyStart;
     let pre = cookie::pre_value(&headers);
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
     let (ip_key, browser_key) = (RateKey::Ip(ip.rate_key()), BrowserKey(cookie::hash(pre)));
     let levels = Levels {
         ip: (FailureBucket::InviteInvalidIp, &ip_key),
@@ -300,30 +301,25 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
     let pre = cookie::pre_value(&headers);
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
-    let name = match checked(&req.display_name, &req.credential) {
-        Ok(n) => n,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
+    let name = or_return!(checked(&req.display_name, &req.credential));
     let asked = redeem::Asked {
         redeems: redeem::Redeems::Invite,
         credential: req.credential,
         name,
         route: FINISH_ROUTE,
     };
-    let plan = match redeem::plan(&realm, &headers, &rid, &ip, asked).await {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let plan = or_return!(redeem::plan(&realm, &headers, &rid, &ip, asked).await);
     let (cookie_value, absolute) = (plan.fresh.cookie.clone(), plan.fresh.absolute);
     let bound = cookie::hash(pre);
     let done = engine::finish(

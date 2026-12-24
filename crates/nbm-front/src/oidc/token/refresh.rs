@@ -188,10 +188,7 @@ async fn rotate_and_sign(
         staged_write_with(realm, move |tx| decide(tx, &ask)),
     )
     .await?;
-    let g = match rotated {
-        Ok(g) => g,
-        Err(r) => return Ok(Err(r)),
-    };
+    let g = or_return!(rotated, |r| Ok(Err(r)));
     let iss = &realm.config.realm.issuer;
     let id = claims::id_token(
         iss,

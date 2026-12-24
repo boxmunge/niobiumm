@@ -113,10 +113,7 @@ pub(super) async fn invite(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: InviteReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: InviteReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     let name_hint = match req
         .name_hint
         .map(|h| text_rule(&h, 1, NAME_HINT_MAX, "/name_hint"))
@@ -137,10 +134,12 @@ pub(super) async fn invite(
     // token.
     let minted =
         InviteToken::generate().and_then(|(token, hash)| Ok((token, hash, new_invite_id()?)));
-    let (token, token_hash, invite_id) = match minted {
-        Ok(m) => m,
-        Err(e) => return write::unavailable(&realm, INVITE_ROUTE, &rid, &e),
-    };
+    let (token, token_hash, invite_id) = or_return!(minted, |e| write::unavailable(
+        &realm,
+        INVITE_ROUTE,
+        &rid,
+        &e
+    ));
     let url = token.url(&realm.config.realm.issuer);
     let realm_admin = req.realm_admin;
     let target = realm.realm_id.to_string();
@@ -211,10 +210,7 @@ pub(super) async fn revoke(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: RevokeReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: RevokeReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     let id = req.invite_id;
     let done = write::run(
         &state,

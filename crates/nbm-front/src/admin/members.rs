@@ -179,14 +179,10 @@ pub(super) async fn roles(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: RolesReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
-    let (wanted, assignable) = match wanted_roles(&realm, req.roles) {
-        Ok(w) => w,
-        Err(d) => return write::refusal(&realm, d),
-    };
+    let req: RolesReq = or_return!(accept(&state, &realm, &session, &headers, &body));
+    let (wanted, assignable) = or_return!(wanted_roles(&realm, req.roles), |d| write::refusal(
+        &realm, d
+    ));
     let user = req.user_id;
     let done = write::run(
         &state,
@@ -196,10 +192,10 @@ pub(super) async fn roles(
         &ip,
         ROLES_ROUTE,
         move |tx, _, now| {
-            let change = match member_admin::set_roles(tx, &user, &wanted, &assignable, now)? {
-                Ok(c) => c,
-                Err(r) => return refused(tx, &user, r),
-            };
+            let change = or_return!(
+                member_admin::set_roles(tx, &user, &wanted, &assignable, now)?,
+                |r| refused(tx, &user, r)
+            );
             let added = change.added.iter().map(|role| FrontEvent::RoleAssigned {
                 user_id: user,
                 role: role.clone(),
@@ -243,10 +239,7 @@ pub(super) async fn admin_flag(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: AdminReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: AdminReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     let (user, on) = (req.user_id, req.realm_admin);
     let done = write::run(
         &state,
@@ -256,10 +249,9 @@ pub(super) async fn admin_flag(
         &ip,
         ADMIN_ROUTE,
         move |tx, actor, now| {
-            let changed = match member_admin::set_realm_admin(tx, &user, on, now)? {
-                Ok(c) => c,
-                Err(r) => return refused(tx, &user, r),
-            };
+            let changed = or_return!(member_admin::set_realm_admin(tx, &user, on, now)?, |r| {
+                refused(tx, &user, r)
+            });
             // Revoking your own flag leaves you a member: your account page, not this one.
             let self_revoked = !on && actor.user_id == user;
             if !changed {
@@ -302,10 +294,9 @@ fn disable(
     user: UserId,
     now: i64,
 ) -> Result<Outcome<()>, StoreError> {
-    let done = match member_admin::disable(tx, &user, now)? {
-        Ok(d) => d,
-        Err(r) => return refused(tx, &user, r),
-    };
+    let done = or_return!(member_admin::disable(tx, &user, now)?, |r| refused(
+        tx, &user, r
+    ));
     let ended = &done.ended;
     let mut events = Vec::new();
     let details = json!({
@@ -355,10 +346,7 @@ pub(super) async fn member_state(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: StateReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: StateReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     let (user, wanted) = (req.user_id, req.state);
     let done = write::run(
         &state,
@@ -390,10 +378,7 @@ pub(super) async fn sign_out_everywhere(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: MemberReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: MemberReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     let user = req.user_id;
     let done = write::run(
         &state,

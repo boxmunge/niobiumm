@@ -282,10 +282,9 @@ pub(super) async fn page(
     let Some(window) = Window::parse(query.as_deref()) else {
         return respond(&Page::Error(StatusCode::BAD_REQUEST), &ctx, &realm.logger);
     };
-    let loaded = match load(&realm, session.user_id, window.clone()).await {
-        Ok(l) => l,
-        Err(e) => return unavailable(&realm, ROUTE, &e, &ctx),
-    };
+    let loaded = or_return!(load(&realm, session.user_id, window.clone()).await, |e| {
+        unavailable(&realm, ROUTE, &e, &ctx)
+    });
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
     }
@@ -342,10 +341,9 @@ pub(super) async fn member_page(
     let not_found = || respond(&Page::Error(StatusCode::NOT_FOUND), &ctx, &realm.logger);
     // A user id that does not parse names nobody; the admin check still comes first.
     let user = UserId::parse(&user_id).ok();
-    let loaded = match load_member(&realm, session.user_id, user).await {
-        Ok(l) => l,
-        Err(e) => return unavailable(&realm, ROUTE, &e, &ctx),
-    };
+    let loaded = or_return!(load_member(&realm, session.user_id, user).await, |e| {
+        unavailable(&realm, ROUTE, &e, &ctx)
+    });
     if !loaded.is_admin {
         return not_admin(&realm, &ctx);
     }
@@ -355,10 +353,9 @@ pub(super) async fn member_page(
     let (Some(user), Some(member)) = (user, loaded.members.into_iter().next()) else {
         return not_found();
     };
-    let tokens = match issue_tokens(&state, &realm, &session.cookie) {
-        Ok(t) => t,
-        Err(e) => return unavailable(&realm, ROUTE, &e, &ctx),
-    };
+    let tokens = or_return!(issue_tokens(&state, &realm, &session.cookie), |e| {
+        unavailable(&realm, ROUTE, &e, &ctx)
+    });
     let view = AdminMemberView {
         tokens,
         member,

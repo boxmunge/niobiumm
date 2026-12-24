@@ -75,10 +75,7 @@ pub(super) fn confirm(
         let (purpose, now) = (FormPurpose::EndSession, realm.clock.now());
         FormToken::issue(state.mac(), purpose, &realm.realm_id, b, now)
     });
-    let form_token = match issued {
-        Ok(t) => t,
-        Err(e) => return unavailable(realm, &ctx, ROUTE, &e),
-    };
+    let form_token = or_return!(issued, |e| unavailable(realm, &ctx, ROUTE, &e));
     let ctx = match post_logout.as_ref().map(origin_of) {
         None => ctx,
         Some(Ok(o)) => ctx.with_form_action(o),

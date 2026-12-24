@@ -157,10 +157,7 @@ async fn middleware(State(places): State<Places>, req: Request, next: Next) -> R
     };
     // Read whole here, against the clock: a body sent slowly, or never finished, is dropped
     // with its connection's place rather than held for as long as the sender likes.
-    let bytes = match read_paced(body).await {
-        Ok(bytes) => bytes,
-        Err(status) => return refuse(status),
-    };
+    let bytes = or_return!(read_paced(body).await, refuse);
     // A back-channel request leaves its source's body share now its body is whole.
     let ticket = parts.extensions.get::<ShareTicket>().cloned();
     if let Some(ticket) = ticket {

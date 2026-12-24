@@ -151,10 +151,7 @@ fn recheck(
     ask: &Ask,
 ) -> Result<Result<Live, &'static str>, StoreError> {
     let c = &ask.claims;
-    let facts = match live(tx, c, ask.now, ask.epoch)? {
-        Ok(f) => f,
-        Err(why) => return Ok(Err(why)),
-    };
+    let facts = or_return!(live(tx, c, ask.now, ask.epoch)?, |why| Ok(Err(why)));
     let profile = c.scope.split(' ').any(|v| v == "profile");
     Ok(Ok(Live {
         name: profile.then_some(facts.display_name),
@@ -179,10 +176,7 @@ async fn userinfo(
     if let Decision::Throttled { retry_after } = decision {
         return throttled(retry_after);
     }
-    let token = match bearer_token(&headers) {
-        Ok(t) => t,
-        Err(why) => return refused(&realm, why),
-    };
+    let token = or_return!(bearer_token(&headers), |why| refused(&realm, why));
     let claims = match bearer::verify_access(&realm, token, now, Expiry::Enforce) {
         Ok(c) => c,
         Err(bearer::Invalid(why)) => return refused(&realm, why),

@@ -159,10 +159,10 @@ fn in_tx<T>(
     f: impl FnOnce(&Transaction, &Actor, i64) -> Result<Outcome<T>, StoreError>,
 ) -> Result<(Outcome<T>, Vec<Staged>), StoreError> {
     let now = req.realm.clock.now();
-    let actor = match actor_in_tx(tx, &req.hash, now, req.realm.restore_epoch)? {
-        Ok(a) => a,
-        Err(d) => return Ok((Err(d), Vec::new())),
-    };
+    let actor = or_return!(
+        actor_in_tx(tx, &req.hash, now, req.realm.restore_epoch)?,
+        |d| Ok((Err(d), Vec::new()))
+    );
     // Admin writes a member op's intent while it holds the store's write lock and removes it
     // only once the commit or recovery has finished, so this check under our own lock is
     // race-free.

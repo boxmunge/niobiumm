@@ -71,10 +71,7 @@ async fn page(
             }
         }
     }
-    let entry = match Entry::open(&state, &realm, &headers, ROUTE, EVENT, &ctx) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
+    let entry = or_return!(Entry::open(&state, &realm, &headers, ROUTE, EVENT, &ctx));
     let view = CeremonyView {
         start_token: entry.start.clone(),
         finish_token: entry.finish.clone(),
@@ -133,16 +130,17 @@ async fn start(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: StartReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: StartReq = or_return!(api::parse(&body.0));
     let pre = cookie::pre_value(&headers);
     let form = FormPurpose::CeremonyStart;
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
     begin(
         &state,
         &realm,
@@ -168,10 +166,7 @@ pub(crate) async fn begin(
     invite: Option<InviteId>,
 ) -> Response {
     let fail = |e: NbmError| engine::unavailable(realm, route, rid, &e);
-    let webauthn = match rp::webauthn_for(&realm.config.realm) {
-        Ok(w) => w,
-        Err(e) => return fail(e),
-    };
+    let webauthn = or_return!(rp::webauthn_for(&realm.config.realm), fail);
     let (ccr, auth) = match webauthn.start_discoverable_authentication() {
         Ok(v) => v,
         Err(e) => return fail(rp::internal(format!("cannot start a sign-in: {e}"))),
@@ -346,16 +341,17 @@ async fn finish(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: FinishReq = match api::parse(&body.0) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
     let pre = cookie::pre_value(&headers);
-    let pre = match api::guard(state.mac(), &realm, &headers, form, pre, &req.form_token) {
-        Ok(p) => p,
-        Err(r) => return r,
-    };
+    let pre = or_return!(api::guard(
+        state.mac(),
+        &realm,
+        &headers,
+        form,
+        pre,
+        &req.form_token
+    ));
     let (plan, cookie_value, absolute) =
         match Plan::gather(&realm, &headers, &ip, &rid, req.credential).await {
             Ok(v) => v,

@@ -41,16 +41,15 @@ pub(super) async fn reinvite(
     headers: HeaderMap,
     body: JsonBody,
 ) -> Response {
-    let req: MemberReq = match accept(&state, &realm, &session, &headers, &body) {
-        Ok(r) => r,
-        Err(r) => return r,
-    };
+    let req: MemberReq = or_return!(accept(&state, &realm, &session, &headers, &body));
     // The URL is ready before the write, and its expiry text inside it, so nothing after the
     // commit can fail and lose the token.
-    let (url, token_hash, invite_id) = match mint(&realm) {
-        Ok(m) => m,
-        Err(e) => return write::unavailable(&realm, REINVITE_ROUTE, &rid, &e),
-    };
+    let (url, token_hash, invite_id) = or_return!(mint(&realm), |e| write::unavailable(
+        &realm,
+        REINVITE_ROUTE,
+        &rid,
+        &e
+    ));
     let user = req.user_id;
     let (witness_dir, realm_id) = (state.paths().witness_dir(), realm.realm_id);
     let done = write::run(
@@ -86,10 +85,10 @@ pub(super) async fn reinvite(
                 created_at: now,
                 expires_at,
             });
-            let done = match member_admin::reinvite(tx, &user, invite.as_ref(), now)? {
-                Ok(d) => d,
-                Err(r) => return refused(tx, &user, r),
-            };
+            let done = or_return!(
+                member_admin::reinvite(tx, &user, invite.as_ref(), now)?,
+                |r| refused(tx, &user, r)
+            );
             let ended = done.ended;
             // The one `user.reinvited` stands for every holding it ended, as the socket's
             // line does. While the journal is held, a reinvite that removed no passkey stages

@@ -80,10 +80,9 @@ impl Conformance {
             return None;
         }
         let live = live.filter(|s| s.user_id == user);
-        let (session, set) = match sign_in(realm, user, live).await {
-            Ok(v) => v,
-            Err(e) => return Some(unavailable(realm, ctx, ROUTE, &e)),
-        };
+        let (session, set) = or_return!(sign_in(realm, user, live).await, |e| Some(unavailable(
+            realm, ctx, ROUTE, &e
+        )));
         let p = Pending::new(req.clone(), false, None);
         let mut resp = match issue::code(realm, &session, &p, &session.amr, None).await {
             Ok(Ok(code)) => issue::success(realm, ctx, &p, &code),

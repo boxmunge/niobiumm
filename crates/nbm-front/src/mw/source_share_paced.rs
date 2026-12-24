@@ -65,19 +65,21 @@ pub(super) async fn count_answer(
 fn watch(left: Weak<Mutex<Left>>, log: Logger) {
     tokio::spawn(async move {
         loop {
-            let Some(due) = left.upgrade().and_then(|l| {
+            let Some(wait) = left.upgrade().and_then(|l| {
                 let g = lock(&l);
-                g.held.is_some().then_some(g.taken + WRITE_IDLE)
+                g.held
+                    .is_some()
+                    .then(|| WRITE_IDLE.saturating_sub(g.taken.elapsed()))
             }) else {
                 return;
             };
-            tokio::time::sleep_until(due).await;
+            tokio::time::sleep(wait).await;
             let Some(l) = left.upgrade() else { return };
             let mut g = lock(&l);
             if g.held.is_none() {
                 return;
             }
-            if g.taken + WRITE_IDLE > Instant::now() {
+            if g.taken.elapsed() < WRITE_IDLE {
                 continue;
             }
             g.stalled = true;

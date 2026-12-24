@@ -35,7 +35,8 @@
               "journal_space_low",
               "signer_audit_counts_only",
               "admin_starting",
-              "realm_start_up_failed"
+              "realm_start_up_failed",
+              "admin_run_dir_refused"
             ]
           },
           "message": {

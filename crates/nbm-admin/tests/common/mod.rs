@@ -9,6 +9,7 @@
 pub mod apply;
 pub mod crash;
 pub mod restore;
+pub mod run_dir;
 pub mod tick;
 pub mod views;
 

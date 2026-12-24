@@ -62,33 +62,50 @@ pub fn write_snapshot(
 /// mostly holes, which a store never is.
 const DATA_ALLOWANCE: u64 = 4;
 
+/// The most extents [`data_bytes`] walks; the rest of a file past them counts as data.
+const MAX_EXTENTS: usize = 4_096;
+
 /// The bytes of the file at `path` that are not holes, measured with `SEEK_DATA` and
 /// `SEEK_HOLE`, so a filesystem that compresses what it stores, or counts its allocation
 /// late, measures a store by what it holds. A filesystem that stores an all-zero block as a
-/// hole counts that block as none. `0` for a file that doesn't exist.
+/// hole counts that block as none. `0` for a file that doesn't exist. After
+/// [`MAX_EXTENTS`] extents the rest of the file counts as data, so the walk stays short.
 ///
 /// # Errors
-/// `Io` when the file can't be opened or measured.
+/// `Io` when the file can't be opened or measured, `Tampered` when it is not a regular file
+/// (it is neither read nor seeked).
 pub fn data_bytes(path: &Path) -> Result<u64, StoreError> {
-    use rustix::fs::{Mode, OFlags, SeekFrom};
+    data_bytes_within(path, MAX_EXTENTS)
+}
+
+fn data_bytes_within(path: &Path, max_extents: usize) -> Result<u64, StoreError> {
+    use rustix::fs::{FileType, Mode, OFlags, SeekFrom};
     let fd = match rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
         Err(rustix::io::Errno::NOENT) => return Ok(0),
         Err(e) => return Err(StoreError::io(path, e.into())),
     };
-    let len = rustix::fs::fstat(&fd)
-        .map_err(|e| StoreError::io(path, e.into()))
-        .map(|st| u64::try_from(st.st_size).unwrap_or(0))?;
+    let st = rustix::fs::fstat(&fd).map_err(|e| StoreError::io(path, e.into()))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(StoreError::Tampered(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let len = u64::try_from(st.st_size).unwrap_or(0);
     let (mut at, mut data) = (0u64, 0u64);
-    while at < len {
+    for _ in 0..max_extents {
+        if at >= len {
+            return Ok(data);
+        }
         let start = match rustix::fs::seek(&fd, SeekFrom::Data(at)) {
             Ok(s) => s,
             // No data past `at`: the rest is a hole.
-            Err(rustix::io::Errno::NXIO) => break,
+            Err(rustix::io::Errno::NXIO) => return Ok(data),
             Err(e) => return Err(StoreError::io(path, e.into())),
         };
         let end = rustix::fs::seek(&fd, SeekFrom::Hole(start))
@@ -96,11 +113,11 @@ pub fn data_bytes(path: &Path) -> Result<u64, StoreError> {
             .min(len);
         data = data.saturating_add(end.saturating_sub(start));
         if end <= at {
-            break;
+            return Ok(data);
         }
         at = end;
     }
-    Ok(data)
+    Ok(data.saturating_add(len.saturating_sub(at)))
 }
 
 /// The bytes a file can really hold: its length, but no more than `DATA_ALLOWANCE` times the

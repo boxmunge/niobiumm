@@ -8,16 +8,20 @@ use std::path::Path;
 const MAX_PAGE: usize = 65_536;
 
 /// `(realm_id, data_generation, restore_epoch)` from the one cell of page 2, or `None` when
-/// the page isn't a table leaf holding exactly one whole `meta` row.
+/// the page isn't a table leaf holding exactly one whole `meta` row, or `path` is not a
+/// regular file (nothing is read from it then).
 pub(crate) fn read(path: &Path) -> Option<(String, Vec<u8>, Option<i64>)> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .ok()?;
     let mut f = std::fs::File::from(fd);
+    if !f.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
     let mut header = [0u8; 100];
     f.read_exact(&mut header).ok()?;
     let size = match u16::from_be_bytes([*header.get(16)?, *header.get(17)?]) {
@@ -149,5 +153,19 @@ mod tests {
         crate::create_store(&path, &id, [7; 32]).unwrap();
         let (rid, gen, epoch) = read(&path).unwrap();
         assert_eq!((rid, gen, epoch), (id.to_string(), vec![7; 32], None));
+    }
+
+    #[test]
+    fn a_fifo_in_place_of_the_main_file_is_not_read() {
+        let d = tempfile::tempdir().unwrap();
+        let fifo = d.path().join("s.sqlite");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read(&fifo).is_none()).unwrap());
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
     }
 }

@@ -14,9 +14,9 @@ const LONG: Duration = Duration::from_secs(30);
 const U: &str = "01jf1000000000000000000001";
 
 /// Directories stand where admin writes its run-directory files before renaming them, so
-/// every rewrite of the note and of the set-aside file fails.
+/// every rewrite of the note, the set-aside file and the ends file fails.
 fn block_rewrites(env: &Env) {
-    for name in ["starting.new", "set-aside.new"] {
+    for name in ["starting.new", "set-aside.new", "ends.new"] {
         std::fs::create_dir_all(admin_dir(env).join(name)).unwrap();
     }
 }

@@ -5,17 +5,19 @@
 //! Nothing else works on the stores while it runs: the flusher, the tick and recovery's retry
 //! start once it is done, reports read no store until then, and other ops are refused. So
 //! when a start ends without a stop while the note names one realm's step, that step was the
-//! only work running. The first such end only carries over (the next start serves first and
-//! runs the step again); a second one in a row at the same step of the same realm sets that
-//! realm aside (`crate::set_aside`): admin does no work on it, front treats it as not ready,
-//! it reports `start_up_failed`, and its ops other than `realm.retry_start_up`,
-//! `restore.finalise` and `realm.tombstone` are refused. An end while no realm step runs is
-//! charged to no realm.
+//! only work running. Such ends are counted per realm in `crate::start_ends` (whichever of
+//! the realm's steps, whatever ended in between) until that realm's start-up work finishes;
+//! the second sets the realm aside (`crate::set_aside`): admin does no work on it, front
+//! treats it as not ready, it reports `start_up_failed`, and its ops other than
+//! `realm.retry_start_up`, `restore.finalise` and `realm.tombstone` are refused. Ends while
+//! no realm step runs are counted apart until the whole work finishes; the second sets aside
+//! every realm not already set aside.
 use crate::ctx::Ctx;
 use crate::paths::Paths;
 use crate::recover::RecoveryReport;
 use crate::server::io_fail;
-use crate::start_note::{self, Doing, Note, Strike};
+use crate::start_ends::{self, Ends};
+use crate::start_note::{self, Doing};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,17 +41,19 @@ pub struct Starting {
     failed: Mutex<Option<String>>,
     /// Realms set aside, with the start-up step that ended admin while it worked on each.
     aside: Mutex<crate::set_aside::Aside>,
-    /// What the start-up work last wrote to the note, whether a stop has taken it over, and
-    /// the strike this start carries.
+    /// What the start-up work last wrote to the note, and whether a stop has taken it over.
     note: Mutex<NoteState>,
+    /// The ends counted (`crate::start_ends`), and whether this start's own count is still
+    /// to be written (it is, as the work begins).
+    ends: Mutex<(Ends, bool)>,
+    /// Why a realm held aside may still read ready in the registry front reads, while so.
+    registry_stale: Mutex<Option<String>>,
 }
 
 #[derive(Debug, Default)]
 struct NoteState {
     doing: Option<Doing>,
     stopping: bool,
-    /// The realm step during which the last start ended, until it runs to its end once.
-    strike: Option<Strike>,
 }
 
 fn stopping_refusal() -> NbmError {
@@ -140,23 +144,46 @@ impl Starting {
         Ok(())
     }
 
-    /// Whether this start carries a strike on `key`.
-    fn struck(&self, key: &Strike) -> bool {
-        lock(&self.note).strike.as_ref() == Some(key)
+    /// Why a realm held aside may still read ready to front, while so.
+    #[must_use]
+    pub(crate) fn registry_stale(&self) -> Option<String> {
+        lock(&self.registry_stale).clone()
     }
 
-    /// Empties the note, unless a stop has taken it over. `finished` says the step the note
-    /// named ran to its end, which ends a strike on it once the note no longer names it.
-    fn note_blank(&self, paths: &Paths, finished: bool) {
+    pub(crate) fn set_registry_stale(&self, why: Option<String>) {
+        *lock(&self.registry_stale) = why;
+    }
+
+    /// The ends counted for `id`.
+    fn ends_of(&self, id: &RealmId) -> u32 {
+        lock(&self.ends).0.realms.get(id).copied().unwrap_or(0)
+    }
+
+    /// Writes the counts when they changed: this start's own count as the work begins, a
+    /// realm's line going when its work finishes, the file going when all of it is done. A
+    /// file that can't be written is logged; the work carries on.
+    fn save_ends(&self, paths: &Paths, change: impl FnOnce(&mut Ends) -> bool) {
+        let mut ends = lock(&self.ends);
+        let changed = change(&mut ends.0);
+        if changed || ends.1 {
+            match start_ends::save(paths, &ends.0) {
+                Ok(()) => ends.1 = false,
+                Err(e) => eprintln!(
+                    "admin: the ends file could not be written, so these counts are not kept: {}",
+                    e.message
+                ),
+            }
+        }
+    }
+
+    /// Empties the note, unless a stop has taken it over.
+    fn note_blank(&self, paths: &Paths) {
         let mut st = lock(&self.note);
         if st.stopping {
             return;
         }
         empty_note(paths);
-        let done = st.doing.take().map(|d| (d.step, d.id));
-        if finished && done.is_some() && done == st.strike {
-            st.strike = None;
-        }
+        st.doing = None;
     }
 
     /// Removes the note once the start-up work is done, unless a stop has taken it over
@@ -169,17 +196,16 @@ impl Starting {
     }
 
     /// The first thing a stop does while start-up work runs: rewrites the note as
-    /// `stopping`, naming the step it interrupts and the strike this start carries, so a kill
-    /// that lands before the stop finishes charges no realm and changes no count; from here
-    /// on the work writes no note. When the note can't be rewritten it is removed instead,
-    /// which charges no realm either.
+    /// `stopping`, naming the step it interrupts, so a kill that lands before the stop
+    /// finishes charges no realm and changes no count; from here on the work writes no note.
+    /// When the note can't be rewritten it is removed instead, which charges no realm either.
     pub(crate) fn stop(&self, paths: &Paths) {
         let mut st = lock(&self.note);
         if st.stopping {
             return;
         }
         st.stopping = true;
-        if let Err(e) = start_note::stopping(paths, st.doing.as_ref(), st.strike.as_ref()) {
+        if let Err(e) = start_note::stopping(paths, st.doing.as_ref()) {
             eprintln!(
                 "admin: the start-up note could not be marked stopping, so it is removed: {e}"
             );
@@ -235,14 +261,32 @@ pub(crate) async fn release_after(ctx: &Ctx, id: RealmId) {
     }
 }
 
+/// How many times start-up tries to give front the realms held aside before it leaves the
+/// retry to the tick.
+const REGISTRY_TRIES: u32 = 3;
+
+/// Rebuilds the registry with the realms held aside, trying [`REGISTRY_TRIES`] times while a
+/// realm held aside may still read ready; why it may is kept for `health` (the tick retries).
 async fn rebuild_registry(ctx: &Ctx) {
     let _config = ctx.config_lock.lock().await;
-    let (paths, (realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
-    let aside = ctx.starting.aside();
-    if !too_new {
-        ctx.pool
+    for attempt in 1..=REGISTRY_TRIES {
+        let (paths, (realms, too_new)) = (ctx.paths.clone(), ctx.realms.all());
+        if too_new {
+            return;
+        }
+        let aside = ctx.starting.aside();
+        let stale = ctx
+            .pool
             .run(move || crate::registry::rebuild_logged(&paths, &realms, &aside))
             .await;
+        let done = stale.is_none();
+        ctx.starting.set_registry_stale(stale);
+        if done {
+            return;
+        }
+        if attempt < REGISTRY_TRIES {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 }
 
@@ -291,20 +335,22 @@ pub(crate) fn warning(failed: Option<&str>) -> serde_json::Value {
 }
 
 /// Reads admin's run directory at start: returns whether this start must serve first (the
-/// last start-up ended before its work was done), sets aside a realm whose step ended the
-/// last two starts, keeps aside those set aside earlier except those `realm.retry_start_up`
+/// last start-up ended before its work was done), counts the end the note names (a realm's
+/// count reaching two sets it aside; so do two ends outside any realm's step, for every realm
+/// not already aside), keeps aside those set aside earlier except those `realm.retry_start_up`
 /// released (their start-up work runs now, with a fresh count) and those a finalise or a
-/// tombstone has ended ([`ended_since`]). It leaves the note as it found it: the work empties
-/// it when it starts, so a start that ends before then (exit 1) leaves an earlier start's
-/// note unchanged. A stop that finished removed the note; one a kill cut short left it
-/// `stopping`, which charges nothing and keeps the strike it carried. A set-aside file that
-/// can't be rewritten is logged and the realms are held aside in this start only.
+/// tombstone has ended ([`ended_since`]). It leaves the note as it found it and writes the
+/// count only as the work begins, so a start that ends before then (exit 1) changes nothing
+/// and the next one counts the same end. A stop that finished removed the note; one a kill
+/// cut short left it `stopping`, which charges nothing. A set-aside file that can't be
+/// rewritten is logged and the realms are held aside in this start only.
 pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
     let (paths, s) = (&ctx.paths, &ctx.starting);
     let dir = paths.admin_dir();
     std::fs::create_dir_all(&dir).map_err(|e| io_fail("cannot create", &dir, &e))?;
-    let mut aside = crate::set_aside::load(paths)?;
-    crate::ops::retiring::put_back_left(paths, &ctx.realms.all().0);
+    let mut aside = crate::set_aside::load(paths);
+    let live = ctx.realms.all().0;
+    crate::ops::retiring::put_back_left(paths, &live);
     let ended = ended_since(ctx, &aside);
     aside.retain(|id, _| !ended.contains(id));
     let released: Vec<RealmId> = aside
@@ -320,41 +366,22 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
             "admin: realm.retry_start_up released {released:?}; their start-up work runs now"
         );
     }
-    let note = start_note::path(paths);
-    let serve_first = match std::fs::read_to_string(&note) {
-        Ok(text) => {
-            let parsed = start_note::parse(&text);
-            match &parsed {
-                Some(Note::Doing(Doing { step, id, ends })) if *ends > 0 => {
-                    eprintln!("admin: the last two start-ups ended during the {step} of {id} (an end includes admin being killed, by the box running out of memory too); that realm is set aside until realm.retry_start_up, restore.finalise or realm.tombstone. {}", crate::set_aside::KILLED);
-                    let held = crate::set_aside::Held {
-                        step: step.clone(),
-                        retry: false,
-                    };
-                    aside.insert(*id, held);
-                    changed = true;
-                }
-                Some(Note::Doing(Doing { step, id, .. })) => {
-                    eprintln!("admin: the last start-up ended during the {step} of {id}; it runs again, and the realm is set aside if a start ends there again");
-                    lock(&s.note).strike = parsed.clone().and_then(Note::strike);
-                }
-                Some(Note::Stopping { .. }) => {
-                    eprintln!("admin: the last start-up was stopped and ended before the stop finished; no realm is charged");
-                    let strike = parsed.clone().and_then(Note::strike);
-                    if let Some((step, id)) = &strike {
-                        eprintln!("admin: the {step} of {id} still counts the one start that ended during it before");
-                    }
-                    lock(&s.note).strike = strike;
-                }
-                None => {
-                    eprintln!("admin: the last start-up ended outside any realm's own step; no realm is set aside")
-                }
-            }
-            true
+    let mut ends = start_ends::load(paths);
+    ends.realms
+        .retain(|id, _| !aside.contains_key(id) && !released.contains(id));
+    let held_before = aside.len();
+    let (serve_first, counted) = match crate::run_files::read(&start_note::path(paths)) {
+        Ok(Some(text)) => (
+            true,
+            start_ends::count_end(start_note::parse(&text), &mut ends, &mut aside, &live),
+        ),
+        Ok(None) => (false, false),
+        Err(e) => {
+            eprintln!("admin: the start-up note can't be used, so this start serves first and counts no end: {}", e.message);
+            (true, false)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => return Err(io_fail("cannot read", &note, &e)),
     };
+    changed |= aside.len() != held_before;
     if changed {
         if let Err(e) = crate::set_aside::save(paths, &aside) {
             eprintln!(
@@ -368,6 +395,7 @@ pub(crate) async fn begin(ctx: &Ctx) -> Result<bool, NbmError> {
         eprintln!("admin: {id} is set aside (its {} at start-up)", h.step);
     }
     *lock(&s.aside) = aside;
+    *lock(&s.ends) = (ends, counted);
     if any_aside || changed {
         rebuild_registry(ctx).await;
     }
@@ -470,8 +498,8 @@ fn test_fail(paths: &Paths) -> Result<(), NbmError> {
     Ok(())
 }
 
-/// Runs `step` of `id` with the note naming it, unless `id` is set aside (`None`). The note
-/// is emptied when the step returns, which also ends a carried-over strike on it.
+/// Runs `step` of `id` with the note naming it and the realm's count, unless `id` is set
+/// aside (`None`). The note is emptied when the step returns.
 async fn realm_step<F: Future>(
     ctx: &Ctx,
     step: &str,
@@ -481,30 +509,35 @@ async fn realm_step<F: Future>(
     if ctx.starting.set_aside(&id).is_some() {
         return Ok(None);
     }
-    let key = (step.to_owned(), id);
-    let struck = ctx.starting.struck(&key);
     let doing = Doing {
-        step: key.0.clone(),
+        step: step.to_owned(),
         id,
-        ends: u32::from(struck),
+        ends: ctx.starting.ends_of(&id),
     };
     ctx.starting.note_mark(&ctx.paths, doing)?;
     #[cfg(feature = "test-hooks")]
     test_hold(&ctx.paths, &format!("{step}-{id}")).await;
     let out = run().await;
-    ctx.starting.note_blank(&ctx.paths, true);
+    ctx.starting.note_blank(&ctx.paths);
     Ok(Some(out))
 }
 
 /// Migrates every store, finishes every interrupted operation, rebuilds the registry and
 /// flushes every realm, each realm's step noted while it runs; realms set aside are skipped.
-/// The note is emptied (created if need be) as the work starts. A failed run leaves it empty:
-/// nothing is running on a realm while it is retried.
+/// As the work starts, the count of the last start's end is written and then the note is
+/// emptied (created if need be). A failed run leaves it empty: nothing is running on a realm
+/// while it is retried. Once the work is done, nothing stays counted.
 pub(crate) async fn work(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
-    ctx.starting.note_blank(&ctx.paths, false);
+    ctx.starting.save_ends(&ctx.paths, |_| false);
+    ctx.starting.note_blank(&ctx.paths);
     let done = work_steps(ctx).await;
-    if done.is_err() {
-        ctx.starting.note_blank(&ctx.paths, false);
+    match &done {
+        Ok(_) => ctx.starting.save_ends(&ctx.paths, |e| {
+            let had = !e.is_empty();
+            *e = Ends::default();
+            had
+        }),
+        Err(_) => ctx.starting.note_blank(&ctx.paths),
     }
     done
 }
@@ -540,10 +573,14 @@ async fn work_steps(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
     let too_new = registry_after_recovery(ctx).await;
     if !too_new {
         for id in &ids {
-            realm_step(ctx, "flush", *id, || async {
+            let flushed = realm_step(ctx, "flush", *id, || async {
                 crate::flush::log_flush(*id, crate::flush::flush_realm(ctx, *id).await);
-            })
-            .await?;
+            });
+            // The flush is a realm's last step: its start-up work has finished.
+            if flushed.await?.is_some() {
+                ctx.starting
+                    .save_ends(&ctx.paths, |e| e.realms.remove(id).is_some());
+            }
         }
     }
     Ok(recovery)
@@ -567,9 +604,11 @@ async fn registry_after_recovery(ctx: &Ctx) -> bool {
         }
     } else if !reg_realms.is_empty() || has_registry {
         let aside = ctx.starting.aside();
-        ctx.pool
+        let stale = ctx
+            .pool
             .run(move || crate::registry::rebuild_logged(&reg_paths, &reg_realms, &aside))
             .await;
+        ctx.starting.set_registry_stale(stale);
     }
     too_new
 }

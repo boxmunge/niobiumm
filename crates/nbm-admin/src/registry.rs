@@ -235,9 +235,52 @@ pub(crate) fn refresh(
 }
 
 /// Rebuilds the registry after an op that already happened: a failure is logged, never
-/// returned, because the op stands (spec §2.2 keeps the old registry).
-pub(crate) fn rebuild_logged(paths: &Paths, realms: &BTreeMap<RealmId, RealmEntry>, aside: &Aside) {
-    if let Err(e) = rebuild(paths, realms, aside) {
-        eprintln!("admin: registry not rebuilt, the previous one is kept: {e}");
+/// returned, because the op stands (spec §2.2 keeps the old registry). Returns why a realm
+/// held aside may still read ready to front, when it may ([`mark_aside_after`]).
+pub(crate) fn rebuild_logged(
+    paths: &Paths,
+    realms: &BTreeMap<RealmId, RealmEntry>,
+    aside: &Aside,
+) -> Option<String> {
+    match rebuild(paths, realms, aside) {
+        Ok(()) => None,
+        Err(e) => {
+            eprintln!("admin: registry not rebuilt, the previous one is kept: {e}");
+            mark_aside_after(paths, aside, &e)
+        }
+    }
+}
+
+/// After a rebuild failed with `failed`: marks the realms held aside `awaiting_finalise` in
+/// the registry as it is, so front serves none of them. Returns why one may still read
+/// ready, when that also failed.
+pub(crate) fn mark_aside_after(paths: &Paths, aside: &Aside, failed: &NbmError) -> Option<String> {
+    if aside.is_empty() {
+        return None;
+    }
+    let dir = paths.config_dir();
+    let marked = if dir.join("registry.json").symlink_metadata().is_err() {
+        Ok(())
+    } else {
+        nbm_store::read_registry(&dir).and_then(|mut reg| {
+            for id in aside.keys() {
+                reg.set_state(id, RegistryState::AwaitingFinalise);
+            }
+            write(paths, &reg)
+        })
+    };
+    match marked {
+        Ok(()) => {
+            eprintln!("admin: the realms held aside are marked awaiting_finalise in the previous registry");
+            None
+        }
+        Err(m) => {
+            let why = format!(
+                "{}; marking the realms held aside in the previous registry failed too: {}",
+                failed.message, m.message
+            );
+            eprintln!("admin: front may still serve a realm held aside: {why}");
+            Some(why)
+        }
     }
 }

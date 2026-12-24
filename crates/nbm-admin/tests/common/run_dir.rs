@@ -70,3 +70,37 @@ pub async fn state_of(admin: &Admin, slug: &str) -> String {
     let s = admin.call("realm.status", json!({"realm": slug})).await;
     s["result"]["state"].as_str().unwrap().to_owned()
 }
+
+pub fn ends_file(env: &Env) -> PathBuf {
+    admin_dir(env).join("ends")
+}
+
+/// A start of admin on its own runtime, so the test can end it as a kill would: nothing
+/// after that point runs (no stop path, no note removal).
+pub fn start_killable(env: &Env) -> tokio::runtime::Runtime {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    rt.spawn(async move {
+        let server = nbm_admin::Server::bind(cfg).await.unwrap();
+        server.serve().await
+    });
+    rt
+}
+
+/// Ends that admin as a kill would, and waits until its tasks (and the locks they hold)
+/// are gone.
+pub async fn kill(rt: tokio::runtime::Runtime) {
+    tokio::task::spawn_blocking(move || rt.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+}
+
+/// Starts admin held at `point`, waits until the note reads `want`, then ends it as a kill
+/// would.
+pub async fn end_at(env: &Env, point: &str, want: &str) {
+    let held = hold(env, point);
+    let rt = start_killable(env);
+    wait_note(env, want).await;
+    kill(rt).await;
+    std::fs::remove_file(&held).unwrap();
+}

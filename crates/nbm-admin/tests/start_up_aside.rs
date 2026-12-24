@@ -1,5 +1,5 @@
-//! Setting a realm aside at start-up: only after two starts in a row ended during the same
-//! step of the same realm, with nothing else running while a realm's step is noted, and
+//! Setting a realm aside at start-up: only after two starts ended during its start-up work
+//! before that work finished, with nothing else running while a realm's step is noted, and
 //! with `realm.retry_start_up` as the way back.
 #![allow(
     clippy::unwrap_used,
@@ -375,11 +375,11 @@ async fn stops_cut_short_by_a_kill_during_a_slow_step_set_nothing_aside() {
     assert!(!aside_file(&env).exists());
 }
 
-/// A start that carries a count of one for shop's flush, stopped during blog's migration or
-/// between steps and killed before the stop finished: the next start still holds that
-/// count, so one more end in shop's flush sets shop aside.
+/// A start that counted one end in shop's flush, stopped during blog's migration or between
+/// steps and killed before the stop finished: the next start still holds that count, so one
+/// more end in shop's start-up work sets shop aside.
 #[tokio::test]
-async fn a_stop_cut_short_keeps_a_carried_count_wherever_it_lands() {
+async fn a_stop_cut_short_keeps_a_count_wherever_it_lands() {
     for during_migration in [true, false] {
         let env = Env::new();
         let mut signer = env.start_signer().await;
@@ -388,17 +388,17 @@ async fn a_stop_cut_short_keeps_a_carried_count_wherever_it_lands() {
         env.make_realm(&mut signer, BLOG, "blog", RealmOpts::default())
             .await;
         set_note(&env, &format!("doing flush {SHOP} 0\n"));
-        let (point, running, carried) = if during_migration {
+        let (point, running, stopped) = if during_migration {
             (
                 format!("migration-{BLOG}"),
                 format!("doing migration {BLOG} 0\n"),
-                format!("stopping migration {BLOG} 0 carry flush {SHOP}\n"),
+                format!("stopping migration {BLOG} 0\n"),
             )
         } else {
             (
                 "between-steps".to_owned(),
                 String::new(),
-                format!("stopping carry flush {SHOP}\n"),
+                "stopping\n".to_owned(),
             )
         };
         let held = hold(&env, &point);
@@ -411,7 +411,7 @@ async fn a_stop_cut_short_keeps_a_carried_count_wherever_it_lands() {
         }
         wait_note(&env, &running).await;
         stop.send(()).unwrap();
-        wait_note(&env, &carried).await;
+        wait_note(&env, &stopped).await;
         kill(rt).await;
         for h in [&held, &stopping, &blog] {
             let _ = std::fs::remove_file(h);
@@ -444,6 +444,10 @@ async fn a_refused_start_leaves_the_earlier_note_unchanged() {
     let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
     assert!(nbm_admin::Server::bind(cfg).await.is_err());
     assert_eq!(note_text(&env).as_deref(), Some(text.as_str()));
+    assert!(
+        !admin_dir(&env).join("ends").exists(),
+        "the end is counted only as the work begins"
+    );
     std::fs::remove_file(&sock).unwrap();
     let admin = env.start_admin(LONG).await;
     wait_gone(&note(&env)).await;

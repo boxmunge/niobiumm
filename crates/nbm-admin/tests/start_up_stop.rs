@@ -19,8 +19,8 @@ fn bind_cfg(env: &Env) -> nbm_admin::AdminConfig {
     nbm_admin::AdminConfig::new(env.root.clone(), env.uid)
 }
 
-/// A stop that cuts the start-up work short keeps the note, naming the count this start
-/// carries, until the final flush (which opens the stores too) is done.
+/// A stop that cuts the start-up work short keeps the note until the final flush (which opens
+/// the stores too) is done, and the count of the earlier end stays after the stop.
 #[tokio::test]
 async fn a_stop_during_start_up_work_keeps_the_note_through_the_final_flush() {
     let env = Env::new();
@@ -35,13 +35,17 @@ async fn a_stop_during_start_up_work_keeps_the_note_through_the_final_flush() {
     let server = nbm_admin::Server::bind(bind_cfg(&env)).await.unwrap();
     wait_note(&env, &format!("doing migration {BLOG} 0\n")).await;
     let stopped = tokio::spawn(server.serve_until(async {}));
-    let carried = format!("stopping migration {BLOG} 0 carry flush {SHOP}\n");
+    let carried = format!("stopping migration {BLOG} 0\n");
     wait_note(&env, &carried).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(note_text(&env).as_deref(), Some(carried.as_str()));
     std::fs::remove_file(&flush).unwrap();
     stopped.await.unwrap().unwrap();
     assert!(!note(&env).exists(), "{:?}", note_text(&env));
+    assert_eq!(
+        std::fs::read_to_string(ends_file(&env)).unwrap(),
+        format!("{SHOP} 1\n")
+    );
     std::fs::remove_file(&blog).unwrap();
 }
 

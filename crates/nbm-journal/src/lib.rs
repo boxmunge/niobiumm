@@ -15,6 +15,7 @@ mod error;
 pub mod export;
 pub mod fault;
 pub mod file;
+mod flush_while;
 #[cfg(fuzzing)]
 #[doc(hidden)]
 pub mod fuzz_api;
@@ -30,12 +31,13 @@ pub mod witness;
 
 pub use anchor::{reanchor, Anchor};
 pub use commit::{
-    commit, commit_commuting, flush_coalescing, flush_while, CommitCtx, Drained, IntentExtra,
-    OpCommit, OUTBOX_BATCH, OUTBOX_BATCH_BYTES,
+    commit, commit_commuting, flush_coalescing, CommitCtx, IntentExtra, OpCommit, OUTBOX_BATCH,
+    OUTBOX_BATCH_BYTES,
 };
 pub use error::JournalError;
 pub use export::{export_journal, Exported};
 pub use file::{JournalFile, Summary};
+pub use flush_while::{flush_while, Drained};
 pub use history::History;
 pub use instance::{InstanceJournal, RealmEntry};
 pub use intent::{read_intent, remove_intent, write_intent, IntentRecord};

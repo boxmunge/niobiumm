@@ -23,6 +23,9 @@ pub struct RealmStats {
     pub role_assignments: BTreeMap<String, u64>,
     /// Staged journal lines not yet appended.
     pub outbox_pending: u64,
+    /// The store's size as SQLite reports it in this read: page count times page size, frames
+    /// not yet checkpointed included, holes in its files not counted.
+    pub store_bytes: u64,
 }
 
 fn count(tx: &Transaction, sql: &str, params: impl rusqlite::Params) -> Result<u64, StoreError> {
@@ -83,5 +86,10 @@ pub fn realm_stats(tx: &Transaction, now: i64, roles: &[&str]) -> Result<RealmSt
         )?,
         role_assignments,
         outbox_pending: count(tx, "SELECT count(rowid) FROM journal_outbox", [])?,
+        store_bytes: count(tx, "PRAGMA page_count", [])?.saturating_mul(count(
+            tx,
+            "PRAGMA page_size",
+            [],
+        )?),
     })
 }

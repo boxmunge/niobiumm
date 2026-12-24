@@ -163,7 +163,11 @@ fn realm_warnings(
     {
         w.push(q);
     }
-    w.extend(f.store_bytes.and_then(export_limit_warning));
+    w.extend(
+        f.stats
+            .as_ref()
+            .and_then(|s| export_limit_warning(s.store_bytes)),
+    );
     if !f.missing_assets.is_empty() {
         w.push(warning(
             "brand_asset_missing",
@@ -299,7 +303,7 @@ pub async fn health(ctx: &Ctx) -> Value {
     let known: BTreeSet<String> = found.iter().map(|(id, _, _)| id.to_string()).collect();
     // One read of the realms admin holds aside for both the realm and the instance warnings.
     let aside = ctx.starting.aside();
-    let stale = ctx.starting.registry_stale();
+    let stale = crate::registry::stale(&ctx.paths);
     let mut realms = Vec::new();
     for (id, entry, f) in &found {
         let keys = f.config.as_ref().and_then(|c| key_info(c).ok());
@@ -346,6 +350,7 @@ pub async fn health(ctx: &Ctx) -> Value {
                 .is_ok();
             let mut warnings = unknown_stores(&paths, &known);
             warnings.extend(aside_not_live(&aside, &known));
+            warnings.extend(crate::run_files::warning(&paths.admin_dir()));
             warnings.extend(space_warning(
                 crate::space::free(&paths),
                 crate::space::reserve_path(&paths).exists(),

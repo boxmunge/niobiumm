@@ -56,7 +56,12 @@ fn empty_store_counts_are_zero() {
     let s = store
         .read_tx(|tx| stats::realm_stats(tx, 100, &[]))
         .unwrap();
-    assert_eq!(s, stats::RealmStats::default());
+    assert!(s.store_bytes > 0, "the store's pages are counted");
+    let counts = stats::RealmStats {
+        store_bytes: 0,
+        ..s
+    };
+    assert_eq!(counts, stats::RealmStats::default());
 }
 
 #[test]

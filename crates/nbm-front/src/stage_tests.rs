@@ -21,9 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const GEN: [u8; 32] = [0x5a; 32];
-const USER: &str = "01jf0000000000000000000010";
+pub(super) const USER: &str = "01jf0000000000000000000010";
 
-fn ulid(s: &str) -> Ulid {
+pub(super) fn ulid(s: &str) -> Ulid {
     Ulid::parse(s).unwrap()
 }
 
@@ -48,6 +48,7 @@ fn every_event() -> Vec<FrontEvent> {
         FrontEvent::RoleAssigned {
             user_id,
             role: role.clone(),
+            enrolment: None,
         },
         FrontEvent::RoleUnassigned { user_id, role },
         FrontEvent::RealmAdminGranted { user_id },
@@ -137,21 +138,21 @@ fn revoke_reasons_match_reason_rule() {
     }
 }
 
-struct Env {
+pub(super) struct Env {
     _root: tempfile::TempDir,
-    paths: Paths,
-    ctx: RealmCtx,
+    pub(super) paths: Paths,
+    pub(super) ctx: RealmCtx,
     cap: Captured,
 }
 
-fn rt() -> tokio::runtime::Runtime {
+pub(super) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .unwrap()
 }
 
-fn env(rt: &tokio::runtime::Runtime) -> Env {
+pub(super) fn env(rt: &tokio::runtime::Runtime) -> Env {
     let root = tempfile::tempdir().unwrap();
     let paths = Paths::new(root.path().canonicalize().unwrap());
     fs::create_dir_all(paths.stores_dir()).unwrap();
@@ -216,7 +217,7 @@ impl Env {
             .collect()
     }
 
-    fn users(&self, rt: &tokio::runtime::Runtime) -> i64 {
+    pub(super) fn users(&self, rt: &tokio::runtime::Runtime) -> i64 {
         rt.block_on(self.ctx.store.read(|tx| {
             tx.query_row("SELECT count(*) FROM users", [], |r| r.get(0))
                 .map_err(|e| StoreError::Tampered(e.to_string()))
@@ -233,7 +234,7 @@ impl Env {
     }
 }
 
-fn insert_user(tx: &Transaction) -> Result<&'static str, StoreError> {
+pub(super) fn insert_user(tx: &Transaction) -> Result<&'static str, StoreError> {
     tx.execute(
         "INSERT INTO users VALUES (?1, zeroblob(16), 'Ann', 'active', 0, 1, 1)",
         [USER],
@@ -242,7 +243,7 @@ fn insert_user(tx: &Transaction) -> Result<&'static str, StoreError> {
     Ok("inserted")
 }
 
-fn two_events() -> Vec<Staged> {
+pub(super) fn two_events() -> Vec<Staged> {
     let user_id = ulid(USER);
     vec![
         Staged {
@@ -728,72 +729,6 @@ fn a_grant_through_the_non_granting_write_is_refused_as_a_bug() {
     assert_eq!(err.code, ErrorCode::Internal);
     assert_eq!(e.users(&rt), 0);
     assert!(e.rows(&rt).is_empty());
-}
-
-/// Commits configuration revision 2 (the request still holds revision 1): `edit` changes it.
-fn commit_revision_2(e: &Env, edit: impl FnOnce(&mut RealmConfig)) {
-    let mut cfg = (*e.ctx.config).clone();
-    cfg.realm.revision = 2;
-    edit(&mut cfg);
-    fs::create_dir_all(e.paths.config_dir()).unwrap();
-    nbm_store::write_config(&e.paths.config_dir(), &cfg).unwrap();
-    crate::http::test_env::sync_config_copy(&e.paths.store(&e.ctx.realm_id), &cfg);
-}
-
-fn assign_staff() -> Vec<Staged> {
-    let user_id = ulid(USER);
-    let mut ev = two_events();
-    ev.push(Staged {
-        event: FrontEvent::RoleAssigned {
-            user_id,
-            role: RoleName::parse("staff").unwrap(),
-        },
-        actor: ClaimedActor::User(user_id),
-    });
-    ev
-}
-
-#[test]
-fn a_grant_still_valid_under_a_new_revision_goes_through() {
-    let rt = rt();
-    let e = env(&rt);
-    commit_revision_2(&e, |cfg| {
-        let mut extra = cfg.roles[0].clone();
-        extra.name = RoleName::parse("auditor").unwrap();
-        cfg.roles.push(extra);
-    });
-    rt.block_on(staged_write(&e.ctx, insert_user, assign_staff()))
-        .unwrap();
-    assert_eq!(e.users(&rt), 1);
-}
-
-#[test]
-fn a_grant_the_new_revision_no_longer_allows_is_refused_with_the_reason() {
-    let rt = rt();
-    let e = env(&rt);
-    commit_revision_2(&e, |cfg| {
-        cfg.roles[0].state = nbm_store::config::RoleState::Disabled;
-        cfg.roles[0].disabled_at = Some(1_700_000_001);
-    });
-    let err = rt
-        .block_on(staged_write(&e.ctx, insert_user, assign_staff()))
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::Conflict, "{}", err.message);
-    assert!(err.message.contains("staff"), "{}", err.message);
-    assert_eq!(e.users(&rt), 0);
-}
-
-#[test]
-fn a_store_ahead_of_the_configuration_file_is_refused_for_a_retry() {
-    let rt = rt();
-    let e = env(&rt);
-    let mut cfg = (*e.ctx.config).clone();
-    cfg.realm.revision = 3;
-    crate::http::test_env::sync_config_copy(&e.paths.store(&e.ctx.realm_id), &cfg);
-    let err = rt
-        .block_on(staged_write(&e.ctx, insert_user, assign_staff()))
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::RealmNotReady, "{}", err.message);
 }
 
 /// Holds the realm store's write lock from another connection for `hold`, or until the

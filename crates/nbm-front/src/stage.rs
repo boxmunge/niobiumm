@@ -116,6 +116,10 @@ pub enum FrontEvent {
     RoleAssigned {
         user_id: UserId,
         role: RoleName,
+        /// The app client whose enrolment grants the role, if one does: the grant is judged
+        /// again against that client's `enrolment.roles` when the configuration moved. Not
+        /// journaled.
+        enrolment: Option<ClientId>,
     },
     RoleUnassigned {
         user_id: UserId,
@@ -215,7 +219,7 @@ impl FrontEvent {
                 ("user_id", user_id.to_string()),
                 ("credential_id", credential_id.as_str().to_owned()),
             ]),
-            RoleAssigned { user_id, role } | RoleUnassigned { user_id, role } => subject([
+            RoleAssigned { user_id, role, .. } | RoleUnassigned { user_id, role } => subject([
                 ("user_id", user_id.to_string()),
                 ("role", role.as_str().to_owned()),
             ]),
@@ -341,13 +345,15 @@ fn refuse_grant_while_admin_busy(witness_dir: &Path, realm_id: &RealmId) -> Resu
 /// revision meanwhile, the grants are judged again, once, against that configuration (read
 /// from its file, which must be that revision): what a grant depends on is the auth host
 /// (the passkey's relying party) and, for each role it assigns, that role being active and
-/// the same role (same creation time). A grant that still holds goes through; one that no
-/// longer does is refused with the reason. The store's revision can't move while this
+/// the same role (same creation time), and, for a role an app enrolment grants, that the
+/// client may still grant it (its `enrolment.roles` now). A grant that still holds goes
+/// through; one that no longer does is refused with the reason. The store's revision can't move while this
 /// transaction holds the write lock, so this never loops.
 ///
 /// # Errors
 /// `Refused`: `conflict` for a role no longer active, `realm_not_ready` when the file is
-/// not the store's revision yet or the auth host changed; a store or read failure.
+/// not the store's revision yet, the auth host changed, or an enrolment no longer grants a
+/// role (a retry is judged under the new configuration); a store or read failure.
 fn still_granted(
     tx: &Transaction,
     decided: &RealmConfig,
@@ -391,9 +397,22 @@ fn still_granted(
             .map(|r| (r.state, r.created_at))
     };
     for e in events {
-        let FrontEvent::RoleAssigned { role: name, .. } = &e.event else {
+        let FrontEvent::RoleAssigned {
+            role: name,
+            enrolment,
+            ..
+        } = &e.event
+        else {
             continue;
         };
+        if let Some(client) = enrolment {
+            let grantable = crate::oidc::enrolment::grantable(&now, *client);
+            if !grantable.is_some_and(|g| g.contains(name)) {
+                return Err(retry(format!(
+                    "the client {client} may no longer grant the role {name} through an enrolment (revision {current})"
+                )));
+            }
+        }
         let after = role(&now, name);
         if after != role(decided, name) || after.is_none_or(|(s, _)| s != RoleState::Active) {
             return Err(StoreError::Refused(NbmError::new(
@@ -590,6 +609,9 @@ fn internal(what: &str) -> StoreError {
     ))
 }
 
+#[cfg(test)]
+#[path = "stage_grant_tests.rs"]
+mod grant_tests;
 #[cfg(test)]
 #[path = "stage_tests.rs"]
 mod tests;

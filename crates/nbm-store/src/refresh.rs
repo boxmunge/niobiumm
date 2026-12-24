@@ -414,7 +414,8 @@ pub enum Undo {
     /// Nothing to undo: the undelivered token no longer exists (a sibling rotated past it),
     /// or the family is revoked.
     Gone,
-    /// The undelivered token was rotated from, so it can't be undone: the family must end.
+    /// The undelivered token was rotated from, or undoing it would drop a token already handed
+    /// out (see [`undo_rotation`]), so it can't be undone: the family must end.
     Stuck,
 }
 
@@ -426,8 +427,10 @@ pub enum Undo {
 /// When a rotation and a retry of the same token both go undelivered, the order of their undos
 /// matters: the retry's undo first puts back every row the rotation removed; the rotation's
 /// undo first leaves the retry's token, and the retry's undo then puts back only the presented
-/// token, so the other token of its generation and the previous token are gone. Each record
-/// holds only its own `before`, and a family holds no more rows than [`tokens`] accepts.
+/// token, so the previous token is gone. Each record holds only its own `before`, and a family
+/// holds no more rows than [`tokens`] accepts. A rotation whose `before` held the other token
+/// of its generation is [`Undo::Stuck`] when a retry's token stands beside its own: that token
+/// could not come back, and a family never silently drops a token it handed out.
 ///
 /// # Errors
 /// `Sqlite` on failure.
@@ -462,6 +465,12 @@ pub fn undo_rotation(tx: &Transaction, r: &Rotation) -> Result<Undo, StoreError>
             |row| row.get(0),
         )
         .map_err(|e| sql(tx, e))?;
+    // A rotation that shed the other token of its generation, with a retry's token beside
+    // its own: undoing only its row would leave the retry's undo nothing to restore that
+    // token from, so the family ends instead.
+    if beside && !r.retry && r.before.sibling.is_some() {
+        return Ok(Undo::Stuck);
+    }
     if beside {
         tx.execute(
             "DELETE FROM refresh_tokens WHERE family_id = ?1 AND token_hash = ?2",

@@ -91,13 +91,48 @@ fn gate_pairs(line: &[u8]) -> Vec<usize> {
 }
 
 /// Whether the pair starting at `at` holds a name: an `=` before its next `;`. A pair
-/// without one is read as a value from its first byte.
-fn has_name(line: &[u8], at: usize) -> bool {
-    line.get(at..)
-        .unwrap_or_default()
-        .iter()
-        .take_while(|b| **b != b';')
-        .any(|b| *b == b'=')
+/// without one is read as a value from its first byte. Under a reading where a backslash
+/// escapes everywhere, an escaped `;` or `=` neither ends the pair nor names it.
+fn has_name(line: &[u8], at: usize, escapes: Escapes) -> bool {
+    let mut escaped = false;
+    for &b in line.get(at..).unwrap_or_default() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if escapes == Escapes::Everywhere => escaped = true,
+            b';' => return false,
+            b'=' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Where the first pair before the last of `starts` begins whose quoting parsers may read in
+/// ways [`READINGS`] does not cover: a pair holding a double quote that has no `=` outside a
+/// backslash escape (a parser may take its text as a name, or skip it), or that also holds a
+/// `,` (a parser may end a cookie there). Such a pair is refused rather than read every way.
+fn ambiguous_at(line: &[u8], starts: &[usize]) -> Option<usize> {
+    let last = *starts.last()?;
+    let named = |pair: &[u8]| {
+        pair.first() == Some(&b'=')
+            || pair
+                .windows(2)
+                .any(|w| matches!(w, [p, b'='] if *p != b'\\'))
+    };
+    let mut at: usize = 0;
+    for pair in line.split(|b| *b == b';') {
+        if at >= last {
+            break;
+        }
+        if pair.contains(&b'"') && (pair.contains(&b',') || !named(pair)) {
+            return Some(at);
+        }
+        at = at.saturating_add(pair.len()).saturating_add(1);
+    }
+    None
 }
 
 /// Under one reading, where the pair begins whose quoted region is still open at one of
@@ -110,7 +145,7 @@ fn open_at(line: &[u8], starts: &[usize], opens: Opens, escapes: Escapes) -> Opt
     // An escaped `;` outside a region: the pair it would have ended goes on.
     let mut carried: Option<usize> = None;
     let begin = |at: usize| {
-        let named = has_name(line, at);
+        let named = has_name(line, at, escapes);
         (named, !named)
     };
     let (mut in_name, mut value_start) = begin(0);
@@ -172,7 +207,8 @@ const HIDER_NAME_MAX: usize = 64;
 
 /// True when a parser that honours double quotes, in any of [`READINGS`], would read a gate
 /// cookie's pair as part of an earlier cookie's value: a quoted region opened before it is
-/// still open where it begins. A proxy that strips gate cookies splits on every `;`, so such a
+/// still open where it begins; or when an earlier pair's quoting is ambiguous
+/// ([`ambiguous_at`]). A proxy that strips gate cookies splits on every `;`, so such a
 /// pair would be stripped there yet could reach the app inside the earlier value through one
 /// that does not. Quoting that opens only after every gate pair never hides one.
 #[must_use]
@@ -192,7 +228,8 @@ pub fn gate_hider(headers: &HeaderMap) -> Option<String> {
     }
     let at = READINGS
         .iter()
-        .find_map(|&(opens, escapes)| open_at(&line, &starts, opens, escapes))?;
+        .find_map(|&(opens, escapes)| open_at(&line, &starts, opens, escapes))
+        .or_else(|| ambiguous_at(&line, &starts))?;
     let pair = line.get(at..).unwrap_or_default();
     let pair = pair.get(pair.iter().take_while(|b| b.is_ascii_whitespace()).count()..)?;
     let end = pair.iter().position(|b| matches!(b, b'=' | b';'));
@@ -369,6 +406,49 @@ mod tests {
         assert_eq!(cookie(&h, "__Host-bm-gate-txn"), None);
         let h = cookies(&[b"__Host-bm-gate=S", b"a=\"x"]);
         assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+    }
+
+    /// Under a reading where a backslash escapes everywhere, an escaped `;` neither ends a
+    /// pair nor its look-ahead for `=`: the quote in that pair's name opens nothing.
+    #[test]
+    fn an_escaped_separator_does_not_end_the_look_ahead_for_a_name() {
+        let line = b"a\"\\;b=c; d=e\"f; __Host-bm-gate=S";
+        let starts = gate_pairs(line);
+        assert_eq!(
+            open_at(line, &starts, Opens::InValue, Escapes::Everywhere),
+            Some(8)
+        );
+    }
+
+    /// Quoting whose reading depends on how a parser takes a pair with no `=`, or on whether
+    /// it splits cookies on `,`, is refused before any gate pair, whatever the readings say.
+    #[test]
+    fn quoting_that_parsers_may_read_differently_hides_the_gate_cookie() {
+        for (line, hider) in [
+            (&b"a\"\\;b=c; d=e\"f; __Host-bm-gate=S"[..], "d"),
+            (b"n\"m; a=y\"z; __Host-bm-gate=S", NAMELESS),
+            (b"\"n; a=\"y; __Host-bm-gate=S; z=w\"", NAMELESS),
+            (b"a=p\"q,b=\"x; __Host-bm-gate=S; z=w\"", "a"),
+            (b"x\\=y\"z; a=b\"c; __Host-bm-gate=S", "x\\\\"),
+        ] {
+            let h = cookies(&[line]);
+            assert_eq!(
+                gate_hider(&h).as_deref(),
+                Some(hider),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+            assert_eq!(cookie(&h, "__Host-bm-gate"), None);
+        }
+        // After the last gate pair, or without a quote, neither matters.
+        for line in [
+            &b"__Host-bm-gate=S; n\"m; a=p\"q,b=\"x"[..],
+            b"a=1,2; nameless; __Host-bm-gate=S",
+        ] {
+            let h = cookies(&[line]);
+            assert_eq!(gate_hider(&h), None, "{}", String::from_utf8_lossy(line));
+            assert_eq!(cookie(&h, "__Host-bm-gate"), Some("S"));
+        }
     }
 
     #[test]

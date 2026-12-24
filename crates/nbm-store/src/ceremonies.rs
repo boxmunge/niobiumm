@@ -343,20 +343,21 @@ pub fn insert(
     Ok(Inserted::Ok)
 }
 
-/// Whether any live ceremony is bound to `bound_cookie_hash` now: the browser holding that
-/// cookie has started one. One keyed read.
+/// Whether a live ceremony for invite or enrolment `invite` is bound to `bound_cookie_hash`
+/// now: the browser holding that cookie has started one for it. One read.
 ///
 /// # Errors
 /// `Sqlite` on failure.
-pub fn any_live_for(
+pub fn live_for_invite(
     tx: &Transaction,
     bound_cookie_hash: &[u8; 32],
+    invite: &InviteId,
     now: i64,
 ) -> Result<bool, StoreError> {
     tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM ceremonies WHERE bound_cookie_hash = ?1 \
-         AND expires_at > ?2)",
-        params![bound_cookie_hash.as_slice(), now],
+         AND invite_id = ?2 AND expires_at > ?3)",
+        params![bound_cookie_hash.as_slice(), invite.to_string(), now],
         |r| r.get(0),
     )
     .map_err(|e| sql(tx, e))

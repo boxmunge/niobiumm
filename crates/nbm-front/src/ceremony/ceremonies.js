@@ -4,9 +4,12 @@
 // mode in its `modes`.
 
 // A registration page (invite, app enrolment): `start` and `finish` are what each endpoint is
-// sent beside the page's own fields, naming the invite or enrolment. The name field and
-// button appear only once a ceremony has started.
-const register = async (ui, start, finish) => {
+// sent beside the page's own fields, naming the invite or enrolment. On the invite page the
+// name field and button appear only once a ceremony has started. With `onPress` (the
+// enrolment page, which any site can send a browser to) they show at once, the page carrying
+// the name, and the ceremony is started only when the person starts pressing or typing there
+// (pointerdown or keydown), never by the page itself, and is not kept fresh while idle.
+const register = async (ui, start, finish, onPress) => {
   if (!window.PublicKeyCredential) {
     ui.show(ui.say("msg.unsupported"));
     return;
@@ -22,19 +25,31 @@ const register = async (ui, start, finish) => {
   let answered = null;
   let busy = false;
   let done = false;
-  const first = await ceremony.begin();
-  if (!first.ok) {
-    ui.showError(first);
-    return;
+  // The start the person's pointerdown or keydown sent, until a press takes it.
+  let starting = null;
+  if (onPress) {
+    const prepare = () => {
+      if (busy || done || starting || ceremony.live()) return;
+      starting = ceremony.begin();
+    };
+    step.addEventListener("pointerdown", prepare);
+    step.addEventListener("keydown", prepare);
+    step.hidden = false;
+  } else {
+    const first = await ceremony.begin();
+    if (!first.ok) {
+      ui.showError(first);
+      return;
+    }
+    input.value = first.data.display_name;
+    step.hidden = false;
+    whileIdle(async () => {
+      if (busy || done) return;
+      answered = null;
+      const again = await ceremony.begin();
+      if (!again.ok) ui.showError(again);
+    });
   }
-  input.value = first.data.display_name;
-  step.hidden = false;
-  whileIdle(async () => {
-    if (busy || done) return;
-    answered = null;
-    const again = await ceremony.begin();
-    if (!again.ok) ui.showError(again);
-  });
   // The press: its first wait is the authenticator, or the finish when it already answered.
   const press = async (live) => {
     let credential = answered && answered.ceremony === live ? answered.credential : null;
@@ -76,7 +91,9 @@ const register = async (ui, start, finish) => {
     busy = true;
     button.disabled = true;
     const live = ceremony.live();
-    const result = live ? press(live) : ui.ready(ceremony.begin());
+    const pending = starting;
+    starting = null;
+    const result = live ? press(live) : ui.ready(pending || ceremony.begin());
     const answer = await result;
     if (answer) ui.showError(answer);
     if (done) return;
@@ -197,7 +214,7 @@ modes.enrolment = (ui) => {
   if (signInButton) claim(ui, signInButton, named);
   const continueButton = ui.form.querySelector("[data-continue-url]");
   if (continueButton) continueAs(ui, continueButton, named);
-  return register(ui, named, named);
+  return register(ui, named, named, true);
 };
 
 // The sign-in page: a conditional request waits behind the field so the browser can offer a

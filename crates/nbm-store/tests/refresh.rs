@@ -446,6 +446,34 @@ fn undoing_a_rotation_and_its_retry_puts_the_presented_token_back() {
     }
 }
 
+/// A generation with two tokens (a served retry): one of them rotates and is retried, and
+/// both go undelivered. Undone retry first, every row comes back. Undone rotation first,
+/// the rotation can't put back the other token of its generation, so the family must end
+/// rather than keep only the presented token.
+#[test]
+fn undoing_a_rotation_that_shed_a_sibling_before_its_retry_ends_the_family() {
+    const T3: [u8; 32] = [10; 32];
+    const T4: [u8; 32] = [12; 32];
+    for retry_first in [false, true] {
+        let (_d, mut s) = with_family(true);
+        rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+        rotate_from(&mut s, (0, T0), T2, NOW + 11, None).unwrap();
+        let before = token_rows(&s);
+        let a = rotate_from(&mut s, (1, T2), T3, NOW + 20, None).unwrap();
+        let b = rotate_from(&mut s, (1, T2), T4, NOW + 21, None).unwrap();
+        assert!(b.retry);
+        if retry_first {
+            for r in [&b, &a] {
+                assert_eq!(s.write_tx(|tx| undo_rotation(tx, r)).unwrap(), Undo::Undone);
+            }
+            assert_eq!(token_rows(&s), before);
+            assert_eq!(standing_at(&s, 1, T1, NOW + 22), Standing::Current);
+        } else {
+            assert_eq!(s.write_tx(|tx| undo_rotation(tx, &a)).unwrap(), Undo::Stuck);
+        }
+    }
+}
+
 #[test]
 fn undo_does_nothing_when_family_revoked() {
     let (_d, mut s) = with_family(true);

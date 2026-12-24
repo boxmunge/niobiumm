@@ -30,7 +30,7 @@ use nbm_store::ceremonies::{CeremonyKind, TakenRow};
 use nbm_store::credentials;
 use nbm_store::members::{self, UserState};
 use nbm_store::StoreError;
-use nbm_types::{canonical_json, NbmError, RealmSlug, UserId};
+use nbm_types::{canonical_json, InviteId, NbmError, RealmSlug, UserId};
 use rusqlite::Transaction;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -150,12 +150,14 @@ async fn start(
         &rid,
         "/r/{realm}/sign-in/start",
         cookie::hash(pre),
+        None,
     )
     .await
 }
 
 /// Starts a discoverable sign-in bound to `bound` and answers its id and options; `route` is
-/// the start's template, for the log.
+/// the start's template, for the log. `invite` names the enrolment a claim's sign-in is for,
+/// which the ceremony row records (the enrolment counts as acted on while it is live).
 pub(crate) async fn begin(
     state: &AppState,
     realm: &RealmCtx,
@@ -163,6 +165,7 @@ pub(crate) async fn begin(
     rid: &RequestId,
     route: &'static str,
     bound: [u8; 32],
+    invite: Option<InviteId>,
 ) -> Response {
     let fail = |e: NbmError| engine::unavailable(realm, route, rid, &e);
     let webauthn = match rp::webauthn_for(&realm.config.realm) {
@@ -178,7 +181,7 @@ pub(crate) async fn begin(
     };
     let blob = canonical_json(&json!({"w": held}));
     let kind = CeremonyKind::Authenticate;
-    let started = engine::start(state, realm, ip, kind, bound, None, None, blob);
+    let started = engine::start(state, realm, ip, kind, bound, None, invite, blob);
     match started.await {
         Ok(id) => api::ok(&json!({"ceremony": id, "options": options})),
         Err(StartError::Throttled(n)) => api::throttled(n),

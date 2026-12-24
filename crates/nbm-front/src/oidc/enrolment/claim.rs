@@ -76,6 +76,7 @@ fn apply(
             event: FrontEvent::RoleAssigned {
                 user_id: user,
                 role,
+                enrolment: Some(c.client),
             },
             actor: ClaimedActor::User(user),
         })
@@ -101,7 +102,10 @@ async fn start(
     body: JsonBody,
 ) -> Response {
     match opened(&state, &realm, &ip, &rid, &headers, &body, START_ROUTE).await {
-        Ok((_, bound)) => signin::begin(&state, &realm, &ip, &rid, START_ROUTE, bound).await,
+        Ok((e, bound)) => {
+            let invite = Some(e.invite_id);
+            signin::begin(&state, &realm, &ip, &rid, START_ROUTE, bound, invite).await
+        }
         Err(r) => r,
     }
 }

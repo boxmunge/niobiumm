@@ -4,8 +4,8 @@
 use crate::fault_point;
 use crate::paths::Paths;
 use nbm_journal::{
-    commit, commit_commuting, witness_intent_path, write_intent, Actor, CommitCtx, Event,
-    IntentExtra, IntentRecord, JournalFile, OpCommit,
+    commit_commuting, commit_while, flush_while, read_intent, witness_intent_path, write_intent,
+    Actor, CommitCtx, Event, IntentExtra, IntentRecord, JournalFile, OpCommit,
 };
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::{write_config, Head, RealmConfig, StoreError};
@@ -180,8 +180,9 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
             )
         })?;
     let now = c.clock.now();
-    crate::space::before_commit(c.paths);
     let mut store = crate::wal_verdict::open_checked(c.paths, &c.realm_id)?;
+    let ahead = commuting || drain_ahead(&c, &mut store, journal)?;
+    crate::space::before_commit(c.paths);
     // The audit record commits in the same transaction as the change. A malformed last audit row
     // forged by front makes this append fail (Tampered) and the op refuse: accepted,
     // because front can already take its own realm offline (spec §2.7).
@@ -240,10 +241,48 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
         actor: c.who.journal_actor(),
     };
     if commuting {
-        commit_commuting(&mut ctx, &mut store, op).map(drop)
-    } else {
-        commit(&mut ctx, &mut store, Some(op)).map(drop)
+        return commit_commuting(&mut ctx, &mut store, op).map(drop);
     }
+    if commit_while(&mut ctx, &mut store, op, &mut || ahead)?.stopped {
+        return Err(NbmError::new(
+            ErrorCode::Conflict,
+            None,
+            format!(
+                "Events staged in {} wait to be journaled ahead of this change, and the journal filesystem has no room for them beyond the space kept for changes like this one.",
+                c.realm_id
+            ),
+            "Free space on the journal volume, then retry; the flush journals the waiting events once there is room.",
+        ));
+    }
+    Ok(())
+}
+
+/// Journals the rows staged ahead of the op while free space stays at or above the space
+/// reserve's size, before the reserve may be released for the op's own commit. `false` when
+/// it stopped for space with rows left, which the op's commit then won't drain past one
+/// batch. An op that wrote its open intent first can't be preceded by a plain flush; its
+/// commit refuses a backlog itself.
+fn drain_ahead(
+    c: &Commit<'_>,
+    store: &mut nbm_store::Store,
+    journal: &mut JournalFile,
+) -> Result<bool, NbmError> {
+    let witness_dir = c.paths.witness_dir();
+    if read_intent(&witness_dir, &c.realm_id)?.is_some() {
+        return Ok(true);
+    }
+    let mut room = || crate::space::op_drain_may_go_on(c.paths);
+    if !room() {
+        return Ok(false);
+    }
+    let mut ctx = CommitCtx {
+        journal,
+        realm_id: &c.realm_id,
+        witness_dir: &witness_dir,
+        clock: c.clock,
+        actor: Actor::System,
+    };
+    Ok(!flush_while(&mut ctx, store, false, &mut room)?.stopped)
 }
 
 /// An intent record with no lines yet: the op's first step with a visible effect has not

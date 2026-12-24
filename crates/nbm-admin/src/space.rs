@@ -10,7 +10,8 @@
 //! commit or before recovery finishes an interrupted one: a plain flush of staged rows, or
 //! the poll, never releases it. A plain flush stops, leaving the rows staged, while free space
 //! is under [`FLUSH_STOP_BYTES`], so the room kept for ops (and a released reserve) is never
-//! spent on staged rows.
+//! spent on staged rows. Rows an op must journal ahead of its own lines stop under the
+//! reserve's size ([`op_drain_may_go_on`]); the op is then refused and they stay staged.
 use crate::paths::Paths;
 use nbm_store::witness::{self, marker_exists, witness_space_low_path};
 use std::fs::{File, OpenOptions};
@@ -235,6 +236,15 @@ pub(crate) fn before_flush(paths: &Paths) -> bool {
     let r = settle(paths, free(paths), LIMITS, Settle::Flush);
     log(&r, LIMITS.floor);
     flush_may_run(&r, LIMITS)
+}
+
+/// Whether rows staged ahead of an op's own lines may still be journaled: free space at or
+/// above the reserve's size, so they never take the room the reserve keeps for the op itself
+/// (whether its file is still there or was released). Never touches the reserve.
+pub(crate) fn op_drain_may_go_on(paths: &Paths) -> bool {
+    let r = settle(paths, free(paths), LIMITS, Settle::Flush);
+    log(&r, LIMITS.floor);
+    r.as_ref().is_ok_and(|(s, _)| s.free >= LIMITS.reserve)
 }
 
 /// Before an op's journal commit, or before recovery finishes an interrupted commit (whose

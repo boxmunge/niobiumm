@@ -544,6 +544,14 @@ pub(crate) fn commit_ordered(
                 }
             }
             Once::Backlog => {
+                // Only an op meets a backlog: `go_on` decides whether rows ahead of it are
+                // drained ([`crate::flush_while::commit_while`]).
+                if go_on.as_mut().is_some_and(|g| !g()) {
+                    return Ok(Drained {
+                        head: ctx.journal.head(),
+                        stopped: true,
+                    });
+                }
                 refuse_drain_over_own_intent(ctx)?;
                 commit_once(ctx, store, None, order, false)?;
             }

@@ -30,6 +30,11 @@ for cmd in 'sh scripts/check-fuzz-inventory.sh' 'sh scripts/check-old-names.sh' 
   'npx playwright install --with-deps chromium' 'npx playwright test'; do
   grep -Fq "$cmd" "$wf" || fail "ci.yml does not run '$cmd'"
 done
+# The DCO gate runs the base commit's copy of the rule and no pull-request code.
+dco=.github/workflows/dco.yml
+grep -Fq 'ref: ${{ github.event.pull_request.base.sha }}' "$dco" || fail "dco.yml's gate does not check out the base commit"
+grep -Fq "GIT_NO_REPLACE_OBJECTS: '1'" "$dco" || fail "dco.yml's gate does not set GIT_NO_REPLACE_OBJECTS"
+grep -Eq '^  dco-script-test:' "$dco" || fail "dco.yml does not run the DCO test in its own job"
 # The conformance job costs capped CI minutes: it runs only on a manual dispatch.
 conf=.github/workflows/conformance.yml
 [ -f "$conf" ] || fail "$conf is missing"

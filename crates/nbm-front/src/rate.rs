@@ -459,16 +459,19 @@ impl MemKey {
 /// A success-path limiter: fixed windows, counted in memory, per realm, within the process's
 /// key budget (`rate_table`). Lost on restart.
 pub struct VolumeLimiter {
+    name: &'static str,
     window: i64,
     table: CountTable<MemKey>,
 }
 
 impl VolumeLimiter {
-    /// The window is non-zero by type, so the window arithmetic never divides by zero.
+    /// The window is non-zero by type, so the window arithmetic never divides by zero. `name`
+    /// is the limiter as the log names it.
     #[must_use]
-    pub fn new(window_secs: NonZeroU32, budget: Arc<KeyBudget>) -> Self {
+    pub fn new(name: &'static str, window_secs: NonZeroU32, budget: Arc<KeyBudget>) -> Self {
         let window = i64::from(window_secs.get());
         Self {
+            name,
             window,
             table: CountTable::new(window, budget),
         }
@@ -476,10 +479,16 @@ impl VolumeLimiter {
 
     /// Counts one request from `key` in `realm` at `now` and says whether it may proceed
     /// under `limit` requests a window. A throttled request is not counted. A new key the key
-    /// budget has no room for (see `rate_table`) is refused until the window ends.
+    /// budget has no room for (see `rate_table`) is refused until the window ends; a new key
+    /// the realm's table has no room for, because every key it holds is at its limit, is let
+    /// through uncounted, and logged.
     pub fn allow(&self, realm: &RealmId, key: &RateKey, now: i64, limit: u32) -> Decision {
         match self.table.add(realm, &MemKey::of(key), now, Some(limit)) {
             Added::Counted(_) => Decision::Allowed,
+            Added::Full => {
+                self.table.note_full(realm, self.name);
+                Decision::Allowed
+            }
             Added::AtCap(_) | Added::Untracked => Decision::Throttled {
                 retry_after: until_window_end(now, self.window),
             },
@@ -530,15 +539,15 @@ impl VolumeLimiters {
     /// All seven count against `budget`.
     #[must_use]
     pub fn new(budget: &Arc<KeyBudget>) -> Self {
-        let limiter = || VolumeLimiter::new(MINUTE, Arc::clone(budget));
+        let limiter = |name| VolumeLimiter::new(name, MINUTE, Arc::clone(budget));
         Self {
-            ceremony_start: limiter(),
-            authorize: limiter(),
-            token_per_client: limiter(),
-            userinfo: limiter(),
-            gate_callback: limiter(),
-            passkey_changes: VolumeLimiter::new(TEN_MINUTES, Arc::clone(budget)),
-            passkey_renames: VolumeLimiter::new(TEN_MINUTES, Arc::clone(budget)),
+            ceremony_start: limiter("ceremony_start"),
+            authorize: limiter("authorize"),
+            token_per_client: limiter("token_per_client"),
+            userinfo: limiter("userinfo"),
+            gate_callback: limiter("gate_callback"),
+            passkey_changes: VolumeLimiter::new("passkey_changes", TEN_MINUTES, Arc::clone(budget)),
+            passkey_renames: VolumeLimiter::new("passkey_renames", TEN_MINUTES, Arc::clone(budget)),
         }
     }
 

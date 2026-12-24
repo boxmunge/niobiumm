@@ -161,14 +161,15 @@ fn a_table_at_its_share_never_drops_keys_at_their_cap() {
         }
         assert_eq!(t.add(&a, &k, T0, Some(3)), Added::AtCap(3));
     }
-    // A new key finds every held key at the cap: it is refused, and they stay at it.
-    assert_eq!(t.add(&a, &9, T0, Some(3)), Added::Untracked);
+    // A new key finds every held key at the cap: it is not counted, and they stay at it.
+    assert_eq!(t.add(&a, &9, T0, Some(3)), Added::Full);
     // So is one counted without a cap, or under a higher one.
-    assert_eq!(t.add(&a, &10, T0, None), Added::Untracked);
-    assert_eq!(t.add(&a, &11, T0, Some(10)), Added::Untracked);
+    assert_eq!(t.add(&a, &10, T0, None), Added::Full);
+    assert_eq!(t.add(&a, &11, T0, Some(10)), Added::Full);
     for k in 0..4 {
         assert_eq!(t.add(&a, &k, T0, Some(3)), Added::AtCap(3));
     }
+    assert_eq!(t.len(&a), 4);
     // The next window starts afresh.
     assert_eq!(t.add(&a, &9, T0 + 60, Some(3)), Added::Counted(1));
 }
@@ -275,4 +276,51 @@ fn the_stated_memory_bound_covers_the_key_budget() {
     // A hash table holds at most about 2.3 slots per entry (7/8 load, power-of-two sizes).
     let worst = MAX_COUNTED_KEYS * 23 / 10 * entry;
     assert!(u64::try_from(worst).unwrap() <= MAX_COUNTS_BYTES, "{worst}");
+}
+
+#[test]
+fn a_realm_table_full_of_addresses_at_their_limit_still_lets_new_addresses_through() {
+    let (log, cap) = Logger::capture();
+    let budget = KeyBudget::new(log);
+    let volume = VolumeLimiters::new(&budget);
+    let (a, b) = (realm_n(1), realm_n(2));
+    let gate = &volume.gate_callback;
+    let limit = crate::rate::GATE_CALLBACK;
+    // Every key the realm's table can hold, each at its limit.
+    let mut n = 0;
+    while gate.keys(&a) < MAX_COUNTED_KEYS.div_ceil(4) / TABLES {
+        for _ in 0..limit {
+            assert_eq!(gate.allow(&a, &ip(n), T0, limit), Decision::Allowed);
+        }
+        n += 1;
+    }
+    let full = gate.keys(&a);
+    // A new address is let through, and not counted.
+    for _ in 0..(limit + 5) {
+        assert_eq!(gate.allow(&a, &ip(100_000), T0, limit), Decision::Allowed);
+    }
+    assert_eq!(gate.keys(&a), full);
+    // Addresses at their limit stay refused until the window ends.
+    for held in [0, n - 1] {
+        assert!(matches!(
+            gate.allow(&a, &ip(held), T0, limit),
+            Decision::Throttled { .. }
+        ));
+    }
+    // The owner is told which realm and limiter, once a minute.
+    let lines = cap.lines();
+    let capped: Vec<_> = lines
+        .iter()
+        .filter(|l| l["event"] == "rate_table_capped")
+        .collect();
+    assert_eq!(capped.len(), 1);
+    let msg = capped[0]["msg"].as_str().unwrap();
+    assert!(
+        msg.contains(&a.to_string()) && msg.contains("gate_callback"),
+        "{msg}"
+    );
+    assert!(!lines.iter().any(|l| l["event"] == "rate_memory_full"));
+    // Another realm, and the next window, count as usual.
+    assert_eq!(gate.allow(&b, &ip(0), T0, limit), Decision::Allowed);
+    assert_eq!(gate.allow(&a, &ip(0), T0 + 60, limit), Decision::Allowed);
 }

@@ -54,7 +54,8 @@ impl BrowserFailures {
     pub fn record(&self, realm: &RealmId, key: &BrowserKey, now: i64) -> Decision {
         match self.table.add(realm, key, now, None) {
             Added::Counted(n) | Added::AtCap(n) => Self::decide(n, now),
-            Added::Untracked => Decision::Throttled {
+            // `Full` needs a cap, and this table is given none.
+            Added::Untracked | Added::Full => Decision::Throttled {
                 retry_after: until_window_end(now, BROWSER_WINDOW),
             },
         }
@@ -108,7 +109,8 @@ impl AddressOverflow {
     pub fn record(&self, realm: &RealmId, key: &[u8; 32], window: i64, now: i64) -> Option<u32> {
         match self.table(window).add(realm, key, now, None) {
             Added::Counted(n) | Added::AtCap(n) => Some(n),
-            Added::Untracked => None,
+            // `Full` needs a cap, and this table is given none.
+            Added::Untracked | Added::Full => None,
         }
     }
 

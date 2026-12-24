@@ -7,7 +7,9 @@
 mod common;
 use common::views::*;
 use common::*;
-use nbm_admin::wal_verdict::{age_failures, main_file_reads, UNSETTLED_LIMIT};
+use nbm_admin::wal_verdict::{
+    age_failures, main_file_reads, quiet_failures, UNSETTLED_LIMIT, WAL_CEILING,
+};
 use serde_json::json;
 use std::time::Duration;
 
@@ -185,5 +187,73 @@ async fn a_store_locked_by_another_connection_reads_as_starting() {
     assert!(codes.contains(&"store_unsettled".to_owned()), "{h}");
     assert!(!codes.contains(&"store_schema_tampered".to_owned()), "{h}");
     drop(lock);
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+}
+
+/// Two failed reads of a store far apart, with none in between, are two short runs: the
+/// realm reads `store_unsettled`, not `store_unreadable`.
+#[tokio::test]
+async fn isolated_failed_reads_far_apart_are_not_one_long_run() {
+    let (env, _s) = two_realms().await;
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    assert_eq!(status_of(&admin, "shop").await["state"], "starting");
+    quiet_failures(&env.store_path(SHOP), UNSETTLED_LIMIT * 2);
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let codes = warning_codes(&h, "shop");
+    assert!(codes.contains(&"store_unsettled".to_owned()), "{h}");
+    assert!(!codes.contains(&"store_unreadable".to_owned()), "{h}");
+    // Failures that keep coming for the limit still read as unreadable.
+    age_failures(&env.store_path(SHOP), UNSETTLED_LIMIT);
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert!(
+        warning_codes(&h, "shop").contains(&"store_unreadable".to_owned()),
+        "{h}"
+    );
+    drop(lock);
+    assert_eq!(status_of(&admin, "shop").await["state"], "ready");
+}
+
+/// A `-wal` far larger than any store's own is not opened: the realm is `starting` with
+/// `store_unsettled` naming its size, and is ready again once it is gone.
+#[tokio::test]
+async fn an_oversized_wal_is_not_opened() {
+    let (env, _s) = two_realms().await;
+    let front = front_with_frames(&env, SHOP);
+    let wal = env.lib(&format!("data/realms/{SHOP}.sqlite-wal"));
+    // Past the ceiling with holes, which take no disk space.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .unwrap()
+        .set_len(WAL_CEILING + 4096)
+        .unwrap();
+    let admin = env.start_admin(LONG).await;
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(health_realm(&h, "shop")["state"], "starting", "{h}");
+    let unsettled: Vec<_> = health_realm(&h, "shop")["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|w| w["code"] == "store_unsettled")
+        .cloned()
+        .collect();
+    assert_eq!(unsettled.len(), 1, "{h}");
+    assert!(
+        unsettled[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("-wal is"),
+        "{h}"
+    );
+    assert_eq!(health_realm(&h, "blog")["state"], "ready", "{h}");
+    // Once the frames are checkpointed and the -wal emptied, the realm is ready.
+    front
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
 }

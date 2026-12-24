@@ -168,9 +168,43 @@ fn the_main_file_is_read_with_views_off_and_its_schema_checked() {
     )
     .unwrap();
     drop(c);
+    // A schema that stays changed on an unchanged file is a finding, not a read error.
     let e = main_file_generation(&path, &id()).unwrap_err();
-    assert!(!matches!(e, StoreError::Tampered(_)), "{e}");
-    assert!(e.to_string().contains("schema check failed"), "{e}");
+    assert!(
+        matches!(&e, StoreError::Tampered(m) if m.contains("schema check failed")),
+        "{e}"
+    );
+}
+
+/// A schema check that fails while the file keeps changing (as during a checkpoint) is a
+/// read error, read again later, never a finding.
+#[test]
+fn a_schema_check_failing_on_a_changing_file_is_a_read_error() {
+    let d = tempfile::tempdir().unwrap();
+    let path = new_store(d.path(), [1; 32]);
+    let c = Connection::open(&path).unwrap();
+    c.execute_batch("CREATE TABLE extra (x);").unwrap();
+    drop(c);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let toucher = {
+        let (stop, path) = (stop.clone(), path.clone());
+        std::thread::spawn(move || {
+            use std::os::unix::fs::PermissionsExt;
+            let mut mode = 0o640;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                mode ^= 0o004;
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let e = main_file_generation(&path, &id()).unwrap_err();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    toucher.join().unwrap();
+    assert!(
+        matches!(&e, StoreError::Io { .. }) && e.to_string().contains("schema check failed"),
+        "{e}"
+    );
 }
 
 /// An open that keeps the `-wal` leaves its frames and the main file as they were even when

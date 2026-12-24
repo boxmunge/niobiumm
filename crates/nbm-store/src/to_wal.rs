@@ -86,11 +86,23 @@ pub fn meta_unless_wal(path: &Path, realm_id: &RealmId) -> Result<Option<Meta>, 
 
 /// Copies a store that is not in WAL mode into `dest`, byte for byte, while the read guard
 /// keeps every writer out, after checking its schema. Returns the source's [`FileId`] as it
-/// was copied, or `None` (nothing copied) when the store is in WAL mode.
+/// was copied, or `None` (nothing copied) when the store is in WAL mode. The main file is
+/// read through a descriptor of admin's own, so the whole copy runs while no other
+/// connection on the store is open in this process (`open_conns`): the guard and that
+/// descriptor are both closed before another can open.
 ///
 /// # Errors
-/// `Tampered` / `TooNew` as an Admin open; `Io` / `Sqlite` otherwise.
+/// `Tampered` / `TooNew` as an Admin open; `Io` / `Sqlite` otherwise, `Io` also while a
+/// connection on the store stays open (read again).
 pub fn copy_unless_wal(
+    path: &Path,
+    realm_id: &RealmId,
+    dest: &mut File,
+) -> Result<Option<FileId>, StoreError> {
+    crate::open_conns::read_outside_sqlite(path, || copy_guarded(path, realm_id, dest))?
+}
+
+fn copy_guarded(
     path: &Path,
     realm_id: &RealmId,
     dest: &mut File,
@@ -115,15 +127,15 @@ pub fn copy_unless_wal(
         rustix::fs::Mode::empty(),
     )
     .map_err(|e| io(e.into()))?;
-    let mut src = File::from(fd);
-    let m = src.metadata().map_err(io)?;
-    if !m.file_type().is_file() {
+    let st = rustix::fs::fstat(&fd).map_err(|e| io(e.into()))?;
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
         return Err(StoreError::Tampered(format!(
             "{} is not a regular file",
             path.display()
         )));
     }
-    let id = FileId::of(&m);
+    let id = file_id(&st).map_err(io)?;
+    let mut src = File::from(fd);
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let n = src.read(&mut buf).map_err(io)?;
@@ -135,6 +147,36 @@ pub fn copy_unless_wal(
     dest.sync_all().map_err(io)?;
     drop(guard);
     Ok(Some(id))
+}
+
+/// A file's [`FileId`] from a `stat` of it, which admin compares with another taken the same
+/// way (`fstat` of the copied descriptor, `fstatat` of the name, which opens nothing).
+///
+/// # Errors
+/// `InvalidData` when a field is out of range.
+pub fn file_id(st: &rustix::fs::Stat) -> std::io::Result<FileId> {
+    fn wide<T: TryInto<i64>>(v: T) -> std::io::Result<i64> {
+        v.try_into().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stat field out of range")
+        })
+    }
+    let unsigned = |v: i64| {
+        u64::try_from(v).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "stat field out of range")
+        })
+    };
+    #[allow(clippy::useless_conversion)]
+    Ok(FileId::from_parts(
+        (
+            unsigned(wide(st.st_dev)?)?,
+            u64::try_from(st.st_ino).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "stat field out of range")
+            })?,
+        ),
+        unsigned(wide(st.st_size)?)?,
+        (wide(st.st_mtime)?, wide(st.st_mtime_nsec)?),
+        (wide(st.st_ctime)?, wide(st.st_ctime_nsec)?),
+    ))
 }
 
 /// Checks the copy at `copy` (schema hash, `meta`, `PRAGMA integrity_check`), puts it in

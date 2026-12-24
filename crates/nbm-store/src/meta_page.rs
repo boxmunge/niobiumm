@@ -21,14 +21,7 @@ pub(crate) type Row = (String, Vec<u8>, Option<i64>);
 /// # Errors
 /// `Io` while a connection on `path` is open (read again on the next check).
 pub(crate) fn read(path: &Path) -> Result<Option<Row>, StoreError> {
-    crate::open_conns::without_connections(path, || read_file(path)).ok_or_else(|| {
-        StoreError::io(
-            path,
-            std::io::Error::other(
-                "a connection on the store is open in admin, so its main file is not read outside SQLite now; it is read again on the next check",
-            ),
-        )
-    })
+    crate::open_conns::read_outside_sqlite(path, || read_file(path))
 }
 
 /// `meta` is rooted at page 2, where every store keeps it (it is the first table the first

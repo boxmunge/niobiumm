@@ -120,10 +120,12 @@ fn r26_reuse_end_to_end() {
     let mut br = Browser::new(&h, "192.0.2.52");
     let (app, _auth) = enrolled(&h, &mut br, "acme", "Ann");
     let g = grant(&h, &mut br, &app);
-    let first = refresh(&h, "acme", &app, tok(&g, "refresh_token"));
+    let second = refresh(&h, "acme", &app, tok(&g, "refresh_token"));
+    assert_eq!(second.0, 200, "{}", second.1);
+    let first = refresh(&h, "acme", &app, tok(&second.1, "refresh_token"));
     assert_eq!(first.0, 200, "{}", first.1);
 
-    // The old token again is reuse: it revokes the family, the winner's token included.
+    // A token two generations old is reuse: it revokes the family, the newest token included.
     assert_error(
         &refresh(&h, "acme", &app, tok(&g, "refresh_token")),
         400,

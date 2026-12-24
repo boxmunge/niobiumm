@@ -5,19 +5,21 @@ use nbm_store::families::{create_first, NewFamily, OFFLINE_ABSOLUTE, OFFLINE_IDL
 use nbm_store::members::revoke_family;
 use nbm_store::refresh::*;
 use nbm_store::sessions::{self, amr_for, EndReason, EndScope, NewSession};
-use nbm_store::Store;
+use nbm_store::{Store, StoreError};
 use nbm_testkit::seed::member_sql;
 use nbm_types::{ClientId, Ulid, UserId};
 
 const USER: &str = "01jf1000000000000000000001";
 const SID: &str = "01jf5500000000000000000077";
-const FAMILY: &str = "01jf2000000000000000000001";
+const KEY: FamilyKey = [0x11; 32];
 const GID: &str = "01jf2000000000000000000002";
 const CLIENT: &str = "cl_01jf0000000000000000000002";
 const NOW: i64 = 5_000;
 const SESSION: [u8; 32] = [3; 32];
-const OLD: [u8; 32] = [7; 32];
-const NEW: [u8; 32] = [8; 32];
+/// Token hashes by generation.
+const T0: [u8; 32] = [7; 32];
+const T1: [u8; 32] = [8; 32];
+const T2: [u8; 32] = [9; 32];
 
 fn ulid(s: &str) -> Ulid {
     Ulid::parse(s).unwrap()
@@ -55,7 +57,7 @@ fn store() -> (tempfile_dir::Dir, Store) {
 fn with_family(offline: bool) -> (tempfile_dir::Dir, Store) {
     let (d, mut s) = store();
     let f = NewFamily {
-        family_id: ulid(FAMILY),
+        family: KEY,
         public_gid: ulid(GID),
         client_id: ClientId::parse(CLIENT).unwrap(),
         user_id: user(),
@@ -66,31 +68,55 @@ fn with_family(offline: bool) -> (tempfile_dir::Dir, Store) {
         now: NOW,
         session_absolute: NOW + 1_000,
     };
-    s.write_tx(|tx| create_first(tx, &f, &OLD)).unwrap();
+    s.write_tx(|tx| create_first(tx, &f, &T0)).unwrap();
     (d, s)
 }
 
-fn find_at(s: &Store, h: &[u8; 32], epoch: Option<i64>) -> Option<RefreshRow> {
-    s.read_tx(|tx| find(tx, h, epoch)).unwrap()
+fn presented(generation: u32, token_hash: [u8; 32]) -> Presented {
+    Presented {
+        family: KEY,
+        generation,
+        token_hash,
+    }
 }
 
-fn rotate_at(s: &mut Store, now: i64, idle: Option<i64>) -> bool {
-    s.write_tx(|tx| rotate(tx, &OLD, &NEW, &ulid(FAMILY), now, idle))
+fn find_at(s: &Store, g: u32, h: [u8; 32], now: i64) -> Option<RefreshRow> {
+    s.read_tx(|tx| find(tx, &presented(g, h), now, None))
         .unwrap()
 }
 
-/// `(token_hash, parent_hash, used_at)`.
-type TokenRow = (Vec<u8>, Option<Vec<u8>>, Option<i64>);
+fn standing_at(s: &Store, g: u32, h: [u8; 32], now: i64) -> Standing {
+    find_at(s, g, h, now).unwrap().standing
+}
+
+/// Finds the token `(g, h)` and rotates from it to `new`, in one transaction.
+fn rotate_from(
+    s: &mut Store,
+    (g, h): (u32, [u8; 32]),
+    new: [u8; 32],
+    now: i64,
+    idle: Option<i64>,
+) -> Option<Rotation> {
+    s.write_tx(|tx| {
+        let row = find(tx, &presented(g, h), now, None)?.unwrap();
+        rotate(tx, &row, &new, now, idle)
+    })
+    .unwrap()
+}
+
+/// `(token_hash, parent_hash, used_at, created_at)` by generation.
+type TokenRow = (Vec<u8>, Option<Vec<u8>>, Option<i64>, i64);
 
 fn token_rows(s: &Store) -> Vec<TokenRow> {
     s.read_tx(|tx| {
         let mut st = tx
             .prepare(
-                "SELECT token_hash, parent_hash, used_at FROM refresh_tokens ORDER BY token_hash",
+                "SELECT token_hash, parent_hash, used_at, created_at FROM refresh_tokens \
+                 ORDER BY created_at",
             )
             .unwrap();
         let rows = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -102,11 +128,11 @@ fn token_rows(s: &Store) -> Vec<TokenRow> {
 #[test]
 fn find_reads_the_family() {
     let (_d, s) = with_family(true);
-    let row = find_at(&s, &OLD, None).unwrap();
+    let row = find_at(&s, 0, T0, NOW).unwrap();
     assert_eq!(
         row,
         RefreshRow {
-            family_id: ulid(FAMILY),
+            family: KEY,
             public_gid: ulid(GID),
             client_id: ClientId::parse(CLIENT).unwrap(),
             user_id: user(),
@@ -117,27 +143,39 @@ fn find_reads_the_family() {
             idle_expires_at: NOW + OFFLINE_IDLE,
             absolute_expires_at: NOW + OFFLINE_ABSOLUTE,
             revoked: false,
-            used: false,
+            standing: Standing::Current,
+            tokens: Tokens {
+                generation: 0,
+                current: T0,
+                previous: None,
+            },
         }
     );
-    assert_eq!(find_at(&s, &[9; 32], None), None);
+    let other = Presented {
+        family: [0x12; 32],
+        ..presented(0, T0)
+    };
+    assert_eq!(s.read_tx(|tx| find(tx, &other, NOW, None)).unwrap(), None);
+    assert_eq!(standing_at(&s, 0, T1, NOW), Standing::Unrecognised);
+    assert_eq!(standing_at(&s, 1, T1, NOW), Standing::Unrecognised);
 }
 
 #[test]
-fn rotate_marks_used_and_chains() {
+fn rotate_moves_to_the_next_generation() {
     let (_d, mut s) = with_family(false);
-    assert!(rotate_at(&mut s, NOW + 10, None));
+    let r = rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    assert_eq!((r.after, r.before.generation), (T1, 0));
     assert_eq!(
         token_rows(&s),
         vec![
-            (OLD.to_vec(), None, Some(NOW + 10)),
-            (NEW.to_vec(), Some(OLD.to_vec()), None),
+            (T0.to_vec(), None, Some(NOW + 10), 0),
+            (T1.to_vec(), Some(T0.to_vec()), None, 1),
         ]
     );
-    assert!(!find_at(&s, &NEW, None).unwrap().used);
-    assert!(find_at(&s, &OLD, None).unwrap().used);
+    let row = find_at(&s, 1, T1, NOW + 10).unwrap();
+    assert_eq!(row.standing, Standing::Current);
+    assert_eq!(row.next_generation(), Some(2));
     // A session-bound family's lifetimes do not move.
-    let row = find_at(&s, &NEW, None).unwrap();
     assert_eq!(
         (row.idle_expires_at, row.absolute_expires_at),
         (NOW + 1_000, NOW + 1_000)
@@ -147,36 +185,84 @@ fn rotate_marks_used_and_chains() {
 #[test]
 fn rotate_refuses_idle_for_session_bound() {
     let (_d, mut s) = with_family(false);
-    let refused = s.write_tx(|tx| rotate(tx, &OLD, &NEW, &ulid(FAMILY), NOW + 10, Some(NOW + 99)));
-    assert!(matches!(refused, Err(nbm_store::StoreError::Refused(_))));
+    let refused = s.write_tx(|tx| {
+        let row = find(tx, &presented(0, T0), NOW, None)?.unwrap();
+        rotate(tx, &row, &T1, NOW + 10, Some(NOW + 99))
+    });
+    assert!(matches!(refused, Err(StoreError::Refused(_))));
     assert_eq!(
         token_rows(&s),
-        vec![(OLD.to_vec(), None, None)],
+        vec![(T0.to_vec(), None, None, 0)],
         "rolled back"
     );
 }
 
+/// A copied token used first, then the real one days later: the late one is an older
+/// generation, so it is a reuse however long it waited. A family keeps two token rows at most.
 #[test]
-fn rotate_twice_second_false_and_no_write() {
+fn an_older_generation_is_a_reuse_however_late_it_comes() {
     let (_d, mut s) = with_family(true);
-    assert!(rotate_at(&mut s, NOW + 10, Some(NOW + 10 + OFFLINE_IDLE)));
+    let t = |i: u32| {
+        let mut h = [0u8; 32];
+        h[..4].copy_from_slice(&i.to_be_bytes());
+        h[31] = 1;
+        h
+    };
+    rotate_from(&mut s, (0, T0), t(1), NOW + 1, None).unwrap();
+    for g in 1..500u32 {
+        rotate_from(&mut s, (g, t(g)), t(g + 1), NOW + 1 + i64::from(g), None).unwrap();
+        assert!(token_rows(&s).len() <= 2);
+    }
+    let later = NOW + 4 * 86_400;
+    assert_eq!(standing_at(&s, 0, T0, later), Standing::Older);
+    assert_eq!(standing_at(&s, 498, t(498), later), Standing::Older);
+    assert_eq!(standing_at(&s, 499, t(499), later), Standing::Older);
+    assert_eq!(standing_at(&s, 500, t(500), later), Standing::Current);
+    assert_eq!(standing_at(&s, 501, t(501), later), Standing::Unrecognised);
+    assert_eq!(token_rows(&s).len(), 2);
+}
+
+/// The previous generation's token, back within the retry window, is a retry: its rotation
+/// replaces the current token in the same generation. The window runs from the rotation.
+#[test]
+fn a_retry_replaces_the_current_token_within_the_window() {
+    let (_d, mut s) = with_family(true);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    let inside = NOW + 10 + RETRY_WINDOW_SECS - 1;
+    let row = find_at(&s, 0, T0, inside).unwrap();
+    assert_eq!(
+        (row.standing, row.next_generation()),
+        (Standing::Retry, Some(1))
+    );
+    rotate_from(&mut s, (0, T0), T2, inside, None).unwrap();
+    assert_eq!(
+        token_rows(&s),
+        vec![
+            (T0.to_vec(), None, Some(NOW + 10), 0),
+            (T2.to_vec(), Some(T0.to_vec()), None, 1),
+        ]
+    );
+    assert_eq!(standing_at(&s, 1, T2, inside), Standing::Current);
+    assert_eq!(standing_at(&s, 1, T1, inside), Standing::Unrecognised);
+    assert_eq!(
+        standing_at(&s, 0, T0, NOW + 10 + RETRY_WINDOW_SECS),
+        Standing::Older
+    );
+}
+
+#[test]
+fn a_rotation_from_tokens_read_before_a_change_writes_nothing() {
+    let (_d, mut s) = with_family(true);
+    let stale = find_at(&s, 0, T0, NOW).unwrap();
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, Some(NOW + 10 + OFFLINE_IDLE)).unwrap();
     let before = token_rows(&s);
-    let lifetimes = find_at(&s, &NEW, None).unwrap().idle_expires_at;
+    let idle = find_at(&s, 1, T1, NOW + 10).unwrap().idle_expires_at;
     let again = s
-        .write_tx(|tx| {
-            rotate(
-                tx,
-                &OLD,
-                &[9; 32],
-                &ulid(FAMILY),
-                NOW + 20,
-                Some(NOW + 999_999),
-            )
-        })
+        .write_tx(|tx| rotate(tx, &stale, &T2, NOW + 20, Some(NOW + 999_999)))
         .unwrap();
-    assert!(!again);
+    assert_eq!(again, None);
     assert_eq!(token_rows(&s), before);
-    assert_eq!(find_at(&s, &NEW, None).unwrap().idle_expires_at, lifetimes);
+    assert_eq!(find_at(&s, 1, T1, NOW + 20).unwrap().idle_expires_at, idle);
 }
 
 #[test]
@@ -185,65 +271,74 @@ fn offline_rotation_idle_capped_at_absolute() {
     let absolute = NOW + OFFLINE_ABSOLUTE;
     let now = absolute - 100;
     let until = (now + OFFLINE_IDLE).min(absolute);
-    assert!(rotate_at(&mut s, now, Some(until)));
-    let row = find_at(&s, &NEW, None).unwrap();
+    rotate_from(&mut s, (0, T0), T1, now, Some(until)).unwrap();
+    let row = find_at(&s, 1, T1, now).unwrap();
     assert_eq!(row.idle_expires_at, absolute);
     assert_eq!(row.absolute_expires_at, absolute);
 }
 
 #[test]
-fn undo_rotation_restores_old_token() {
+fn undo_rotation_puts_the_tokens_back() {
     let (_d, mut s) = with_family(true);
-    assert!(rotate_at(&mut s, NOW + 10, Some(NOW + 10 + OFFLINE_IDLE)));
-    let undone = s
-        .write_tx(|tx| undo_rotation(tx, &OLD, &NEW, &ulid(FAMILY)))
-        .unwrap();
-    assert!(undone);
-    assert_eq!(token_rows(&s), vec![(OLD.to_vec(), None, None)]);
-    assert!(!find_at(&s, &OLD, None).unwrap().used);
-    assert_eq!(find_at(&s, &NEW, None), None);
+    rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    let before = token_rows(&s);
+    let r = rotate_from(&mut s, (1, T1), T2, NOW + 20, None).unwrap();
+    assert!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(token_rows(&s), before);
+    // A retry's rotation is undone the same way.
+    let r = rotate_from(&mut s, (0, T0), T2, NOW + 20, None).unwrap();
+    assert!(s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
+    assert_eq!(token_rows(&s), before);
     // The same token rotates again.
-    assert!(rotate_at(&mut s, NOW + 20, None));
+    assert!(rotate_from(&mut s, (1, T1), T2, NOW + 30, None).is_some());
 }
 
 #[test]
 fn undo_refused_when_family_revoked() {
     let (_d, mut s) = with_family(true);
-    assert!(rotate_at(&mut s, NOW + 10, None));
+    let r = rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
     s.write_tx(|tx| revoke_family(tx, GID, "reuse", NOW + 11))
         .unwrap();
     let before = token_rows(&s);
-    let undone = s
-        .write_tx(|tx| undo_rotation(tx, &OLD, &NEW, &ulid(FAMILY)))
-        .unwrap();
-    assert!(!undone);
+    assert!(!s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
     assert_eq!(token_rows(&s), before);
-    assert!(find_at(&s, &OLD, None).unwrap().used);
 }
 
 #[test]
-fn undo_refused_when_new_token_used() {
+fn undo_refused_once_the_new_token_rotated() {
     let (_d, mut s) = with_family(true);
-    assert!(rotate_at(&mut s, NOW + 10, None));
-    s.write_tx(|tx| rotate(tx, &NEW, &[9; 32], &ulid(FAMILY), NOW + 11, None))
-        .unwrap();
+    let r = rotate_from(&mut s, (0, T0), T1, NOW + 10, None).unwrap();
+    rotate_from(&mut s, (1, T1), T2, NOW + 11, None).unwrap();
     let before = token_rows(&s);
-    let undone = s
-        .write_tx(|tx| undo_rotation(tx, &OLD, &NEW, &ulid(FAMILY)))
-        .unwrap();
-    assert!(!undone);
+    assert!(!s.write_tx(|tx| undo_rotation(tx, &r)).unwrap());
     assert_eq!(token_rows(&s), before);
 }
 
 #[test]
 fn find_respects_restore_epoch() {
+    let (_d, s) = with_family(true);
+    let at = |epoch| {
+        s.read_tx(|tx| find(tx, &presented(0, T0), NOW, epoch))
+            .unwrap()
+    };
+    assert!(at(Some(NOW)).is_some());
+    assert_eq!(at(Some(NOW + 1)), None);
+}
+
+#[test]
+fn a_family_with_two_current_tokens_is_refused_loudly() {
     let (_d, mut s) = with_family(true);
-    assert!(find_at(&s, &OLD, Some(NOW)).is_some());
-    assert_eq!(find_at(&s, &OLD, Some(NOW + 1)), None);
-    // A token minted after the epoch in a family created before it is still refused.
-    assert!(rotate_at(&mut s, NOW + 10, None));
-    assert_eq!(find_at(&s, &NEW, Some(NOW + 5)), None);
-    assert!(find_at(&s, &NEW, Some(NOW)).is_some());
+    s.write_tx(|tx| {
+        tx.execute(
+            "INSERT INTO refresh_tokens VALUES (?1, ?2, NULL, NULL, 0)",
+            rusqlite::params![T1.as_slice(), family_text(&KEY)],
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let got = s.read_tx(|tx| find(tx, &presented(0, T0), NOW, None));
+    assert!(matches!(got, Err(StoreError::Tampered(_))), "{got:?}");
 }
 
 fn live_at(s: &Store, now: i64, epoch: Option<i64>) -> Option<LiveFamily> {
@@ -384,58 +479,4 @@ fn credential_alive_needs_the_users_row() {
     })
     .unwrap();
     assert!(!alive(&s, &user(), 1), "removed");
-}
-
-/// A used token stays findable (so reuse is still seen) for `USED_TOKEN_KEPT_SECS` after its
-/// rotation; a later rotation removes it, and the family's newer tokens stay.
-#[test]
-fn rotation_keeps_used_tokens_only_for_the_window() {
-    let (_d, mut s) = with_family(true);
-    let fam = ulid(FAMILY);
-    let t = |i: u8| [100 + i; 32];
-    // OLD -> t0 at NOW+1, t0 -> t1 at NOW+2: two used tokens from the start.
-    s.write_tx(|tx| rotate(tx, &OLD, &t(0), &fam, NOW + 1, None))
-        .unwrap();
-    s.write_tx(|tx| rotate(tx, &t(0), &t(1), &fam, NOW + 2, None))
-        .unwrap();
-    // Just inside the window both are kept and read as used.
-    let inside = NOW + 1 + USED_TOKEN_KEPT_SECS;
-    s.write_tx(|tx| rotate(tx, &t(1), &t(2), &fam, inside, None))
-        .unwrap();
-    assert!(find_at(&s, &OLD, None).unwrap().used);
-    assert!(find_at(&s, &t(0), None).unwrap().used);
-    // Past it, the next rotation removes the ones rotated more than the window ago.
-    let past = NOW + 3 + USED_TOKEN_KEPT_SECS;
-    s.write_tx(|tx| rotate(tx, &t(2), &t(3), &fam, past, None))
-        .unwrap();
-    assert_eq!(find_at(&s, &OLD, None), None);
-    assert_eq!(find_at(&s, &t(0), None), None);
-    assert!(find_at(&s, &t(1), None).unwrap().used);
-    assert!(find_at(&s, &t(2), None).unwrap().used);
-    assert!(!find_at(&s, &t(3), None).unwrap().used);
-}
-
-/// However many used tokens a family built up, each rotation removes several of its old ones,
-/// so the tail shrinks rather than growing by one per rotation.
-#[test]
-fn rotation_shrinks_a_long_tail_of_old_tokens() {
-    let (_d, mut s) = with_family(true);
-    s.write_tx(|tx| {
-        tx.execute_batch(&format!(
-            "DELETE FROM refresh_tokens; \
-             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) \
-             INSERT INTO refresh_tokens (token_hash, family_id, parent_hash, used_at, created_at) \
-             SELECT randomblob(32), '{FAMILY}', NULL, {NOW}, {NOW} FROM n;"
-        ))
-        .unwrap();
-        tx.execute(
-            "INSERT INTO refresh_tokens VALUES (?1, ?2, NULL, NULL, ?3)",
-            rusqlite::params![OLD.as_slice(), FAMILY, NOW],
-        )
-        .unwrap();
-        Ok(())
-    })
-    .unwrap();
-    assert!(rotate_at(&mut s, NOW + USED_TOKEN_KEPT_SECS + 10, None));
-    assert_eq!(token_rows(&s).len(), 102 - 16);
 }

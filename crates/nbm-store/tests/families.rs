@@ -31,7 +31,7 @@ fn store() -> (tempfile_dir::Dir, nbm_store::Store) {
 
 fn family(offline: bool) -> NewFamily {
     NewFamily {
-        family_id: Ulid::parse("01jf2000000000000000000001").unwrap(),
+        family: [0x11; 32],
         public_gid: Ulid::parse("01jf2000000000000000000002").unwrap(),
         client_id: ClientId::parse("cl_01jf0000000000000000000002").unwrap(),
         user_id: UserId::parse(USER).unwrap(),

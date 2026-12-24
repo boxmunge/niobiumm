@@ -7,8 +7,9 @@
 //! `not_delivered`.
 use super::claims::{self, TOKEN_TTL};
 use super::client_auth::{self, Presented};
-use super::grant::{broken, new_refresh, refresh_hash};
+use super::grant::broken;
 use super::mint::{self, Minted};
+use super::refresh_token::{self, Salt, Secret};
 use super::{invalid_request, no_store_json, oauth_error, unavailable, Form, ROUTE};
 use crate::audit_origin::Origin;
 use crate::ceremony::engine::random_ulid;
@@ -21,7 +22,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use nbm_store::families::{self, OFFLINE_IDLE};
 use nbm_store::members::{self, UserState};
-use nbm_store::refresh::{self, RefreshRow};
+use nbm_store::refresh::{self, RefreshRow, Rotation, Standing};
 use nbm_store::{audit, sessions, StoreError};
 use nbm_types::{ClientId, NbmError, RoleName, Ulid, UserId};
 use rusqlite::Transaction;
@@ -42,7 +43,9 @@ enum Refusal {
 /// What a committed rotation hands to signing.
 struct Granted {
     user: UserId,
-    family_id: Ulid,
+    /// The new refresh token.
+    token: String,
+    rotation: Rotation,
     gid: Ulid,
     offline: bool,
     sid: Ulid,
@@ -58,8 +61,9 @@ type Outcome = Result<Granted, Refusal>;
 /// Everything the transaction needs from the request, owned so it can move into the store's
 /// blocking pool.
 struct Ask {
-    old: [u8; 32],
-    new: [u8; 32],
+    presented: refresh::Presented,
+    secret: Secret,
+    salt: Salt,
     client: ClientId,
     allowed: Vec<RoleName>,
     active: Vec<RoleName>,
@@ -100,18 +104,19 @@ async fn run(
     let text = form
         .get("refresh_token")
         .ok_or_else(|| invalid_request(MISSING))?;
-    let Some(old) = refresh_hash(text) else {
+    let Some((presented, secret)) = refresh_token::parse(text) else {
         return Err(invalid_grant());
     };
-    let (token, new) = new_refresh().map_err(down)?;
+    let salt = refresh_token::new_salt().map_err(down)?;
     // Drawn before the rotation commits: no failure between commit and signing may skip the
     // undo.
     let jti = random_ulid().map_err(down)?;
     let origin = Origin::new(realm, ip, rid);
     let now = origin.at;
     let ask = Ask {
-        old,
-        new,
+        presented,
+        secret,
+        salt,
         client: client.client_id,
         allowed: client.allowed_roles.clone(),
         active: claims::active_roles(realm),
@@ -120,7 +125,6 @@ async fn run(
         idle: idle_seconds(realm).map_err(down)?,
         origin,
     };
-    let (old, new) = (ask.old, ask.new);
     let (state2, realm2, cid) = (state.clone(), realm.clone(), client.client_id);
     // The rotation and the signing keep the request's deadline in the task; the undo after a
     // stopped request does not, so it always gets to run.
@@ -134,7 +138,7 @@ async fn run(
     let out = mint::detached(work, move |out| async move {
         if let Ok(Ok(d)) = out {
             let e = mint::not_delivered();
-            let e = undo(&late, old, new, d.family_id, d.gid, now, e).await;
+            let e = undo(&late, d.rotation, d.gid, now, e).await;
             mint::undelivered(&late, &e);
         }
     })
@@ -145,7 +149,7 @@ async fn run(
             StatusCode::OK,
             &json!({
                 "access_token": d.minted.access_token, "token_type": "Bearer",
-                "expires_in": TOKEN_TTL, "id_token": d.minted.id_token, "refresh_token": token,
+                "expires_in": TOKEN_TTL, "id_token": d.minted.id_token, "refresh_token": d.token,
                 "scope": d.scope,
             }),
         )),
@@ -160,7 +164,8 @@ async fn run(
 
 /// What a rotation that committed and signed hands back.
 struct Delivered {
-    family_id: Ulid,
+    token: String,
+    rotation: Rotation,
     gid: Ulid,
     scope: String,
     minted: Minted,
@@ -178,7 +183,6 @@ async fn rotate_and_sign(
     deadline: Option<std::time::Instant>,
 ) -> Result<Result<Delivered, Refusal>, NbmError> {
     use crate::deadline::carry;
-    let (old, new) = (ask.old, ask.new);
     let rotated = carry(
         deadline,
         staged_write_with(realm, move |tx| decide(tx, &ask)),
@@ -216,12 +220,13 @@ async fn rotate_and_sign(
     );
     match carry(deadline, mint::sign_both(state, realm, id, at)).await {
         Ok(minted) => Ok(Ok(Delivered {
-            family_id: g.family_id,
+            token: g.token,
+            rotation: g.rotation,
             gid: g.gid,
             scope: g.scope,
             minted,
         })),
-        Err(e) => Err(undo(realm, old, new, g.family_id, g.gid, now, e).await),
+        Err(e) => Err(undo(realm, g.rotation, g.gid, now, e).await),
     }
 }
 
@@ -229,18 +234,10 @@ async fn rotate_and_sign(
 /// When the undo does not apply, or its write fails, the family is revoked `not_delivered` in
 /// a transaction of its own, so it never stays rotated and unrevoked. Nothing is staged.
 /// Returns the error to answer with.
-async fn undo(
-    realm: &RealmCtx,
-    old: [u8; 32],
-    new: [u8; 32],
-    family_id: Ulid,
-    gid: Ulid,
-    now: i64,
-    e: NbmError,
-) -> NbmError {
+async fn undo(realm: &RealmCtx, rotation: Rotation, gid: Ulid, now: i64, e: NbmError) -> NbmError {
     let failed = match realm
         .store
-        .write(move |tx| refresh::undo_rotation(tx, &old, &new, &family_id))
+        .write(move |tx| refresh::undo_rotation(tx, &rotation))
         .await
     {
         Ok(true) => return e,
@@ -311,7 +308,7 @@ fn revoke(
 }
 
 fn tampered(row: &RefreshRow, what: &str) -> StoreError {
-    StoreError::Tampered(format!("families row {}: {what}", row.family_id))
+    StoreError::Tampered(format!("families row {}: {what}", row.public_gid))
 }
 
 /// The rotation transaction: the refusals in order, then the scope check, then the rotation.
@@ -319,7 +316,10 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
     let now = ask.origin.at;
     let refuse = |why| Ok((Err(why), Vec::new()));
     // `find` applies no expiry, revoked or user check: those are checked below.
-    let Some(row) = refresh::find(tx, &ask.old, ask.epoch)? else {
+    // A newer generation, or the current one with another hash, is no token this family
+    // issued as it stands: refused, nothing written.
+    let row = refresh::find(tx, &ask.presented, now, ask.epoch)?;
+    let Some(row) = row.filter(|r| r.standing != Standing::Unrecognised) else {
         return refuse(Refusal::Grant);
     };
     if row.client_id != ask.client {
@@ -332,9 +332,13 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
     if row.revoked || expired {
         return refuse(Refusal::Grant);
     }
-    if row.used {
+    if row.standing == Standing::Older {
         return revoke(tx, &row, RevokeReason::Reuse, ask);
     }
+    // A family whose generation can't grow can't rotate again.
+    let Some(next) = row.next_generation() else {
+        return refuse(Refusal::Grant);
+    };
     let facts = members::user_facts(tx, &row.user_id)?;
     let facts = facts.ok_or_else(|| tampered(&row, "its user does not exist"))?;
     if facts.state != UserState::Active {
@@ -370,17 +374,19 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
         now.saturating_add(OFFLINE_IDLE)
             .min(row.absolute_expires_at)
     });
-    if !refresh::rotate(tx, &ask.old, &ask.new, &row.family_id, now, idle_until)? {
-        // A concurrent use won: that is reuse.
-        return revoke(tx, &row, RevokeReason::Reuse, ask);
-    }
+    let (token, new) = refresh_token::token(&ask.secret, next, &ask.salt);
+    let Some(rotation) = refresh::rotate(tx, &row, &new, now, idle_until)? else {
+        // The tokens changed since they were read in this transaction: never expected.
+        return Err(tampered(&row, "its tokens changed during the rotation"));
+    };
     if !row.offline {
         sessions::touch(tx, &row.session_hash, now, ask.idle)?;
     }
     let profile = scope.split(' ').any(|v| v == "profile");
     let granted = Granted {
         user: row.user_id,
-        family_id: row.family_id,
+        token,
+        rotation,
         gid: row.public_gid,
         offline: row.offline,
         sid: origin.public_sid,

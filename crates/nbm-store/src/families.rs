@@ -2,6 +2,7 @@
 //! needs. Only SHA-256 hashes of refresh tokens are stored.
 use crate::error::StoreError;
 use crate::members::{self, sql, tampered};
+use crate::refresh::{family_text, insert_first, FamilyKey};
 use nbm_types::{ClientId, RoleName, Ulid, UserId};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
@@ -67,7 +68,8 @@ pub fn supersede_past_limit(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFamily {
-    pub family_id: Ulid,
+    /// The SHA-256 of the secret id the family's tokens carry.
+    pub family: FamilyKey,
     pub public_gid: Ulid,
     pub client_id: ClientId,
     pub user_id: UserId,
@@ -81,7 +83,7 @@ pub struct NewFamily {
     pub session_absolute: i64,
 }
 
-/// Inserts the family and its first refresh token (no parent, unused). An offline family
+/// Inserts the family and its first refresh token (generation 0, no parent, unused). An offline family
 /// lives `OFFLINE_IDLE` idle and `OFFLINE_ABSOLUTE` absolute from `now`; a session-bound one
 /// ends with its session.
 ///
@@ -92,6 +94,7 @@ pub fn create_first(
     f: &NewFamily,
     refresh_hash: &[u8; 32],
 ) -> Result<(), StoreError> {
+    let fid = family_text(&f.family);
     let (idle, absolute) = if f.offline {
         (
             f.now.saturating_add(OFFLINE_IDLE),
@@ -105,7 +108,7 @@ pub fn create_first(
          credential_id, offline, scope, created_at, idle_expires_at, absolute_expires_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
-            f.family_id.to_string(),
+            fid,
             f.public_gid.to_string(),
             f.client_id.to_string(),
             f.user_id.to_string(),
@@ -119,13 +122,7 @@ pub fn create_first(
         ],
     )
     .map_err(|e| sql(tx, e))?;
-    tx.execute(
-        "INSERT INTO refresh_tokens (token_hash, family_id, parent_hash, used_at, created_at) \
-         VALUES (?1, ?2, NULL, NULL, ?3)",
-        params![refresh_hash.as_slice(), f.family_id.to_string(), f.now],
-    )
-    .map_err(|e| sql(tx, e))?;
-    Ok(())
+    insert_first(tx, &fid, refresh_hash)
 }
 
 /// The roles a token carries: the user's roles that the client allows and the realm has

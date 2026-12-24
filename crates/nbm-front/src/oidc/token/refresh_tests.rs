@@ -12,6 +12,7 @@ use crate::oidc::harness::{app_client, verify_jws};
 use crate::oidc::shop::{assert_invalid_grant, keys, log_text, set, shop, Got, Shop, CB};
 use axum::http::StatusCode;
 use nbm_store::families::OFFLINE_IDLE;
+use nbm_store::refresh::RETRY_WINDOW_SECS;
 use nbm_store::sessions::{self, EndReason, EndScope};
 use nbm_store::{purge, write_config, RoleState};
 use nbm_types::{ClientId, Clock, RoleName};
@@ -215,6 +216,7 @@ async fn r26_reuse_revokes_family_only() {
     let other_b = rt(&issued(&mut s, "openid").await);
     swap(&mut s, &mut b);
     let second = rt(ok(&s.refresh(&first, None).await));
+    s.front.clock.advance(RETRY_WINDOW_SECS);
     let audit_before = s.front.query_i64("SELECT coalesce(max(seq), 0) FROM audit");
     assert_invalid_grant(&s.refresh(&first, None).await);
     assert_eq!(revoke_reason(&s, &gid), "reuse");
@@ -229,27 +231,6 @@ async fn r26_reuse_revokes_family_only() {
     swap(&mut s, &mut b);
     ok(&s.refresh(&other_b, None).await);
     assert!(!log_text(&s.front).contains("nbmrt_"));
-}
-
-/// One token presented twice at once.
-#[tokio::test]
-async fn refresh_race_second_is_reuse_and_revokes() {
-    let mut s = shop().await;
-    let v = issued(&mut s, "openid").await;
-    let (token, gid) = (rt(&v), gid_of(&s, &v));
-    let (a, b) = tokio::join!(s.refresh(&token, None), s.refresh(&token, None));
-    let mut statuses = [a.0, b.0];
-    statuses.sort();
-    assert_eq!(statuses, [StatusCode::OK, StatusCode::BAD_REQUEST]);
-    let (winner, loser) = if a.0 == StatusCode::OK {
-        (&a, &b)
-    } else {
-        (&b, &a)
-    };
-    assert_invalid_grant(loser);
-    assert_eq!(revoke_reason(&s, &gid), "reuse");
-    assert_invalid_grant(&s.refresh(&rt(&winner.1), None).await);
-    assert!(session_live(&s).await);
 }
 
 /// A wrong secret never touches the token.
@@ -656,3 +637,6 @@ async fn older_stored_display_name_signs_in_and_refreshes() {
     let id = verify_jws(&s.front, v["id_token"].as_str().unwrap(), "JWT");
     assert_eq!(id["name"], "Ann");
 }
+
+#[path = "refresh_family_tests.rs"]
+mod family;

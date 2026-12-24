@@ -13,7 +13,7 @@
 //! §2.1). Revoking twice is fine, so a token already revoked or denied is not refused.
 use super::bearer::{self, Expiry};
 use super::token::client_auth;
-use super::token::grant::refresh_hash;
+use super::token::refresh_token;
 use super::token::{invalid_client, invalid_request, read_form, unavailable};
 use super::userinfo;
 use crate::audit_origin::Origin;
@@ -29,6 +29,7 @@ use axum::http::{header, HeaderValue};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Extension, Router};
+use nbm_store::refresh::{Presented, Standing};
 use nbm_store::{audit, deny, members, refresh, StoreError};
 use nbm_types::{ClientId, RealmId, Ulid};
 use rusqlite::Transaction;
@@ -42,15 +43,15 @@ const MISSING: &str = "A revocation request needs token.";
 
 /// What the request asks to revoke, already narrowed to this client's own tokens.
 enum Target {
-    Family([u8; 32]),
+    Family(Presented),
     Access(Box<bearer::AccessClaims>),
 }
 
 /// The refresh token or live access token `text` is, or `None` for anything else, a token of
 /// another client included.
 fn target(realm: &RealmCtx, client: ClientId, text: &str, now: i64) -> Option<Target> {
-    if let Some(hash) = refresh_hash(text) {
-        return Some(Target::Family(hash));
+    if let Some((presented, _)) = refresh_token::parse(text) {
+        return Some(Target::Family(presented));
     }
     let c = bearer::verify_access(realm, text, now, Expiry::Ignore).ok()?;
     // An expired token is already unusable: nothing to deny.
@@ -93,12 +94,14 @@ fn apply(
                 Vec::new()
             })
         }
-        Target::Family(hash) => {
-            // A token that is unknown, another client's or already revoked changes nothing.
-            let Some(row) = refresh::find(tx, hash, epoch)? else {
+        Target::Family(presented) => {
+            // A token that is unknown, another client's or already revoked changes nothing,
+            // nor does one this family never issued as it stands. Any older token of the
+            // family revokes it, as the current one does.
+            let Some(row) = refresh::find(tx, presented, origin.at, epoch)? else {
                 return Ok(Vec::new());
             };
-            if row.client_id != client || row.revoked {
+            if row.client_id != client || row.revoked || row.standing == Standing::Unrecognised {
                 return Ok(Vec::new());
             }
             Ok(vec![revoke_family(tx, row.public_gid, client, origin)?])

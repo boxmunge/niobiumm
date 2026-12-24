@@ -5,6 +5,7 @@ pub mod client_auth;
 pub mod grant;
 pub mod mint;
 pub mod refresh;
+pub(crate) mod refresh_token;
 
 use crate::http::state::AppState;
 use crate::log::{Level, Line, Logger};

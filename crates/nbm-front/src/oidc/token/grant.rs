@@ -7,13 +7,13 @@
 use super::claims::{self, TOKEN_TTL};
 use super::client_auth::{self, Presented};
 use super::mint::{self, Minted};
+use super::refresh_token;
 use super::{invalid_request, no_store_json, oauth_error, unavailable, Form, ROUTE};
 use crate::ceremony::engine::random_ulid;
 use crate::http::state::AppState;
 use crate::log::{Level, Line};
 use crate::mw::request_id::ClientIp;
 use crate::realm_ctx::RealmCtx;
-use crate::session::cookie;
 use axum::http::StatusCode;
 use axum::response::Response;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -25,7 +25,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const CODE_PREFIX: &str = "nbmac_";
-const REFRESH_PREFIX: &str = "nbmrt_";
 /// 256 bits as unpadded base64url.
 const BODY_LEN: usize = 43;
 const MISSING: &str = "An authorization_code grant needs code, redirect_uri and code_verifier.";
@@ -54,21 +53,6 @@ fn shaped_hash(prefix: &str, text: &str) -> Option<[u8; 32]> {
 
 fn code_hash(code: &str) -> Option<[u8; 32]> {
     shaped_hash(CODE_PREFIX, code)
-}
-
-/// The stored hash of a refresh token; `None` for text not shaped like one.
-pub(crate) fn refresh_hash(token: &str) -> Option<[u8; 32]> {
-    shaped_hash(REFRESH_PREFIX, token)
-}
-
-/// A new refresh token and its stored hash.
-///
-/// # Errors
-/// The system random source failed.
-pub(super) fn new_refresh() -> Result<(String, [u8; 32]), NbmError> {
-    let token = format!("{REFRESH_PREFIX}{}", cookie::new_secret()?);
-    let hash = Sha256::digest(token.as_bytes()).into();
-    Ok((token, hash))
 }
 
 /// RFC 7636 §4.1 shape and the S256 comparison.
@@ -170,12 +154,10 @@ async fn run(
     })?;
     let has = |s: &str| code.scope.split(' ').any(|v| v == s);
     let (profile, offline) = (has("profile"), has("offline_access"));
-    let (refresh, refresh_hash) = new_refresh().map_err(down)?;
-    let (family_id, gid, jti) = (
-        random_ulid().map_err(down)?,
-        random_ulid().map_err(down)?,
-        random_ulid().map_err(down)?,
-    );
+    let secret = refresh_token::new_secret().map_err(down)?;
+    let salt = refresh_token::new_salt().map_err(down)?;
+    let (refresh, refresh_hash) = refresh_token::token(&secret, 0, &salt);
+    let (gid, jti) = (random_ulid().map_err(down)?, random_ulid().map_err(down)?);
     let (allowed, active) = (client.allowed_roles.clone(), claims::active_roles(realm));
     let (client_id, user, session_hash) = (client.client_id, code.user_id, code.session_hash);
     let scope = code.scope.clone();
@@ -190,7 +172,7 @@ async fn run(
                 return Ok(None);
             };
             let family = NewFamily {
-                family_id,
+                family: refresh_token::family_key(&secret),
                 public_gid: gid,
                 client_id,
                 user_id: user,

@@ -30,8 +30,8 @@ fn binary_id(paths: &Paths) -> Result<String, String> {
     #[cfg(not(feature = "test-hooks"))]
     let _ = paths;
     let exe = std::env::current_exe().map_err(|e| format!("cannot find the executable: {e}"))?;
-    let mut f = std::fs::File::open(&exe)
-        .map_err(|e| format!("cannot open {}: {e}", exe.display()))?;
+    let mut f =
+        std::fs::File::open(&exe).map_err(|e| format!("cannot open {}: {e}", exe.display()))?;
     let (mut hash, mut buf) = (Sha256::new(), vec![0u8; 64 * 1024]);
     loop {
         let n = f
@@ -59,9 +59,13 @@ fn parse(text: &str, binary: &str) -> Option<Aside> {
                 Ok(id) => {
                     out.insert(id, step.to_owned());
                 }
-                Err(_) => eprintln!("admin: {line:?} in the set-aside file names no realm; ignored"),
+                Err(_) => {
+                    eprintln!("admin: {line:?} in the set-aside file names no realm; ignored")
+                }
             },
-            _ => eprintln!("admin: the set-aside file holds a line it can't read, ignored: {line:?}"),
+            _ => {
+                eprintln!("admin: the set-aside file holds a line it can't read, ignored: {line:?}")
+            }
         }
     }
     Some(out)
@@ -94,7 +98,9 @@ pub(crate) fn load(paths: &Paths) -> Result<Aside, NbmError> {
             Ok(aside)
         }
         None => {
-            eprintln!("admin: the set-aside file is from another binary; every realm is tried again");
+            eprintln!(
+                "admin: the set-aside file is from another binary; every realm is tried again"
+            );
             std::fs::remove_file(&path).map_err(|e| io_fail("cannot remove", &path, &e))?;
             Ok(Aside::new())
         }

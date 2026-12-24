@@ -180,7 +180,6 @@ impl Store {
     pub fn checkpoint_truncate(&self) -> Result<(), StoreError> {
         checkpoint(self.conn())
     }
-
 }
 
 #[cfg(test)]

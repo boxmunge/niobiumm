@@ -170,7 +170,10 @@ fn not_wal(paths: &Paths, id: &RealmId) -> StoreRead {
         Err(StoreError::TooNew(_)) => StoreRead::TooNew,
         // Switched to WAL mode since the open: read again on the next inspection.
         Ok(None) => StoreRead::Unchecked("the store changed journal mode during the check".into()),
-        Err(e) => not_yet(&e).map_or(StoreRead::Unreadable { tampered: false }, StoreRead::Unchecked),
+        Err(e) => not_yet(&e).map_or(
+            StoreRead::Unreadable { tampered: false },
+            StoreRead::Unchecked,
+        ),
     }
 }
 
@@ -241,7 +244,10 @@ fn read_once(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead
         Err(StoreError::Tampered(_) | StoreError::SymlinkedPath(_)) => {
             StoreRead::Unreadable { tampered: true }
         }
-        Err(e) => not_yet(&e).map_or(StoreRead::Unreadable { tampered: false }, StoreRead::Unchecked),
+        Err(e) => not_yet(&e).map_or(
+            StoreRead::Unreadable { tampered: false },
+            StoreRead::Unchecked,
+        ),
     }
 }
 

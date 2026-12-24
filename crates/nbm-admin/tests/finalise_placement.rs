@@ -32,9 +32,16 @@ async fn a_put_back_store_with_other_member_rows_is_not_placed() {
     let msg = plain["error"]["message"].as_str().unwrap();
     assert!(msg.contains("doesn't hold the members"), "{plain}");
     let fix = plain["error"]["fix"].as_str().unwrap();
-    assert!(fix.contains("§9.2 step 3") && !fix.contains("accept_journal_gap"), "{plain}");
+    assert!(
+        fix.contains("§9.2 step 3") && !fix.contains("accept_journal_gap"),
+        "{plain}"
+    );
     // Accepting a gap doesn't make the store the snapshot, and a cut is refused the same way.
-    let gap = finalise(&r.admin, json!({"realm": "shop", "accept_journal_gap": true})).await;
+    let gap = finalise(
+        &r.admin,
+        json!({"realm": "shop", "accept_journal_gap": true}),
+    )
+    .await;
     assert_eq!(refused(&gap), want, "{gap}");
     let head = l.journal_lines(&id).len();
     let cut = finalise(&r.admin, json!({"realm": "shop", "replay_until_seq": head})).await;

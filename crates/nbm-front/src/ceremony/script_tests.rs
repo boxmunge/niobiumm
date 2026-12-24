@@ -262,6 +262,43 @@ fn a_press_reaches_the_authenticator_before_it_waits() {
     }
     // The only fetch is postJson's.
     assert_eq!(CLIENT_JS.matches("fetch(").count(), 1);
+    // A press that waited for a start goes on to the authenticator only while the browser
+    // still counts it as fresh; one that cannot tell asks for another press.
+    let ready = function(CLIENT_JS, "ready");
+    let fresh = "navigator.userActivation ? navigator.userActivation.isActive : false";
+    let (at_fresh, at_go) = (ready.find(fresh), ready.find("return go(live);"));
+    assert!(
+        at_fresh.is_some() && at_go.is_some() && at_fresh < at_go,
+        "{ready}"
+    );
+    assert!(
+        ready.contains("if (live && go && fresh) return go(live);"),
+        "{ready}"
+    );
+    assert_eq!(ready.matches("go(").count(), 1, "{ready}");
+}
+
+/// A start that has settled is never pending, so a press or a pointerdown after its ceremony
+/// grew too old starts a new one instead of waiting on the old answer.
+#[test]
+fn a_settled_start_is_never_pending() {
+    let keeper = &CLIENT_JS[CLIENT_JS.find("const keeper = (start) => {").unwrap()..];
+    let keeper = &keeper[..keeper.find("\n};").unwrap()];
+    assert!(keeper.contains("pending: () => inflight,"), "{keeper}");
+    let settle = keeper
+        .rfind("inflight = null;")
+        .expect("a start clears itself");
+    assert!(keeper.find("const started = await start();").unwrap() < settle);
+    let register = function(CLIENT_JS, "register");
+    assert!(
+        register.contains("ceremony.pending() || ceremony.live()"),
+        "{register}"
+    );
+    assert!(!register.contains("starting"), "{register}");
+    assert!(
+        register.contains("ui.ready(pending || ceremony.begin(), ceremony, press)"),
+        "{register}"
+    );
 }
 
 /// The sign-in press stops the conditional request, without waiting for it, before it asks
@@ -452,13 +489,18 @@ fn enrolment_claim_script_lint() {
     assert_eq!(claim.matches("ceremony.begin()").count(), 3, "{claim}");
     let head_prep = "const prepare = () => {";
     let at = claim.find(head_prep).expect("a prepare step");
-    assert!(block(claim, at + head_prep.len() - 1).contains("starting = ceremony.begin();"));
+    let prep = block(claim, at + head_prep.len() - 1);
+    assert!(
+        prep.contains("ceremony.pending() || ceremony.live()"),
+        "{prep}"
+    );
+    assert!(prep.contains("ceremony.begin();"), "{prep}");
     assert!(claim.contains("button.addEventListener(\"pointerdown\", prepare);"));
     assert!(claim.contains("button.addEventListener(\"keydown\", (e) => {"));
     assert!(claim.contains("if (e.key === \"Enter\" || e.key === \" \") prepare();"));
     let press = press_handlers(claim).pop().expect("the claim press");
     assert!(
-        press.contains("ui.ready(pending || ceremony.begin())"),
+        press.contains("ui.ready(pending || ceremony.begin(), ceremony, signIn)"),
         "{press}"
     );
     assert!(

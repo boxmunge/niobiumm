@@ -119,10 +119,12 @@ fn two_addresses_taking_turns_in_a_full_table_reach_their_shared_counts() {
         }
     }
     // Two requests of two keys each, never at their limit: each takes the room the other's
-    // keys left, so each is held to its own limit and its shared count.
+    // keys left. Their drops are free until the window's dropped counts reach the floor (10)
+    // times the keys held (4); past that each drop is charged to the shared counts, so both
+    // are refused for the rest of the window.
     let (x, y) = ([(10, 10), (11, 40)], [(20, 10), (21, 40)]);
     let mut through = [0, 0];
-    for _ in 0..30 {
+    for _ in 0..300 {
         for (i, keys) in [&x, &y].into_iter().enumerate() {
             match t.add_all(&a, keys, T0, Some((i + 1, 2))) {
                 AddedAll::Counted | AddedAll::Shared => through[i] += 1,
@@ -132,9 +134,16 @@ fn two_addresses_taking_turns_in_a_full_table_reach_their_shared_counts() {
         }
     }
     assert!(
-        through.iter().all(|n| *n <= 10 + 2),
+        through.iter().all(|n| *n <= 40 / 2 + 2),
         "{through:?} let through"
     );
+    for (keys, slot) in [(&x, 1), (&y, 2)] {
+        let late = t.add_all(&a, keys, T0, Some((slot, 2)));
+        assert!(
+            matches!(late, AddedAll::SharedFull | AddedAll::AtCap),
+            "{late:?}"
+        );
+    }
     // The keys counted up before stay counted.
     assert_eq!(t.count(&a, &0, T0), 3);
     assert_eq!(t.count(&a, &1, T0), 3);
@@ -192,4 +201,43 @@ fn a_new_key_finds_no_room_when_only_the_requests_own_keys_could_be_dropped() {
     );
     assert_eq!(t.count(&a, &11, T0), 2);
     assert_eq!(budget.used(), t.len(&a));
+}
+
+#[test]
+fn newcomers_dropping_one_low_key_each_are_counted_until_the_free_drops_are_spent() {
+    // 64 keys: 16 a realm, 4 a table of the four.
+    let budget = KeyBudget::with_shape(64, 4, Logger::capture().0);
+    let t = CountTable::<u32>::new(60, Arc::clone(&budget));
+    let a = realm_a();
+    // Three keys at two and one at one: each newcomer drops the one key at one, then is it.
+    for k in [0, 1, 2] {
+        for _ in 0..2 {
+            t.add_all(&a, &[(k, 10)], T0, None);
+        }
+    }
+    t.add_all(&a, &[(3, 10)], T0, None);
+    // The free drops are the floor (10) times the keys held (4): 40 newcomers are counted
+    // as usual and none of them spends the shared count.
+    for k in 100..140 {
+        assert_eq!(
+            t.add_all(&a, &[(k, 10)], T0, Some((1, 1))),
+            AddedAll::Counted,
+            "newcomer {k}"
+        );
+    }
+    // Past them, a drop is charged: the shared count admits one, then refuses.
+    assert_eq!(
+        t.add_all(&a, &[(200, 10)], T0, Some((1, 1))),
+        AddedAll::Shared
+    );
+    assert_eq!(
+        t.add_all(&a, &[(201, 10)], T0, Some((1, 1))),
+        AddedAll::SharedFull
+    );
+    assert_eq!(budget.used(), t.len(&a));
+    // The next window starts afresh.
+    assert_eq!(
+        t.add_all(&a, &[(202, 10)], T0 + 60, Some((1, 1))),
+        AddedAll::Counted
+    );
 }

@@ -490,3 +490,76 @@ async fn a_request_runs_as_its_store_queue_source() {
     assert_ne!(ask("2001:db8:7::1").await, ask("2001:db8:8::1").await);
     assert_eq!(QueueSource::current(), None);
 }
+
+/// [`LIMITS`] with room for a whole page as an answer.
+const PAGE_LIMITS: ShareLimits = ShareLimits {
+    response_bytes: 1 << 20,
+    source_bytes: 1 << 20,
+    wide_bytes: 1 << 20,
+    max_response: 1 << 20,
+    ..LIMITS
+};
+
+#[tokio::test]
+async fn a_page_load_its_store_queue_refused_gets_the_busy_page() {
+    let (log, _) = Logger::capture();
+    let refused = || async {
+        QueueSource::note_refused();
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let app = Router::new()
+        .route("/full", get(refused).post(refused))
+        .route("/other", get(|| async { StatusCode::SERVICE_UNAVAILABLE }))
+        .layer(layer_with(log, PAGE_LIMITS));
+    let send = |m: Method, path: &'static str| {
+        let b = HttpRequest::builder()
+            .method(m)
+            .uri(path)
+            .header("accept", "text/html");
+        let mut req = with_ip(b, "192.0.2.1");
+        req.extensions_mut()
+            .insert(crate::mw::headers::CspNonce("n0nce".into()));
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            let status = r.status();
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            body
+        }
+    };
+    assert!(send(Method::GET, "/full")
+        .await
+        .contains("data-page=\"busy\""));
+    // A form post keeps its own refusal, and so does a refusal for any other reason.
+    assert!(!send(Method::POST, "/full")
+        .await
+        .contains("location.reload"));
+    assert!(!send(Method::GET, "/other")
+        .await
+        .contains("data-page=\"busy\""));
+}
+
+#[tokio::test]
+async fn a_form_post_refused_for_its_source_share_is_never_reloaded() {
+    let (log, _) = Logger::capture();
+    let limits = ShareLimits {
+        ordinary: Places { share: 0, queue: 0 },
+        ..PAGE_LIMITS
+    };
+    let app = Router::new()
+        .route("/form", post(|| async { "ok" }))
+        .layer(layer_with(log, limits));
+    let b = HttpRequest::builder()
+        .method(Method::POST)
+        .uri("/form")
+        .header("accept", "text/html");
+    let mut req = with_ip(b, "192.0.2.1");
+    req.extensions_mut()
+        .insert(crate::mw::headers::CspNonce("n0nce".into()));
+    let r = app.oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains("location.reload"));
+}

@@ -5,6 +5,8 @@ use axum::http::request::Parts;
 use axum::http::Method;
 use nbm_types::{ClientId, RealmId};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The most requests with a body one source has in front at once.
@@ -65,6 +67,8 @@ pub struct QueueSource(u64);
 
 tokio::task_local! {
     static QUEUE_SOURCE: QueueSource;
+    /// Set when a realm's store queue refused the request a place.
+    static QUEUE_REFUSED: Arc<AtomicBool>;
 }
 
 impl QueueSource {
@@ -80,6 +84,31 @@ impl QueueSource {
     /// Runs `f` as a request from this source.
     pub async fn scope<F: std::future::Future>(self, f: F) -> F::Output {
         QUEUE_SOURCE.scope(self, f).await
+    }
+
+    /// [`Self::scope`], and whether a realm's store queue refused `f` a place
+    /// ([`Self::note_refused`]).
+    pub async fn scope_noting<F: std::future::Future>(self, f: F) -> (F::Output, bool) {
+        let refused = Arc::new(AtomicBool::new(false));
+        let out = QUEUE_REFUSED
+            .scope(Arc::clone(&refused), self.scope(f))
+            .await;
+        (out, refused.load(Ordering::Relaxed))
+    }
+
+    /// Notes, for the request running (if any), that a realm's store queue refused it a place.
+    pub fn note_refused() {
+        // Outside a request (or in a task spawned for one) there is nobody to tell.
+        let _ = QUEUE_REFUSED.try_with(|r| r.store(true, Ordering::Relaxed));
+    }
+
+    /// Runs `f` as a request from `source`, or as work outside a request with `None`: how a
+    /// task spawned for a request keeps the request's source.
+    pub async fn scope_opt<F: std::future::Future>(source: Option<Self>, f: F) -> F::Output {
+        match source {
+            Some(s) => s.scope(f).await,
+            None => f.await,
+        }
     }
 
     /// The current request's source; `None` outside a request.

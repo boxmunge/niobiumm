@@ -361,3 +361,37 @@ async fn a_body_place_goes_to_the_oldest_waiter_before_the_holder_answer_is_writ
     assert_eq!(a2.await.unwrap().unwrap().status(), StatusCode::OK);
     assert_eq!(*order.lock().unwrap(), ["a1", "b1", "c1", "a2"]);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_admin_page_its_connection_stops_taking_is_let_go_after_the_write_idle() {
+    let (log, cap) = Logger::capture();
+    let limits = ShareLimits {
+        max_response: 40,
+        realm_bytes: 50,
+        ..LIMITS
+    };
+    let app = Router::new()
+        .route("/r/shop/admin", admin_page())
+        .layer(layer_with(log, limits));
+    let page = |ip: &str| app.clone().oneshot(from("/r/shop/admin", ip));
+    let stalled = page("192.0.2.1").await.unwrap();
+    assert_eq!(stalled.status(), StatusCode::OK);
+    // Unread, it holds the realm's room for one page.
+    let r = page("192.0.2.2").await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::sleep(paced::WRITE_IDLE - std::time::Duration::from_secs(1)).await;
+    let r = page("192.0.2.2").await.unwrap();
+    assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    // Taking nothing for the write idle, it is let go: the room is back, and the connection
+    // that stalled is ended rather than sent the rest.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let r = page("192.0.2.3").await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(cap
+        .lines()
+        .iter()
+        .any(|l| l["event"] == "answer_write_stalled"));
+    assert!(axum::body::to_bytes(stalled.into_body(), 100)
+        .await
+        .is_err());
+}

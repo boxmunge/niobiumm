@@ -18,10 +18,7 @@ pub(crate) struct Batch {
 /// `OUTBOX_BATCH_BYTES` (always at least one). A row over `MAX_STAGED_BYTES`, or not text
 /// or blob, is refused without loading its bytes.
 pub(crate) fn read_staged(tx: &Transaction) -> Result<Batch, StoreError> {
-    let sq = |e| StoreError::Sqlite {
-        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-        source: e,
-    };
+    let sq = |e| StoreError::sqlite(tx, e);
     let limit = i64::try_from(OUTBOX_BATCH.saturating_add(1))
         .map_err(|_| StoreError::Tampered("batch size".into()))?;
     let max =

@@ -6,7 +6,7 @@ use crate::paths::Paths;
 use crate::set_aside::Aside;
 use nbm_journal::{JournalFile, RealmEntry};
 use nbm_store::{read_config, PendingRealm, RealmConfig, Registry, RegistryState};
-use nbm_types::{ErrorCode, Host, NbmError, RealmId, RealmSlug};
+use nbm_types::{Host, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -58,9 +58,7 @@ fn known(
                 slug: entry.slug.clone(),
                 auth_host: entry.auth_host.clone(),
                 gate_hosts: journal_gate_hosts(paths, id).map_err(|why| {
-                    NbmError::new(
-                        ErrorCode::Conflict,
-                        None,
+                    NbmError::conflict(
                         format!(
                             "The gate hosts of realm {} can't be determined: its configuration is unreadable and {why}.",
                             entry.slug
@@ -153,9 +151,7 @@ pub fn other_claims(
         .filter(|id| Some(*id) != except)
     {
         let unreadable = |why: String| {
-            NbmError::new(
-                ErrorCode::Conflict,
-                None,
+            NbmError::conflict(
                 format!("The unfinished operation of realm {id} can't be read ({why}), so the hosts it claims are unknown."),
                 "Let admin finish or discard that operation first; until then no realm can take on new gate routes.",
             )

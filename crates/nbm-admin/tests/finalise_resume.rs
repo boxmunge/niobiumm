@@ -447,6 +447,25 @@ async fn resumed_migration_failure_ends_discarded_with_the_store_unchanged() {
     assert_eq!(s["state"], "awaiting_finalise", "{s}");
 }
 
+/// Other arguments over a finalise cut short before steps 6–7 reached the main file, its
+/// store not put back: the open finalise is kept (conflict) with its recorded step.
+#[tokio::test]
+async fn other_arguments_keep_a_finalise_cut_short_before_its_reset() {
+    let _g = SERIAL.lock().await;
+    let (_l, r, id, _) = setup().await;
+    let copy = crash_at(&r, "finalise.migrated").await;
+    let rs = restart(copy).await;
+    let other = json!({"realm": "shop", "accept_journal_gap": true});
+    let v = finalise(&rs.admin, other).await;
+    assert_eq!(
+        refused(&v),
+        ("conflict".into(), Some("/args".into())),
+        "{v}"
+    );
+    let rec = read_intent(&rs.env.lib("witness"), &rid(&id));
+    assert_eq!(rec.unwrap().unwrap().step, "migrated");
+}
+
 /// A stop while the migration step runs: the answer is the stop's, not a failed
 /// migration, and the intent stays at its last finished step for the next call.
 #[tokio::test]

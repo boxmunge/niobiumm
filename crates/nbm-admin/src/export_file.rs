@@ -1,7 +1,7 @@
 //! Publishing an export file without ever overwriting one: write to a
 //! `.partial-` name, fsync, then `hard_link` it to its final name, which fails if the name
 //! exists. A crash leaves only `.partial-` files, which start-up removes.
-use nbm_types::{ErrorCode, NbmError};
+use nbm_types::NbmError;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
@@ -92,9 +92,7 @@ impl From<PublishFailure> for NbmError {
 }
 
 fn name_taken(s: &Staged) -> NbmError {
-    NbmError::new(
-        ErrorCode::Conflict,
-        None,
+    NbmError::conflict(
         format!("An export named {} already exists.", s.name),
         "Collect or remove it, or retry in a second; export names carry the second they were taken.",
     )
@@ -226,7 +224,7 @@ mod tests {
         std::fs::write(&s.tmp, b"new").unwrap();
         let e = publish(&s).unwrap_err();
         assert!(!e.linked);
-        assert_eq!(e.error.code, ErrorCode::Conflict);
+        assert_eq!(e.error.code, nbm_types::ErrorCode::Conflict);
         assert_eq!(std::fs::read(d.path().join("a.sqlite")).unwrap(), b"old");
         assert!(!s.tmp.exists());
     }

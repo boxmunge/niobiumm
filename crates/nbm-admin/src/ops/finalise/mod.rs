@@ -150,7 +150,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         let fresh = rec.op == "restore.finalise";
         let taken = if fresh {
             let r = rec.clone();
-            awaiting && pool(ctx, move |p| put_back_again(p, &id, &r)).await?
+            awaiting && pool(ctx, move |p| put_back_again(p, &id, &r, false)).await?
         } else {
             awaiting && supersede::takes_over(&rec.op)
         };
@@ -163,12 +163,12 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
             open = None;
         }
     }
-    // New arguments over an open finalise whose store was put back since: that finalise
-    // would end on the changed store at its resume, so it ends now and this call starts
-    // from the checks.
+    // New arguments over an open finalise whose store was put back since: its resume would
+    // end it on the changed store (`bound`), so it ends now and this call starts from the
+    // checks.
     if let Some(rec) = open.clone().filter(|r| r.op == "restore.finalise") {
         if !resume::recorded(&rec)?.same_call(&a)
-            && pool(ctx, move |p| put_back_again(p, &id, &rec)).await?
+            && pool(ctx, move |p| put_back_again(p, &id, &rec, true)).await?
         {
             eprintln!("admin: restore.finalise of {slug}: the open finalise with other arguments is ended, its store put back since; this call starts from the checks");
             pool(ctx, move |p| remove_rec(p, &id)).await?;
@@ -289,8 +289,16 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
 /// with this finalise's restore epoch. A realm reads `awaiting_finalise` for the whole of
 /// its own finalise, so the state alone can't tell. A row that can't be read keeps the record;
 /// one not read now because admin has a connection open on the store refuses the call for a
-/// retry, deciding nothing.
-fn put_back_again(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<bool, NbmError> {
+/// retry, deciding nothing. With `early`, a record up to `replayed` also owns a store of
+/// the generation check 2 recorded: before steps 6–7 reach the main file (a cut-short
+/// checkpoint included) its epoch is still the snapshot's, as `bound` allows.
+fn put_back_again(
+    p: &Paths,
+    id: &RealmId,
+    rec: &IntentRecord,
+    early: bool,
+) -> Result<bool, NbmError> {
+    let early = early && Step::parse(&rec.step).is_some_and(|s| s <= Step::Replayed);
     let st = state_of(rec)?;
     let m = match nbm_store::cut_checkpoint::main_file_meta(&p.store(id), id) {
         Ok(m) => m,
@@ -309,7 +317,7 @@ fn put_back_again(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<bool, N
     };
     let gen = hex32(&m.generation);
     let own = gen == st.generation
-        || (gen == st.store_generation && m.restore_epoch == Some(st.restore_epoch));
+        || (gen == st.store_generation && (early || m.restore_epoch == Some(st.restore_epoch)));
     Ok(!own)
 }
 

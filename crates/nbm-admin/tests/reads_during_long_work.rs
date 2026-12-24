@@ -49,7 +49,10 @@ async fn reports_answer_within_8_seconds_during_a_long_read_of_one_store() {
             why.contains(&"store_unsettled") || why.contains(&"store_not_read_in_time"),
             "{shop}"
         );
-        assert_eq!(health_realm(&h, "blog")["state"], "ready", "{h}");
+        // Behind other reports' reads of the held store, blog may not be read in time.
+        let blog = health_realm(&h, "blog");
+        let late = codes(&blog["warnings"]).contains(&"store_not_read_in_time");
+        assert!(blog["state"] == "ready" || late, "{blog}");
     }
     assert_eq!(shop["state"], "starting", "{shop}");
     let why = shop["starting_reason"].as_str().unwrap();
@@ -57,15 +60,11 @@ async fn reports_answer_within_8_seconds_during_a_long_read_of_one_store() {
         why == "store_unsettled" || why == "store_not_read_in_time",
         "{shop}"
     );
-    assert_eq!(blog["state"], "ready", "{blog}");
-    assert!(blog["starting_reason"].is_null(), "{blog}");
-    let states: Vec<_> = list["realms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["state"].clone())
-        .collect();
-    assert_eq!(states, [json!("ready"), json!("starting")], "{list}");
+    assert!(blog["state"] == "ready" || blog["starting_reason"] == "store_not_read_in_time");
+    assert_eq!(list["realms"][1]["state"], "starting", "{list}");
+    // A realm the last report did not read in time is read first by the next one.
+    let h = timed(&admin, "health", json!({})).await;
+    assert_eq!(health_realm(&h, "blog")["state"], "ready", "{h}");
     long.join().unwrap();
 }
 
@@ -101,5 +100,37 @@ async fn a_read_cut_short_by_a_report_is_late_not_a_failed_read() {
     );
     let none = for_report(Instant::now(), || panic!("read with no time left"));
     assert!(none.is_none());
+    long.join().unwrap();
+}
+
+/// A store held past its own wait is a store fault (`store_unsettled`), never "not read in
+/// time", even for the first of several realms in slug order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_held_past_its_own_wait_is_unsettled_among_many_realms() {
+    let (env, mut signer) = two_realms().await;
+    let first = "rlm_01jf0000000000000000000002";
+    env.make_realm(&mut signer, first, "aaa", common::RealmOpts::default())
+        .await;
+    let other = "rlm_01jf0000000000000000000003";
+    env.make_realm(&mut signer, other, "abc", common::RealmOpts::default())
+        .await;
+    let admin = env.start_admin(Duration::from_secs(30)).await;
+    common::run_dir::wait_started(&admin.ctx).await;
+    let store = env.store_path(first);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let long = std::thread::spawn(move || {
+        nbm_store::read_outside_sqlite(&store, || {
+            tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_secs(8));
+        })
+        .unwrap();
+    });
+    rx.recv().unwrap();
+    let h = timed(&admin, "health", json!({})).await;
+    let aaa = health_realm(&h, "aaa");
+    assert!(
+        codes(&aaa["warnings"]).contains(&"store_unsettled"),
+        "{aaa}"
+    );
     long.join().unwrap();
 }

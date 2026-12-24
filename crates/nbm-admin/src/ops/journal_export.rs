@@ -14,7 +14,7 @@ use crate::state::RealmState;
 use crate::timefmt::stamp;
 use nbm_journal::{export_journal, JournalError};
 use nbm_store::witness::hex32;
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -24,9 +24,7 @@ type Fields = Map<String, Value>;
 /// A `Corrupt` last line is the operator's to restore; anything else maps as usual.
 fn journal_err(e: JournalError) -> NbmError {
     match e {
-        JournalError::Corrupt { path, .. } => NbmError::new(
-            ErrorCode::Conflict,
-            None,
+        JournalError::Corrupt { path, .. } => NbmError::conflict(
             format!(
                 "The journal {} ends in a line with no readable seq and hash.",
                 path.file_name().unwrap_or_default().to_string_lossy()

@@ -214,9 +214,7 @@ pub(super) fn commit_taken(j: &Job, c: Copied, staged: &Staged) -> Result<Made, 
 }
 
 fn no_room(slug: &str) -> NbmError {
-    NbmError::new(
-        ErrorCode::Conflict,
-        None,
+    NbmError::conflict(
         format!(
             "Events staged in realm {slug} wait to be journaled ahead of the copy, and the journal filesystem is too full to take them; nothing was exported."
         ),

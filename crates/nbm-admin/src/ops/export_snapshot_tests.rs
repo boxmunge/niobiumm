@@ -142,3 +142,27 @@ fn failures_at_the_deadline_are_told_apart() {
     assert_eq!(e.code, ErrorCode::StoreSettling);
     assert!(e.message.contains("stopping"), "{}", e.message);
 }
+
+/// The copy into WAL mode cut by the export's deadline or a stop answers as an export
+/// (export wording and `store_export_slow`, or the stop), not with the integrity check's
+/// restore wording.
+#[test]
+fn an_integrity_check_cut_by_the_export_answers_as_the_export() {
+    let d = tempfile::tempdir().unwrap();
+    let late = Instant::now()
+        .checked_sub(EXPORT_DEADLINE + Duration::from_secs(1))
+        .unwrap();
+    let exports = Exports::default();
+    let j = job(
+        Paths::new(d.path().to_path_buf()),
+        d.path().join("t"),
+        late,
+        exports.clone(),
+    );
+    let check = || NbmError::new(ErrorCode::ExportTooSlow, None, "run restore.finalise", "");
+    let e = j.bound(check(), 9, 0, late);
+    assert!(e.message.contains("export.snapshot has"), "{}", e.message);
+    assert_eq!(exports.warning(&j.id).unwrap()["code"], "store_export_slow");
+    exports.stop();
+    assert_eq!(j.bound(check(), 9, 0, late).code, ErrorCode::StoreSettling);
+}

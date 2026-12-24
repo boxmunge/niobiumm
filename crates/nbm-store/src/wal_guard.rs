@@ -120,10 +120,7 @@ pub(crate) fn open_main_file(
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX
         | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(&uri, flags).map_err(|e| StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source: e,
-    })?;
+    let mut conn = Connection::open_with_flags(&uri, flags).map_err(crate::error::sq(path))?;
     configure_admin_conn_with(&mut conn, limit)?;
     Ok(conn)
 }

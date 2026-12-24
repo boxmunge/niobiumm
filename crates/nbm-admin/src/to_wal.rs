@@ -14,7 +14,7 @@ use crate::shared_dir::SharedDir;
 use nbm_store::to_wal::{copy_unless_wal, switch_copy};
 use nbm_store::StoreError;
 use nbm_types::fsutil::FileId;
-use nbm_types::{ErrorCode, NbmError, RealmId};
+use nbm_types::{NbmError, RealmId};
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
@@ -192,9 +192,7 @@ fn refuse_sidecars(stores: &SharedDir, paths: &Paths, id: &RealmId) -> Result<()
                 .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?
         };
         if found {
-            return Err(NbmError::new(
-                ErrorCode::Conflict,
-                None,
+            return Err(NbmError::conflict(
                 format!(
                     "{}{suffix} is beside the put-back store, which is not in WAL mode; it was left as it is.",
                     store.display()
@@ -232,9 +230,7 @@ fn convert(
     prepare_copy(&f, &copy, gid)?;
     crate::fault_point!("to_wal.before_rename");
     if entry_id(stores, &store_name, &store)? != Some(source) {
-        return Err(NbmError::new(
-            ErrorCode::Conflict,
-            None,
+        return Err(NbmError::conflict(
             format!(
                 "The store {} changed while it was put in WAL mode; it was left as it is.",
                 store.display()
@@ -248,9 +244,7 @@ fn convert(
         .map_err(|e| io_fail("cannot move the converted copy over", &store, &e))?;
     let landed = entry_id(stores, &store_name, &store)?.map(|m| m.dev_ino());
     if landed != Some(mine) {
-        return Err(NbmError::new(
-            ErrorCode::Conflict,
-            None,
+        return Err(NbmError::conflict(
             format!(
                 "The file renamed over {} is not the copy admin put in WAL mode; the realm stays awaiting finalise.",
                 store.display()

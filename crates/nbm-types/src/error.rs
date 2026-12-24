@@ -113,6 +113,12 @@ impl NbmError {
         Self::new(ErrorCode::Internal, None, message, fix)
     }
 
+    /// A `conflict` error with no field; add one with [`NbmError::at`].
+    #[must_use]
+    pub fn conflict(message: impl Into<String>, fix: impl Into<String>) -> Self {
+        Self::new(ErrorCode::Conflict, None, message, fix)
+    }
+
     /// An `invalid_value` error with no field; add one with [`NbmError::at`].
     #[must_use]
     pub fn invalid(message: impl Into<String>, fix: impl Into<String>) -> Self {

@@ -55,9 +55,7 @@ struct Job {
 }
 
 fn clock_behind(now: i64, last: i64) -> NbmError {
-    NbmError::new(
-        ErrorCode::Conflict,
-        None,
+    NbmError::conflict(
         format!("The clock reads earlier than the last journal entry (clock {now}, entry {last}); nothing was purged."),
         "Correct the host clock, then retry.",
     )

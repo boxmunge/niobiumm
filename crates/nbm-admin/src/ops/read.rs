@@ -4,6 +4,9 @@ use crate::state::{for_report, inspect, Inspection, RealmState};
 use nbm_journal::RealmEntry;
 use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -70,23 +73,44 @@ pub fn starting_reason(shown: &str, starting: bool, f: &Inspection) -> Option<&'
     }
 }
 
+/// The most one realm's read may take of a report's time: past a store's own longest wait
+/// (5 s for a lock), so a store that fails on its own wait is told from one cut by the report.
+const OWN_WAIT: Duration = Duration::from_millis(5500);
+
+/// Where the next report starts reading, so no realm is always read last.
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The realms the last report did not read in time: the next report reads them first.
+static LATE: Mutex<BTreeSet<RealmId>> = Mutex::new(BTreeSet::new());
+
 /// Every realm with its report inspection ([`report_realm`]), sorted by slug, all read
-/// within [`REPORT_BUDGET`]. Each realm gets an even share of the time still left, so a
-/// slow store early in the order can't leave the later realms unread.
+/// within [`REPORT_BUDGET`]. Each takes at most [`OWN_WAIT`] of the time still left. The
+/// order turns by one realm each report, behind the realms the last one did not read in
+/// time, so neither slug order nor a slow store keeps a realm unread.
 pub async fn inspect_all(ctx: &Ctx, starting: bool) -> Vec<(RealmId, RealmEntry, Inspection)> {
     let (realms, too_new) = ctx.realms.all();
     let mut rows: Vec<_> = realms.into_iter().collect();
-    rows.sort_by(|a, b| a.1.slug.cmp(&b.1.slug));
-    let (end, mut left) = (report_end(), u32::try_from(rows.len()).unwrap_or(u32::MAX));
+    let turn = NEXT.fetch_add(1, Ordering::Relaxed).checked_rem(rows.len());
+    rows.rotate_left(turn.unwrap_or(0));
+    let late = LATE.lock().map(|l| l.clone()).unwrap_or_default();
+    rows.sort_by_key(|(id, _)| !late.contains(id));
+    let end = report_end();
     let mut out = Vec::with_capacity(rows.len());
     for (id, entry) in rows {
-        let now = Instant::now();
-        let share = end.saturating_duration_since(now).checked_div(left);
-        left = left.saturating_sub(1);
-        let until = share.and_then(|s| now.checked_add(s)).unwrap_or(end);
+        let until = Instant::now()
+            .checked_add(OWN_WAIT)
+            .map_or(end, |u| u.min(end));
         let found = report_realm(ctx, id, too_new, starting, until).await;
+        if let Ok(mut l) = LATE.lock() {
+            let _ = if found.late {
+                l.insert(id)
+            } else {
+                l.remove(&id)
+            };
+        }
         out.push((id, entry, found));
     }
+    out.sort_by(|a, b| a.1.slug.cmp(&b.1.slug));
     out
 }
 

@@ -46,9 +46,7 @@ pub struct Registry {
 }
 
 fn conflict(message: String) -> NbmError {
-    NbmError::new(
-        ErrorCode::Conflict,
-        None,
+    NbmError::conflict(
         message,
         "The configuration files disagree (tampering?); restore the named realm from a snapshot.",
     )

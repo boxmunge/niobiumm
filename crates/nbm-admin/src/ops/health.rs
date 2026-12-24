@@ -127,7 +127,7 @@ fn realm_warnings(
         )),
         (None, _) if f.late => w.push(warning(
             "store_not_read_in_time",
-            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only. Its ops are not affected and nothing is wrong with the store.", super::read::REPORT_BUDGET.as_secs()),
+            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only; this says nothing about the store, and its ops are not affected.", super::read::REPORT_BUDGET.as_secs()),
         )),
         (None, _) => {}
     }

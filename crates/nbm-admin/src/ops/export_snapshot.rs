@@ -128,10 +128,11 @@ impl Job {
         nbm_store::within(left, f)
     }
 
-    /// Whether `e` (an interrupted statement, a stopped copy step, no time left) came from
-    /// the deadline or a stop. Other refusals pass through as they are.
+    /// Whether `e` (an interrupted statement or integrity check, a stopped copy step, no
+    /// time left) came from the deadline or a stop. Other refusals pass through as they are.
     fn came_from_end(&self, e: &NbmError) -> bool {
-        matches!(e.code, ErrorCode::Internal | ErrorCode::StoreSettling)
+        use ErrorCode::{ExportTooSlow, Internal, StoreSettling};
+        matches!(e.code, Internal | StoreSettling | ExportTooSlow)
             && (self.stopping() || self.left() <= SLACK)
     }
 

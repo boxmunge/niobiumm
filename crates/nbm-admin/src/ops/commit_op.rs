@@ -9,7 +9,7 @@ use nbm_journal::{
 };
 use nbm_store::audit::{append, AuditEntry};
 use nbm_store::{write_config, Head, RealmConfig, StoreError};
-use nbm_types::{canonical_json, Clock, ErrorCode, NbmError, RealmId};
+use nbm_types::{canonical_json, Clock, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::Value;
 
@@ -253,9 +253,7 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
     // above follow the same space rule.
     let mut go_on = || ahead && crate::space::op_drain_may_go_on(c.paths);
     if commit_while(&mut ctx, &mut store, op, &mut go_on)?.stopped {
-        return Err(NbmError::new(
-            ErrorCode::Conflict,
-            None,
+        return Err(NbmError::conflict(
             format!(
                 "Events staged in {} wait to be journaled ahead of this change, and the journal filesystem has no room for them beyond the space kept for changes like this one.",
                 c.realm_id
@@ -385,7 +383,7 @@ mod tests {
             },
         };
         let err = run(c, &mut journal).unwrap_err();
-        assert_eq!(err.code, ErrorCode::Internal);
+        assert_eq!(err.code, nbm_types::ErrorCode::Internal);
         assert_eq!(err.fix, "Report this as a bug.");
         assert!(!paths.store(&realm_id).exists());
         assert!(!witness_intent_path(&paths.witness_dir(), &realm_id).exists());

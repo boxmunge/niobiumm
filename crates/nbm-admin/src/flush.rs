@@ -11,7 +11,7 @@ use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
 use nbm_journal::{flush_while, Actor, CommitCtx, JournalFile};
 use nbm_store::Head;
-use nbm_types::{Clock, ErrorCode, NbmError, RealmId};
+use nbm_types::{Clock, NbmError, RealmId};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -265,9 +265,7 @@ pub(crate) fn drain_blocking(
         let mut gate = Gate::new(paths, id, None);
         let head = drain_into(paths, id, clock, &mut store, Pace::AtOnce, &mut gate)?;
         if gate.stop.is_some() {
-            return Err(NbmError::new(
-                ErrorCode::Conflict,
-                None,
+            return Err(NbmError::conflict(
                 format!(
                     "Staged events of {id} were still being journaled after {} s.",
                     FLUSH_BUDGET.as_secs()

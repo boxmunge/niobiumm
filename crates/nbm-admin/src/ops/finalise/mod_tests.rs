@@ -51,3 +51,33 @@ fn the_instance_head_is_checked_but_not_recorded() {
     let recorded: Args = serde_json::from_value(v).unwrap();
     assert!(recorded.same_call(&a));
 }
+
+#[test]
+fn a_cut_lists_a_bounded_number_of_seqs() {
+    let head = serde_json::json!({"seq": 1, "hash": "ab".repeat(32)});
+    let st = FinaliseState {
+        mode: Mode::Complete,
+        start: Some(head),
+        restore_epoch: 1,
+        store_generation: String::new(),
+        generation: String::new(),
+        anchor: None,
+        requester: Requester::system(),
+        until: Some(1),
+        counts: None,
+        sessions_ended: None,
+        keys_retired: None,
+        rejected: (2..100_000).collect(),
+        revision: None,
+        configuration: None,
+    };
+    let lines = seal::rejected_lines(&st);
+    let listed: usize = lines
+        .iter()
+        .map(|(_, s, _)| s["rejected"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(listed, replay::REJECTED_RECORDED);
+    assert!(lines
+        .iter()
+        .all(|(_, s, _)| s["rejected"].as_array().unwrap().len() <= seal::REJECTED_PER_LINE));
+}

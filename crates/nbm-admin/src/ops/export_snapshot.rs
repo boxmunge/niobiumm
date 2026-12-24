@@ -110,7 +110,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         Some(Flush::NotReady(state)) => Err(refuse_state(state)),
         Some(Flush::Refused) => Err(integrity(slug)),
         Some(Flush::IntentOpen) => Err(intent_conflict(slug)),
-        Some(Flush::Done | Flush::SpaceLow) => Err(NbmError::new(
+        Some(Flush::Done | Flush::SpaceLow | Flush::SetAside) => Err(NbmError::new(
             ErrorCode::Internal,
             None,
             "The flush check reported a flush it does not run.",
@@ -163,6 +163,8 @@ fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     let copy =
         write_snapshot(&store, &j.tmp, j.generation, Some(head)).map_err(store_err(&j.slug))?;
     fault_point!("export_snapshot.copied");
+    // What the copy holds, so finalise places only this copy by the entry (`content`).
+    let content = nbm_store::content::file_member_digest(&j.tmp).map_err(store_err(&j.slug))?;
     let subject = json!({
         "generation_sha256": hex32(&Sha256::digest(j.generation).into()),
         "head": head_to_value(head),
@@ -170,7 +172,11 @@ fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     let op = OpCommit {
         name: SNAPSHOT_OP,
         store_effects: &|_| Ok(()),
-        admin_lines: vec![(Event::SnapshotTaken, subject, json!({}))],
+        admin_lines: vec![(
+            Event::SnapshotTaken,
+            subject,
+            json!({"content": super::finalise::content_detail(&content)}),
+        )],
         intent_extra: IntentExtra {
             args_redacted: j.args.clone(),
             ..IntentExtra::default()

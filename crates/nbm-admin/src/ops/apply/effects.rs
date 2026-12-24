@@ -53,15 +53,11 @@ fn void_enrolments(tx: &Transaction, plan: &ApplyPlan, now: i64) -> Result<(), S
     Ok(())
 }
 
-/// A role this apply creates starts with no holders: any assignment left under its name
-/// (from a role of that name purged earlier) is deleted.
+/// A role this apply creates starts with no holders: any assignment or pending grant left
+/// under its name (from a role of that name purged earlier) is removed.
 fn clear_created_roles(tx: &Transaction, plan: &ApplyPlan) -> Result<(), StoreError> {
     for name in &plan.diff.roles_created {
-        tx.execute("DELETE FROM user_roles WHERE role = ?1", [name.as_str()])
-            .map_err(|e| StoreError::Sqlite {
-                path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-                source: e,
-            })?;
+        nbm_store::role_purge::purge_role(tx, name.as_str())?;
     }
     Ok(())
 }

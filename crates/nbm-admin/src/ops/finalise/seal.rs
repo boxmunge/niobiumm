@@ -211,8 +211,9 @@ pub(crate) fn seal(
 pub(super) const REJECTED_PER_LINE: usize = 4096;
 
 /// With a cut the walk applied, the `journal.rejected` lines: always at least one, so the cut itself is on
-/// record even when it rejected nothing, each listing at most [`REJECTED_PER_LINE`] seqs.
-/// Every later replay unions the lists, so splitting them changes nothing a reader sees.
+/// record even when it rejected nothing, each listing at most [`REJECTED_PER_LINE`] seqs and
+/// all of them at most `REJECTED_RECORDED`. Every later replay unions the lists and skips
+/// what each line's window covers, so splitting them changes nothing a reader sees.
 pub(super) fn rejected_lines(st: &FinaliseState) -> Vec<(Event, Value, Value)> {
     // A cut is on record only where the walk applied it: with an unknown start nothing was
     // walked (checks 1–3 refuse that pairing; an intent written before they did may hold it).
@@ -223,10 +224,15 @@ pub(super) fn rejected_lines(st: &FinaliseState) -> Vec<(Event, Value, Value)> {
         let subject = json!({"after_seq": until, "rejected": chunk});
         (Event::JournalRejected, subject, json!({}))
     };
-    if st.rejected.is_empty() {
+    // An intent an earlier release wrote may list more; the window covers every one.
+    let listed = st
+        .rejected
+        .get(..super::replay::REJECTED_RECORDED)
+        .unwrap_or(&st.rejected);
+    if listed.is_empty() {
         return vec![line(&[])];
     }
-    st.rejected.chunks(REJECTED_PER_LINE).map(line).collect()
+    listed.chunks(REJECTED_PER_LINE).map(line).collect()
 }
 
 /// The result's counts and kinds; also the audit record's details.

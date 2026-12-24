@@ -239,7 +239,7 @@ impl Server {
         if swept > 0 {
             eprintln!("admin: removed {swept} partial export file(s)");
         }
-        let serve_first = crate::startup::begin(&ctx.paths)?;
+        let serve_first = crate::startup::begin(&ctx.paths, &ctx.starting)?;
         let recovery = if serve_first {
             eprintln!(
                 "admin: the last start-up ended before admin was serving; this one serves first and finishes recovery and the flush afterwards"

@@ -219,6 +219,9 @@ fn contract_version_notes() {
         "§2.3",
         "§9.2 step 3",
         "sqlite-journal",
+        "start_up_failed",
+        "realm_start_up_failed",
+        "details.content",
     ] {
         assert!(s26.contains(part), "Changes in 2.6 names {part}");
     }

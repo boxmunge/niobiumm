@@ -121,12 +121,7 @@ impl Job {
         let removed = RefCell::new(BTreeMap::new());
         let effects = |tx: &Transaction, _: i64| -> Result<(), StoreError> {
             for name in &names {
-                let n = tx
-                    .execute("DELETE FROM user_roles WHERE role = ?1", [name.as_str()])
-                    .map_err(|e| StoreError::Sqlite {
-                        path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),
-                        source: e,
-                    })?;
+                let n = nbm_store::role_purge::purge_role(tx, name.as_str())?;
                 removed.borrow_mut().insert(name.to_string(), n);
             }
             Ok(())

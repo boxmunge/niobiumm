@@ -203,6 +203,32 @@ pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreEr
     open_store(&paths.store(id), id, OpenMode::Admin)
 }
 
+/// Opens the store of `id` in place for a `restore.finalise` that resumes before its seal,
+/// only while its main file carries `generation` (the one the open finalise intent recorded
+/// at check 2). Until the seal that intent, not the witness, names the store's generation,
+/// and check 2 refused any `-wal` with frames, so frames beside that main file come from
+/// the finalise's own steps. Closing the returned store leaves its `-wal` as it is. `None`
+/// for any other main file, whose `-wal` stays untouched.
+///
+/// # Errors
+/// `Io` when the main file could not be read steadily; then as `open_store` in Admin mode.
+pub(crate) fn open_resuming_finalise(
+    paths: &Paths,
+    id: &RealmId,
+    generation: &str,
+) -> Result<Option<Store>, StoreError> {
+    let path = paths.store(id);
+    match nbm_store::wal_guard::main_file_generation(&path, id) {
+        Ok(g) if nbm_store::witness::hex32(&g) == generation => {
+            let store = open_store(&path, id, OpenMode::Admin)?;
+            store.keep_wal_on_close()?;
+            Ok(Some(store))
+        }
+        Ok(_) | Err(StoreError::Tampered(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

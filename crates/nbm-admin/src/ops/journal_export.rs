@@ -66,6 +66,10 @@ fn flush_fields(out: &Result<Flush, NbmError>) -> Fields {
                 crate::space::FLUSH_STOP_BYTES
             )),
         ),
+        Ok(Flush::SetAside) => (
+            "not_ready",
+            Some("The realm was set aside at start-up (start_up_failed); its staged events were not flushed.".into()),
+        ),
         Err(e) => ("failed", Some(e.message.clone())),
     };
     let mut m = Fields::new();

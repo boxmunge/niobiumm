@@ -103,6 +103,40 @@ async fn apply_recovers_from_witness_written() {
     apply_case("commit.witness_written").await;
 }
 
+/// An apply that creates a role, stopped before its store transaction commits, recovers with
+/// the role starting with no holders, as its own commit would have left it.
+#[tokio::test]
+async fn apply_recovered_before_its_commit_starts_created_roles_empty() {
+    let _g = SERIAL.lock().await;
+    for point in ["commit.intent_written", "apply.config_written"] {
+        let l = live().await;
+        let id = l.create_shop().await["realm_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        sql(
+            &l.env,
+            &id,
+            &format!(
+                "INSERT INTO users VALUES ('{USER}', randomblob(16), 'u', 'active', 0, 1, 1);
+                 INSERT INTO user_roles VALUES ('{USER}', 'editor'), ('{USER}', 'member');"
+            ),
+        );
+        let mut spec = shop_spec();
+        spec["roles"] = json!(["admin", "member", "editor"]);
+        let (reply, b) = crash_during(&l, point, "realm.apply", args("shop", 1, spec, None)).await;
+        ok("realm.apply", &reply);
+        recovered(&b, &id, "realm.apply", "rolled_forward");
+        let c = rusqlite::Connection::open(b.env.store_path(&id)).unwrap();
+        let held: String = c
+            .query_row("SELECT group_concat(role) FROM user_roles", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(held, "member", "{point}");
+    }
+}
+
 async fn prune_case(point: &'static str) {
     let _g = SERIAL.lock().await;
     let l = live().await;

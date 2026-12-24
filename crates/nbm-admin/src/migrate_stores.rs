@@ -9,17 +9,14 @@ use crate::state::restored;
 use nbm_store::{meta, migrate, MigrateOutcome, Store, StoreError};
 use nbm_types::{NbmError, RealmId};
 
-/// Migrates every listed realm's store under the configuration lock and the realm's lock.
+/// Migrates a listed realm's store under the configuration lock and the realm's lock.
 /// A store that does not open is left for the realm's own health report.
-pub async fn migrate_all(ctx: &Ctx) {
-    let ids: Vec<RealmId> = ctx.realms.all().0.keys().copied().collect();
-    for id in ids {
-        let _config = ctx.config_lock.lock().await;
-        let _realm = ctx.locks.lock(&id).await;
-        let paths = ctx.paths.clone();
-        if let Err(e) = ctx.pool.run(move || migrate_one(&paths, &id)).await {
-            eprintln!("admin: the store of {id} could not be migrated; the realm is not ready until it is: {e}");
-        }
+pub async fn migrate_realm(ctx: &Ctx, id: RealmId) {
+    let _config = ctx.config_lock.lock().await;
+    let _realm = ctx.locks.lock(&id).await;
+    let paths = ctx.paths.clone();
+    if let Err(e) = ctx.pool.run(move || migrate_one(&paths, &id)).await {
+        eprintln!("admin: the store of {id} could not be migrated; the realm is not ready until it is: {e}");
     }
 }
 

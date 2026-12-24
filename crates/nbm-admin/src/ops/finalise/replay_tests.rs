@@ -594,3 +594,57 @@ fn real_apply_after_marked_skeleton_is_journal() {
     let r = j.run(&plan).unwrap();
     assert_eq!((r.final_config, r.max_revision), (Some(real), 3));
 }
+
+/// A role a replayed `realm.applied` creates starts with no holders, as the live apply's
+/// commit left it; later `role.assigned` lines give it holders again.
+#[test]
+fn a_role_a_replayed_apply_creates_starts_with_no_holders() {
+    let mut j = j();
+    j.sql(&format!("INSERT INTO user_roles VALUES ('{U2}', 'audit');"));
+    let start = j.prev;
+    j.admin(
+        Event::RealmApplied,
+        applied(2, cfg(&["staff", "ops", "audit"], &[A, B], "g1")),
+    );
+    let audit = "SELECT COUNT(*) FROM user_roles WHERE role = 'audit'";
+    j.replay(start, None);
+    assert_eq!(j.count(audit), 0);
+    j.front(Event::RoleAssigned, role(U1, "audit"));
+    j.replay(start, None);
+    assert_eq!(j.count(audit), 1);
+    assert_eq!(
+        j.count("SELECT COUNT(*) FROM user_roles WHERE role = 'staff'"),
+        1,
+        "roles the line keeps keep their holders"
+    );
+}
+
+/// An earlier cut skips every `front`-origin access-granting entry inside its window, listed
+/// or not; entries after its `journal.rejected` line, and `admin`'s own, replay.
+#[test]
+fn an_earlier_cut_skips_unlisted_grants_inside_its_window() {
+    let mut j = j();
+    let start = j.prev;
+    j.front(Event::RoleAssigned, role(U2, "staff"));
+    j.front(Event::UserEnabled, user(U2));
+    j.admin(Event::UserDisabled, user(U1));
+    j.admin(
+        Event::JournalRejected,
+        json!({"after_seq": start.seq, "rejected": []}),
+    );
+    j.front(Event::RoleAssigned, role(U2, "ops"));
+    let r = j.replay(start, None);
+    assert_eq!((r.counts.skipped, r.counts.replayed), (2, 3));
+    let roles = format!("SELECT role FROM user_roles WHERE user_id = '{U2}'");
+    assert_eq!(
+        Connection::open(&j.store_path)
+            .unwrap()
+            .query_row(&roles, [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ops"
+    );
+    assert_eq!(
+        j.count("SELECT COUNT(*) FROM users WHERE state = 'active'"),
+        0
+    );
+}

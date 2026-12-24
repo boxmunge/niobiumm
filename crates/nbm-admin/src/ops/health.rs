@@ -265,9 +265,16 @@ pub async fn health(ctx: &Ctx) -> Value {
         let due = keys
             .as_ref()
             .and_then(|k| rfc3339_u64(k.active_since.saturating_add(ROTATE_AFTER_SECS)).ok());
+        let mut warnings =
+            realm_warnings(id, f, throttled.contains(&id.to_string()), now, starting);
+        warnings.extend(
+            ctx.starting
+                .set_aside(id)
+                .map(|s| crate::startup::aside_warning(&s)),
+        );
         realms.push(json!({
             "realm": entry.slug, "realm_id": id,
-            "state": crate::startup::shown_state(starting, f.state),
+            "state": crate::startup::shown(&ctx.starting, id, starting, f.state),
             "store_schema": f.meta.as_ref().map(|m| m.store_schema),
             "active_kid": keys.as_ref().map(|k| k.active_kid.clone()),
             "journal_last_seq": f.journal.as_ref().map_or(0, |j| j.head.seq),
@@ -276,7 +283,7 @@ pub async fn health(ctx: &Ctx) -> Value {
             "journal_pending": f.stats.as_ref().map(|s| s.outbox_pending),
             "journal_head_ok": f.journal_head_ok,
             "keys_consistent": consistent,
-            "warnings": realm_warnings(id, f, throttled.contains(&id.to_string()), now, starting),
+            "warnings": warnings,
             "key_rotation_due_at": due,
         }));
     }

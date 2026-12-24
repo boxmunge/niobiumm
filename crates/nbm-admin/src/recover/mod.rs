@@ -193,6 +193,10 @@ pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
 /// intent written after this check is an op's own, finished under its locks, or is found
 /// by the next call.
 pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> {
+    // A realm set aside at start-up is not worked on again by this process.
+    if ctx.starting.set_aside(&id).is_some() {
+        return None;
+    }
     let intent = witness_intent_path(&ctx.paths.witness_dir(), &id);
     match ctx
         .pool

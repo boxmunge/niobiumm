@@ -7,6 +7,7 @@ use crate::admin_conn::{call_over, configure_admin_conn_with, explain_interrupt,
 use crate::error::StoreError;
 use crate::open::{sidecar, verify, Store};
 use nbm_types::RealmId;
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 
@@ -179,6 +180,18 @@ impl Store {
     /// `Busy` as `Sqlite` when a reader kept the checkpoint from finishing.
     pub fn checkpoint_truncate(&self) -> Result<(), StoreError> {
         checkpoint(self.conn())
+    }
+
+    /// Closing this connection leaves the `-wal` as it is (no checkpoint on close), so a
+    /// caller can read what the frames hold before it decides to checkpoint them.
+    ///
+    /// # Errors
+    /// `Sqlite` when the setting can't be made.
+    pub fn keep_wal_on_close(&self) -> Result<(), StoreError> {
+        self.conn()
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
+            .map(drop)
+            .map_err(|e| StoreError::sqlite(self.conn(), e))
     }
 }
 

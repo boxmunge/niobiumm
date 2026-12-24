@@ -48,6 +48,8 @@ pub enum Flush {
     /// Free space for the journal is under the flush stop: the rows stay staged (and the
     /// realm's unflushed record set) until there is room or an op journals them.
     SpaceLow,
+    /// The realm was set aside at start-up (`crate::startup`); nothing is done for it.
+    SetAside,
 }
 
 /// Journals the realm's staged events.
@@ -92,6 +94,11 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
             .run(move || inspect(&paths, &id, false, clock))
             .await
     };
+    // An open finalise owns the store until it seals (its steps write the put-back store
+    // before the witness knows it); recovery's retry goes first.
+    if found.tampered && found.intent_open && finalise_open(&paths, &id) {
+        return Ok(Some(Flush::IntentOpen));
+    }
     if found.tampered {
         if ctx.pool.run(move || refuse_gen(&paths, &id, clock)).await? {
             eprintln!(
@@ -110,6 +117,11 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     Ok(None)
 }
 
+/// The realm's open intent is a `restore.finalise`.
+fn finalise_open(paths: &Paths, id: &RealmId) -> bool {
+    matches!(nbm_journal::read_intent(&paths.witness_dir(), id), Ok(Some(r)) if r.op == "restore.finalise")
+}
+
 /// `flush_realm`'s body for a caller that already holds the realm lock. The marker is
 /// taken before the checks, so a realm that isn't ready keeps its evidence in the record
 /// rather than in a marker the next poll finds again.
@@ -117,6 +129,9 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
 /// # Errors
 /// As [`flush_realm`].
 pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId, pace: Pace) -> Result<Flush, NbmError> {
+    if ctx.starting.set_aside(&id).is_some() {
+        return Ok(Flush::SetAside);
+    }
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
     let taken = ctx
         .pool
@@ -206,7 +221,7 @@ pub async fn flush_all(ctx: &Ctx) -> usize {
 /// Logs what a flush could not do.
 pub(crate) fn log_flush(id: RealmId, out: Result<Flush, NbmError>) {
     match out {
-        Ok(Flush::Done | Flush::Refused) => {}
+        Ok(Flush::Done | Flush::Refused | Flush::SetAside) => {}
         Ok(Flush::NotReady(s)) => {
             eprintln!(
                 "admin: {id} is {}; its staged events were not flushed",

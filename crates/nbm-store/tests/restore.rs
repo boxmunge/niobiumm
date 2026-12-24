@@ -382,3 +382,63 @@ fn integrity_check_finds_damaged_page() {
         other => panic!("expected Tampered, got {other:?}"),
     }
 }
+
+#[test]
+fn reset_runtime_clears_the_attested_head() {
+    let (_d, _p, mut s) = seeded();
+    sql(
+        &mut s,
+        &format!(
+            "UPDATE meta SET attested_head_seq = 7, attested_head_hash = x'{}'",
+            "ab".repeat(32)
+        ),
+    );
+    s.write_tx(|tx| restore::reset_runtime(tx, EPOCH)).unwrap();
+    let seq: Option<i64> = q(&mut s, "SELECT attested_head_seq FROM meta");
+    let hash: Option<Vec<u8>> = q(&mut s, "SELECT attested_head_hash FROM meta");
+    assert_eq!((seq, hash), (None, None));
+}
+
+fn invite(s: &mut Store, n: u8, roles: &str, consumed: bool) -> String {
+    let id = format!("inv_01jf77000000000000000000{n:02}");
+    sql(
+        s,
+        &format!(
+            "INSERT INTO invites (invite_id, token_hash, roles, realm_admin, created_by, created_at, \
+             expires_at, consumed_at) VALUES ('{id}', x'{}', '{roles}', 0, 'admin', 1, 9999, {});",
+            format!("{n:02}").repeat(32),
+            if consumed { "5" } else { "NULL" }
+        ),
+    );
+    id
+}
+
+#[test]
+fn purging_a_role_drops_it_from_pending_invites_only() {
+    let (_d, _p, mut s) = seeded();
+    sql(
+        &mut s,
+        &format!("INSERT INTO user_roles VALUES ('{A}', 'editor')"),
+    );
+    let pending = invite(&mut s, 41, r#"["editor","viewer"]"#, false);
+    let other = invite(&mut s, 42, r#"["editor-x"]"#, false);
+    let used = invite(&mut s, 43, r#"["editor"]"#, true);
+    let n = s
+        .write_tx(|tx| nbm_store::role_purge::purge_role(tx, "editor"))
+        .unwrap();
+    assert_eq!(n, 1);
+    let roles = |s: &mut Store, id: &str| -> String {
+        q(
+            s,
+            &format!("SELECT roles FROM invites WHERE invite_id = '{id}'"),
+        )
+    };
+    assert_eq!(roles(&mut s, &pending), r#"["viewer"]"#);
+    assert_eq!(roles(&mut s, &other), r#"["editor-x"]"#);
+    assert_eq!(roles(&mut s, &used), r#"["editor"]"#);
+    let held: i64 = q(
+        &mut s,
+        "SELECT count(*) FROM user_roles WHERE role = 'editor'",
+    );
+    assert_eq!(held, 0);
+}

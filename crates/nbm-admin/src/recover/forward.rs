@@ -6,9 +6,9 @@
 //! | op                | config file | signer steps                    | store effects |
 //! |-------------------|-------------|---------------------------------|---------------|
 //! | `realm.create`    | target      | activate active, keep unretired | `config_copy` |
-//! | `realm.apply`     | target      | none                            | `config_copy`; per `realm.applied` with `clients_removed`: revoke those clients' families; per `client.secret_rotated` with `families_revoked`: revoke that client's families; enrolments of clients without `enrolment` in the target voided |
-//! | `realm.prune`     | target      | none                            | `config_copy`; per `role.purged`: delete its assignments |
-//! | `client.rotate`   | target      | none                            | `config_copy`; per `client.secret_rotated` with `families_revoked`: revoke that client's families; with `revoke_previous`, the client's enrolments voided |
+//! | `realm.apply`     | target      | none                            | `config_copy`; per `realm.applied` with `clients_removed`: revoke those clients' families; per `client.secret_rotated` with `families_revoked`: revoke that client's families; per `family.revoked` (an earlier version's lines): revoke that family; enrolments of clients without `enrolment` in the target voided; unless its commit happened, the roles it creates start with no holders |
+//! | `realm.prune`     | target      | none                            | `config_copy`; per `role.purged`: delete its assignments and drop it from pending invites |
+//! | `client.rotate`   | target      | none                            | `config_copy`; per `client.secret_rotated` with `families_revoked`: revoke that client's families; per `family.revoked` (an earlier version's lines): revoke that family; with `revoke_previous`, the client's enrolments voided |
 //! | `keys.rotate`     | target      | activate active, keep unretired | `config_copy` |
 //! | `flush`           | none        | none                            | none (front's effects are already stored) |
 //! | `member.disable`  | none        | none                            | `user.disabled`: state disabled, access cleared; every live holding ended |
@@ -41,8 +41,8 @@ use crate::ops::member_effects::{
 };
 use crate::paths::Paths;
 use nbm_journal::{
-    read_head, remove_intent, witness_intent_path, write_head, Event, IntentRecord, JournalFile,
-    JournalLine, Origin,
+    read_head, remove_intent, witness_intent_path, write_head, Event, History, IntentRecord,
+    JournalFile, JournalLine, Origin,
 };
 use nbm_proto::SignerRequest;
 use nbm_store::audit::{append, AuditEntry};
@@ -52,6 +52,7 @@ use nbm_store::{
 use nbm_types::{ClientId, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::json;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// The reason a rotation's revoked families carry.
@@ -297,32 +298,114 @@ fn finish(
     now: i64,
 ) -> Result<(), Fail> {
     let sweep = Sweep::after(id, rec)?;
+    let created = created_roles(paths, id, rec, target)?;
     let last = reconcile(paths, id, rec)?;
     let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let witness_dir = paths.witness_dir();
-    store.write_tx(|tx| store_effects(tx, id, rec, target, sweep.as_ref(), last, now))?;
+    store.write_tx(|tx| {
+        let op = Effects {
+            rec,
+            target,
+            sweep: sweep.as_ref(),
+            created: &created,
+        };
+        store_effects(tx, id, &op, last, now)
+    })?;
     write_head(&witness_dir, id, last).map_err(|e| witness_io(&witness_dir, &e))?;
     let intent_path = witness_intent_path(&witness_dir, id);
     remove_intent(&witness_dir, id).map_err(|e| witness_io(&intent_path, &e))?;
     Ok(())
 }
 
-/// Step 4: the op's effects (idempotent), the audit record if the original transaction
-/// never committed, the store head and the staging rows, all in one transaction. A member
-/// op's sweep ends what is left; it is audited on its own only when the op's transaction
-/// had committed (otherwise the op's recovered audit record covers it).
-fn store_effects(
-    tx: &Transaction,
+/// The roles an interrupted `realm.apply` or `realm.create` creates: those of its target
+/// that the configuration in force before it lacked, read from the last `realm.applied`
+/// before the op's lines (the journal, which only admin writes). Empty for other ops.
+///
+/// # Errors
+/// The realm journal can't be read or holds a malformed `realm.applied`.
+fn created_roles(
+    paths: &Paths,
     id: &RealmId,
     rec: &IntentRecord,
     target: Option<&RealmConfig>,
-    sweep: Option<&Sweep>,
+) -> Result<Vec<String>, Fail> {
+    let Some(cfg) = target.filter(|_| matches!(rec.op.as_str(), "realm.apply" | "realm.create"))
+    else {
+        return Ok(Vec::new());
+    };
+    let before = rec.head_before.seq;
+    let mut prior: Option<(u64, BTreeSet<String>)> = None;
+    if let Some(h) = History::open(&paths.journal_dir(), id)? {
+        h.for_each(|_, l| {
+            if l.event != Event::RealmApplied || l.seq > before {
+                return Ok(());
+            }
+            if prior.as_ref().is_some_and(|(s, _)| *s > l.seq) {
+                return Ok(());
+            }
+            let roles = l
+                .subject
+                .pointer("/config/roles")
+                .and_then(|r| r.as_array());
+            let names = roles.ok_or_else(|| {
+                internal(
+                    format!(
+                        "journal entry {} of {id} has no roles in its configuration",
+                        l.seq
+                    ),
+                    "Report this: admin wrote a realm.applied it can't read back.",
+                )
+            })?;
+            let names = names
+                .iter()
+                .filter_map(|r| r.get("name").and_then(|n| n.as_str()).map(str::to_owned));
+            prior = Some((l.seq, names.collect()));
+            Ok(())
+        })?;
+    }
+    let prior = prior.map(|(_, n)| n).unwrap_or_default();
+    Ok(cfg
+        .roles
+        .iter()
+        .map(|r| r.name.as_str().to_owned())
+        .filter(|n| !prior.contains(n))
+        .collect())
+}
+
+/// What one op's roll-forward re-applies in the store.
+struct Effects<'a> {
+    rec: &'a IntentRecord,
+    target: Option<&'a RealmConfig>,
+    sweep: Option<&'a Sweep>,
+    /// The roles the op creates ([`created_roles`]).
+    created: &'a [String],
+}
+
+/// Step 4: the op's effects (idempotent), the audit record if the original transaction
+/// never committed, the store head and the staging rows, all in one transaction. A member
+/// op's sweep ends what is left; it is audited on its own only when the op's transaction
+/// had committed (otherwise the op's recovered audit record covers it). The roles an apply
+/// creates start with no holders, as in its own commit, only when that commit never
+/// happened: once it had, assignments made since are kept.
+fn store_effects(
+    tx: &Transaction,
+    id: &RealmId,
+    op: &Effects<'_>,
     last: Head,
     now: i64,
 ) -> Result<(), StoreError> {
+    let Effects {
+        rec,
+        target,
+        sweep,
+        created,
+    } = *op;
     let committed = rec.step == "store_committed" || committed(tx, last)?;
     if let Some(cfg) = target {
         write_config_copy(tx, cfg, now)?;
+    }
+    for role in created.iter().filter(|_| !committed) {
+        nbm_store::role_purge::purge_role(tx, role)?;
     }
     let admin_lines: Vec<JournalLine> = rec
         .lines
@@ -418,9 +501,7 @@ fn void_enrolments(
 fn line_effect(tx: &Transaction, op: &str, line: &JournalLine) -> Result<(), StoreError> {
     match line.event {
         Event::RolePurged => {
-            let role = subject_str(line, "role")?;
-            tx.execute("DELETE FROM user_roles WHERE role = ?1", [role])
-                .map_err(|e| sq(tx, e))?;
+            nbm_store::role_purge::purge_role(tx, subject_str(line, "role")?)?;
         }
         // An apply that removed clients names them.
         Event::RealmApplied => {

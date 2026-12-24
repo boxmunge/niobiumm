@@ -2,7 +2,9 @@
 //! and a fresh call's start; `steps` runs steps 5–11 for a fresh call and a resume.
 mod arrivals;
 mod checks;
+mod hosts;
 mod instance_head;
+mod own_frames;
 mod rebuild;
 mod replay;
 mod resume;
@@ -10,6 +12,7 @@ mod seal;
 mod steps;
 mod supersede;
 
+pub(crate) use checks::content_detail;
 pub(crate) use resume::resume;
 pub(crate) use steps::run_steps;
 
@@ -137,7 +140,16 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     };
     // An open finalise intent bypasses the state check and is resumed; another op's intent
     // on a realm awaiting finalise is taken over (see `supersede`).
-    match pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await? {
+    let mut open = pool(ctx, move |p| Ok(read_intent(&p.witness_dir(), &id)?)).await?;
+    // A finalise whose work ended admin at start-up is not resumed: this call starts afresh.
+    if let Some(step) = ctx.starting.set_aside(&id) {
+        if open.as_ref().is_some_and(|r| r.op == "restore.finalise") {
+            eprintln!("admin: restore.finalise of {slug}: the interrupted finalise that ended admin's start-up ({step}) is ended; this call starts from the checks");
+            pool(ctx, move |p| remove_rec(p, &id)).await?;
+            open = None;
+        }
+    }
+    match open {
         Some(rec) if rec.op == "restore.finalise" => {
             return resume::resume_call(ctx, id, &slug, &a, who, rec).await
         }
@@ -308,8 +320,9 @@ pub(crate) struct FinaliseState {
     /// From step 6's reset.
     pub sessions_ended: Option<u64>,
     pub keys_retired: Option<u64>,
-    /// Kept whole, in the shape the previous release writes and reads, so that release can
-    /// still resume an intent written here. Its size stays within the journal quota.
+    /// The seqs the cut records explicitly, at most `replay::REJECTED_RECORDED`, in the
+    /// shape the previous release writes and reads, so that release can still resume an
+    /// intent written here.
     pub rejected: Vec<u64>,
     pub revision: Option<u64>,
     pub configuration: Option<String>,

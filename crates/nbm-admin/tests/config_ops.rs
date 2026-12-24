@@ -550,3 +550,26 @@ async fn keys_rotate_retire_previous_now_also_retires_a_retiring_key() {
     assert_eq!(held.len(), 2);
     assert_eq!(l.status("shop").await["state"], "ready");
 }
+
+/// A role is created at the apply's time, so an apply that creates one is refused while the
+/// clock reads earlier than the journal's last entry; one that creates none goes ahead.
+#[tokio::test]
+async fn apply_creating_a_role_refused_when_clock_behind_journal() {
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    l.env.refuse_at(&id, now() + 7_200);
+    let mut spec = shop_spec();
+    spec["roles"] = json!(["admin", "member", "editor"]);
+    let r = l.apply(args("shop", 1, spec, None)).await;
+    assert_eq!(
+        refused(&r),
+        ("conflict".into(), Some("/args/spec/roles".into())),
+        "{r}"
+    );
+    let mut spec = shop_spec();
+    spec["display_name"] = json!("Shop 2");
+    ok("realm.apply", &l.apply(args("shop", 1, spec, None)).await);
+}

@@ -1,0 +1,39 @@
+//! Finalise's own `-wal` frames on a resume. Steps 5–7 write the put-back store, whose main
+//! file never carries the witness generation before the seal, so frames they leave in its
+//! `-wal` (admin stopped before its checkpoint, or another connection kept the `-wal` from
+//! being emptied) would read as another store's. On a resume up to `replayed` the store is
+//! opened in place only while its main file still carries the generation this finalise
+//! checked (`wal_verdict::open_resuming_finalise`), and its frames are checkpointed only when
+//! the state they hold carries that generation too; anything else is left as it is for
+//! check 2's store half, which refuses it. No copy of the store or its `-wal` is made.
+use super::FinaliseState;
+use crate::paths::Paths;
+use crate::recover::Fail;
+use nbm_store::witness::hex32;
+use nbm_store::{meta, StoreError};
+use nbm_types::RealmId;
+
+/// Checkpoints this finalise's own frames into the store; a `-wal` that isn't its own is
+/// left as it is.
+///
+/// # Errors
+/// `Retry` when the store can't be read or the checkpoint is kept from finishing.
+pub(super) fn take_own_frames(p: &Paths, id: &RealmId, st: &FinaliseState) -> Result<(), Fail> {
+    match crate::wal_verdict::own_wal(p, id, true) {
+        Ok(()) => return Ok(()),
+        Err(StoreError::Tampered(_)) => {}
+        Err(e) => return Err(Fail::Retry(e.into())),
+    }
+    let store = match crate::wal_verdict::open_resuming_finalise(p, id, &st.store_generation) {
+        Ok(Some(store)) => store,
+        Ok(None) | Err(StoreError::Tampered(_)) => return Ok(()),
+        Err(e) => return Err(Fail::Retry(e.into())),
+    };
+    let m = store.read_tx(meta::get)?;
+    if hex32(&m.data_generation) != st.store_generation {
+        return Ok(());
+    }
+    store.checkpoint_truncate()?;
+    eprintln!("admin: restore.finalise of {id}: its own -wal frames were folded into the store");
+    Ok(())
+}

@@ -45,6 +45,8 @@ pub(super) fn check_bound(
         .last()
         .map(JournalLine::head)
         .ok_or_else(|| bad_intent("lines"))?;
+    // The sealing commit's frames may still be in the `-wal`, before the main file holds G′.
+    super::own_frames::take_own_frames(paths, id, &st)?;
     let store = crate::wal_verdict::open_checked(paths, id)?;
     if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st)?))? {
         return Ok(());

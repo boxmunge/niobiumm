@@ -1,11 +1,13 @@
-//! Finalise's own `-wal` frames on a resume. Steps 5–7 write the put-back store, whose main
-//! file never carries the witness generation before the seal, so frames they leave in its
-//! `-wal` (admin stopped before its checkpoint, or another connection kept the `-wal` from
-//! being emptied) would read as another store's. On a resume up to `replayed` the store is
-//! opened in place only while its main file still carries the generation this finalise
-//! checked (`wal_verdict::open_resuming_finalise`), and its frames are checkpointed only when
-//! the state they hold carries that generation too; anything else is left as it is for
-//! check 2's store half, which refuses it. No copy of the store or its `-wal` is made.
+//! Finalise's own `-wal` frames on a resume. Steps 5–7 and the sealing commit write the
+//! put-back store, whose main file never carries the witness generation before the seal's
+//! checkpoint, so frames they leave in its `-wal` (admin stopped before its checkpoint, or
+//! another connection kept the `-wal` from being emptied) would read as another store's. On
+//! a resume up to `replayed`, and when a sealing commit is finished, the store is opened in
+//! place only while its main file still carries the generation this finalise checked
+//! (`wal_verdict::open_resuming_finalise`), and its frames are checkpointed only when the
+//! state they hold carries that generation or the one the seal writes (G′); anything else is
+//! left as it is for the store check that follows, which refuses it. No copy of the store or
+//! its `-wal` is made.
 use super::FinaliseState;
 use crate::paths::Paths;
 use crate::recover::Fail;
@@ -30,7 +32,8 @@ pub(super) fn take_own_frames(p: &Paths, id: &RealmId, st: &FinaliseState) -> Re
         Err(e) => return Err(Fail::Retry(e.into())),
     };
     let m = store.read_tx(meta::get)?;
-    if hex32(&m.data_generation) != st.store_generation {
+    let held = hex32(&m.data_generation);
+    if held != st.store_generation && held != st.generation {
         return Ok(());
     }
     store.checkpoint_truncate()?;

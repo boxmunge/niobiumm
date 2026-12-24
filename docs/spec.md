@@ -916,7 +916,7 @@ A seal for `requires_apply` marks its skeleton `realm.applied` with details `{"c
 - A journal changed during a finalise: fix "restore the journal and the backup, then run restore.finalise again from the start."
 - A damaged journal: "The revocation journal for {slug} is damaged or was changed at entry {N}." Fix: "Restore the journal from the newest off-box copy, then run finalise again."
 
-**Performance.** The target is a finalise of 5 s at 50,000 post-snapshot journal lines. The current build takes about 25 s there (optimised build: 9.4 s verifying the history, 15.6 s replay, keys and swap). A follow-up (a single history pass and a batched replay in one transaction) meets the target. Until then, a restore over a large gap takes tens of seconds.
+**Performance.** The target is a finalise of 5 s at 50,000 post-snapshot journal lines. The current build takes about 25 s there (optimised build: 9.4 s verifying the history, 15.6 s replay, keys and swap). A follow-up (a single history pass and a batched replay in one transaction) meets the target. Until then, a restore over a large gap takes tens of seconds. Finalise has no deadline: its checks read the whole store, so its time also grows with the store's size, and the control plane allows it at least 15 minutes (contract §6.1). It holds the instance configuration lock throughout, so `realm.apply`, `realm.tombstone`, other realms' finalise, the tick's registry rebuild and intent roll-forwards wait for it.
 
 The realm becomes `ready`. The result's `revision` is the rebuilt configuration's revision. It is one more than the highest `realm.applied` revision in the files read, or 1 when there is none, and the control plane uses it as its next `expected_revision`.
 

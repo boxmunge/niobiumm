@@ -16,6 +16,7 @@ use tower::ServiceExt;
 const LIMITS: ShareLimits = ShareLimits {
     ordinary: Places { share: 2, queue: 1 },
     light: Places { share: 4, queue: 4 },
+    body: Places { share: 1, queue: 1 },
     client: Places { share: 2, queue: 0 },
     wait: Duration::from_secs(2),
     response_bytes: 100,
@@ -444,52 +445,5 @@ async fn every_request_below_the_share_runs_within_its_deadline() {
     assert!(left <= deadline && left > deadline - 1000, "{left} ms left");
 }
 
-#[tokio::test]
-async fn admin_pages_count_their_largest_answer_from_admission() {
-    let (log, _) = Logger::capture();
-    let limits = ShareLimits {
-        max_response: 60,
-        ..LIMITS
-    };
-    let release = Arc::new(Release::new());
-    let held = Arc::clone(&release);
-    let app = Router::new()
-        .route(
-            "/r/shop/admin",
-            get(move || {
-                let held = Arc::clone(&held);
-                async move {
-                    held.notified().await;
-                    "page"
-                }
-            }),
-        )
-        .layer(layer_with(log, limits));
-    // Two pages being built reserve 120 bytes: over the 100 in all, so a third is refused
-    // before its handler runs, however small its answer would be.
-    let pages: Vec<_> = ["192.0.2.1", "192.0.2.2"]
-        .iter()
-        .map(|ip| tokio::spawn(app.clone().oneshot(from("/r/shop/admin", ip))))
-        .collect();
-    tokio::task::yield_now().await;
-    let third = app
-        .clone()
-        .oneshot(from("/r/shop/admin", "192.0.2.3"))
-        .await
-        .unwrap();
-    assert_eq!(third.status(), StatusCode::SERVICE_UNAVAILABLE);
-    release.notify_waiters();
-    let mut answers = Vec::new();
-    for h in pages {
-        let r = h.await.unwrap().unwrap();
-        assert_eq!(r.status(), StatusCode::OK);
-        answers.push(r);
-    }
-    // Built, they count their own 4 bytes each, and room is back.
-    let again = app
-        .oneshot(from("/r/shop/admin", "192.0.2.3"))
-        .await
-        .unwrap();
-    assert_eq!(again.status(), StatusCode::OK);
-    drop(answers);
-}
+#[path = "source_share_hold_tests.rs"]
+mod holds;

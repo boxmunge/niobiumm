@@ -278,7 +278,7 @@ pub async fn health(ctx: &Ctx) -> Value {
         warnings.extend(
             ctx.starting
                 .set_aside(id)
-                .map(|s| crate::set_aside::warning(&s)),
+                .map(|s| crate::set_aside::warning(&s, ctx.starting.retry_pending(id))),
         );
         realms.push(json!({
             "realm": entry.slug, "realm_id": id,

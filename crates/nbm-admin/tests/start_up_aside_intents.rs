@@ -86,27 +86,36 @@ async fn finalise_on_a_realm_set_aside_keeps_a_sealed_finalise_for_retry_start_u
     disarm();
     assert!(fired.load(Ordering::SeqCst));
     ended_twice_in_recovery(&crashed, &id);
-    let rs = restart(crashed).await;
-    started(&rs.env).await;
-    assert!(intent_open(&rs.env, &id));
+    let _signer = crashed.start_signer().await;
+    let (admin, rt) = crashed.start_killable_admin().await;
+    started(&crashed).await;
+    assert!(intent_open(&crashed, &id));
 
-    let f = finalise(&rs.admin, json!({"realm": "shop"})).await;
+    let f = finalise(&admin, json!({"realm": "shop"})).await;
     assert_eq!(f["error"]["code"], "conflict", "{f}");
     let fix = f["error"]["fix"].as_str().unwrap();
     assert!(fix.contains("realm.retry_start_up"), "{f}");
-    assert!(intent_open(&rs.env, &id), "the record is kept");
+    assert!(intent_open(&crashed, &id), "the record is kept");
 
     let retried = ok(
         "realm.retry_start_up",
-        &rs.admin.call("realm.retry_start_up", json!({})).await,
+        &admin.call("realm.retry_start_up", json!({})).await,
     );
     assert_eq!(retried["retried"], json!([id]));
-    assert!(!intent_open(&rs.env, &id));
+    // The next start runs the realm's recovery, which finishes the finalise.
+    assert!(intent_open(&crashed, &id));
+    drop(admin);
+    tokio::task::spawn_blocking(move || rt.shutdown_timeout(std::time::Duration::from_secs(10)))
+        .await
+        .unwrap();
+    let admin = crashed
+        .start_admin(std::time::Duration::from_secs(30))
+        .await;
+    started(&crashed).await;
+    assert!(!intent_open(&crashed, &id));
     let s = ok(
         "realm.status",
-        &rs.admin
-            .call("realm.status", json!({"realm": "shop"}))
-            .await,
+        &admin.call("realm.status", json!({"realm": "shop"})).await,
     );
     assert_eq!(s["state"], "ready", "{s}");
 }

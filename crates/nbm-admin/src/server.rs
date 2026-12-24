@@ -253,13 +253,20 @@ impl Server {
         } else {
             // A stop is not an interrupted start-up: it ends the work where it is, and the
             // next start does it again.
+            // The note is marked `stopping` before anything else, so a kill that lands while
+            // the work winds down charges no realm.
             let report = tokio::select! {
-                r = crate::startup::work(&ctx) => r,
+                r = crate::startup::work(&ctx) => Some(r),
                 () = stop.as_mut() => {
-                    crate::start_note::clear(&ctx.paths);
-                    eprintln!("admin: stopped during start-up; the next start finishes its work on the stores");
-                    return Ok(None);
+                    ctx.starting.stop(&ctx.paths);
+                    None
                 }
+            };
+            let Some(report) = report else {
+                crate::startup::wind_down(&ctx).await;
+                crate::start_note::clear(&ctx.paths);
+                eprintln!("admin: stopped during start-up; the next start finishes its work on the stores");
+                return Ok(None);
             };
             match report {
                 Ok(report) => {
@@ -333,7 +340,14 @@ impl Server {
         loop {
             tokio::select! {
                 r = &mut accept => return r,
-                () = &mut shutdown => break,
+                () = &mut shutdown => {
+                    // First of all, so a kill that lands while the work winds down charges
+                    // no realm.
+                    if self.ctx.starting.is_on() {
+                        self.ctx.starting.stop(&self.ctx.paths);
+                    }
+                    break;
+                }
                 () = self.ctx.starting.wait_done(), if background.is_empty() => {
                     background = vec![
                         crate::flusher::spawn_flusher(Arc::clone(&self.ctx), self.flush_poll),
@@ -356,6 +370,7 @@ impl Server {
             // again, and the next start does the work before it serves.
             work.abort();
             let _ = work.await;
+            crate::startup::wind_down(&self.ctx).await;
             crate::start_note::clear(&self.ctx.paths);
         }
         eprintln!("admin: shutting down; flushing staged events");

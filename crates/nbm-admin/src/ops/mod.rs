@@ -58,7 +58,11 @@ async fn run(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     if let Some((id, slug, step)) = &aside {
         let ends_it = matches!(req.op, Op::RestoreFinalise | Op::RealmTombstone);
         if !report && !ends_it {
-            return Err(crate::set_aside::refusal(slug, step));
+            return Err(crate::set_aside::refusal(
+                slug,
+                step,
+                ctx.starting.retry_pending(id),
+            ));
         }
         let done = run_op(ctx, req).await;
         if done.is_ok() && ends_it {
@@ -111,7 +115,7 @@ async fn run_op(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
         Op::RestoreFinalise => finalise::restore_finalise(ctx, req).await,
         Op::RealmRetryStartUp => {
             envelope::parse_args::<NoArgs>(&req.args)?;
-            crate::startup::retry(ctx).await
+            crate::startup::retry(ctx)
         }
     }
 }

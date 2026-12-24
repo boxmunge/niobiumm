@@ -1,9 +1,11 @@
 //! The realms set aside at start-up, kept in `run/niobiumm/admin/set-aside` for as long as
 //! that file stays (the run directory is a tmpfs, so a reboot clears it).
 //!
-//! Each line is `aside <step> <realm_id>`. It is written to a new file and renamed into
-//! place; with no realm set aside there is no file. `realm.retry_start_up`,
-//! `restore.finalise` and `realm.tombstone` take realms out of it. The registry reads it too
+//! Each line is `aside <step> <realm_id>`, or `retry <step> <realm_id>` once
+//! `realm.retry_start_up` has released the realm for admin's next start (which runs its
+//! start-up work and drops the line). It is written to a new file and renamed into place;
+//! with no realm set aside there is no file. `restore.finalise` and `realm.tombstone` take
+//! realms out of it. The registry reads it too
 //! (`crate::registry`), so front treats a realm set aside as not ready.
 use crate::paths::Paths;
 use crate::server::io_fail;
@@ -11,8 +13,16 @@ use nbm_types::{ErrorCode, NbmError, RealmId};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Realms set aside, with the start-up step that ended admin while it worked on each.
-pub(crate) type Aside = BTreeMap<RealmId, String>;
+/// A realm set aside: the start-up step that ended admin while it worked on it, and whether
+/// `realm.retry_start_up` released it for the next start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Held {
+    pub step: String,
+    pub retry: bool,
+}
+
+/// Realms set aside.
+pub(crate) type Aside = BTreeMap<RealmId, Held>;
 
 fn file(paths: &Paths) -> PathBuf {
     paths.admin_dir().join("set-aside")
@@ -23,14 +33,20 @@ fn parse(text: &str) -> Aside {
     for line in text.lines() {
         let mut parts = line.split(' ');
         let parsed = match (parts.next(), parts.next(), parts.next(), parts.next()) {
-            (Some("aside"), Some(step), Some(id), None) => {
-                RealmId::parse(id).ok().map(|id| (id, step.to_owned()))
+            (Some(kind @ ("aside" | "retry")), Some(step), Some(id), None) => {
+                RealmId::parse(id).ok().map(|id| {
+                    let held = Held {
+                        step: step.to_owned(),
+                        retry: kind == "retry",
+                    };
+                    (id, held)
+                })
             }
             _ => None,
         };
         match parsed {
-            Some((id, step)) => {
-                out.insert(id, step);
+            Some((id, held)) => {
+                out.insert(id, held);
             }
             None => {
                 eprintln!("admin: the set-aside file holds a line it can't read, ignored: {line:?}")
@@ -69,7 +85,10 @@ pub(crate) fn save(paths: &Paths, aside: &Aside) -> Result<(), NbmError> {
     }
     let text: String = aside
         .iter()
-        .map(|(id, step)| format!("aside {step} {id}\n"))
+        .map(|(id, h)| {
+            let kind = if h.retry { "retry" } else { "aside" };
+            format!("{kind} {} {id}\n", h.step)
+        })
         .collect();
     let tmp = paths.admin_dir().join("set-aside.new");
     std::fs::write(&tmp, text).map_err(|e| io_fail("cannot write", &tmp, &e))?;
@@ -78,23 +97,35 @@ pub(crate) fn save(paths: &Paths, aside: &Aside) -> Result<(), NbmError> {
 
 const LASTS: &str = "It stays set aside for as long as the run directory keeps /run/niobiumm/admin/set-aside (a tmpfs clears it at reboot).";
 
-/// The realm warning of a realm set aside at start-up.
+const RELEASED: &str = "realm.retry_start_up has released it: its start-up work runs again at admin's next start. Restart admin to run it.";
+
+/// The realm warning of a realm set aside at start-up; `retry` when `realm.retry_start_up`
+/// released it for the next start.
 #[must_use]
-pub(crate) fn warning(step: &str) -> serde_json::Value {
+pub(crate) fn warning(step: &str, retry: bool) -> serde_json::Value {
+    let way = if retry {
+        RELEASED
+    } else {
+        "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again."
+    };
     serde_json::json!({
         "code": "realm_start_up_failed",
-        "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {LASTS} Run realm.retry_start_up to run its start-up work again."),
+        "message": format!("Two starts of admin in a row ended during this realm's {step}, so the realm is set aside: front shows it as under maintenance, admin does no work on it and retries nothing by itself, and its ops other than realm.retry_start_up, restore.finalise and realm.tombstone are refused. What the realm already holds is kept. {LASTS} {way}"),
     })
 }
 
-/// The refusal of an op on a realm set aside at start-up.
+/// The refusal of an op on a realm set aside at start-up; `retry` as for [`warning`].
 #[must_use]
-pub(crate) fn refusal(slug: &str, step: &str) -> NbmError {
+pub(crate) fn refusal(slug: &str, step: &str, retry: bool) -> NbmError {
     NbmError::new(
         ErrorCode::RealmNotReady,
         Some("/args/realm".into()),
         format!("Realm {slug} is set aside: two starts of admin in a row ended during its {step}, so its state is start_up_failed and nothing is retried by itself."),
-        "Run realm.retry_start_up to run its start-up work again; restore.finalise and realm.tombstone are also taken.",
+        if retry {
+            RELEASED
+        } else {
+            "Run realm.retry_start_up, then restart admin: the next start runs its start-up work again. restore.finalise and realm.tombstone are also taken."
+        },
     )
 }
 
@@ -106,7 +137,7 @@ pub(crate) fn intent_refusal(slug: &str, step: &str, op: &str) -> NbmError {
         ErrorCode::Conflict,
         Some("/args/realm".into()),
         format!("Realm {slug} is set aside (two starts of admin in a row ended during its {step}) with an unfinished {op}, which is not retried while the realm is set aside."),
-        format!("Run realm.retry_start_up: its recovery finishes the {op}. Or tombstone the realm."),
+        format!("Run realm.retry_start_up and restart admin: the next start's recovery finishes the {op}. Or tombstone the realm."),
     )
 }
 
@@ -118,8 +149,16 @@ mod tests {
     #[test]
     fn the_file_lists_one_realm_per_line() {
         let a = RealmId::parse("rlm_01jf0000000000000000000001").unwrap();
-        let text = format!("aside flush {a}\ngarbage\n");
-        assert_eq!(parse(&text), Aside::from([(a, "flush".to_owned())]));
+        let b = RealmId::parse("rlm_01jf0000000000000000000002").unwrap();
+        let text = format!("aside flush {a}\ngarbage\nretry migration {b}\n");
+        let held = |step: &str, retry| Held {
+            step: step.into(),
+            retry,
+        };
+        assert_eq!(
+            parse(&text),
+            Aside::from([(a, held("flush", false)), (b, held("migration", true))])
+        );
         assert_eq!(parse(""), Aside::new());
     }
 }

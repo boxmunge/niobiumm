@@ -236,7 +236,7 @@ async fn retry_start_up_brings_a_realm_set_aside_back() {
     kill(rt).await;
 
     // Kept across restarts while the file stays.
-    let admin = env.start_admin(LONG).await;
+    let (admin, rt) = env.start_killable_admin().await;
     assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
     let h = admin.call("health", json!({})).await;
     let w = h["result"]["realms"].to_string();
@@ -254,14 +254,73 @@ async fn retry_start_up_brings_a_realm_set_aside_back() {
     assert_success_envelope("member.list", &served);
     assert_eq!(registry_state(&env, SHOP), "awaiting_finalise");
 
+    // Released for the next start: this admin still does no work on it.
     let r = admin.call("realm.retry_start_up", json!({})).await;
     assert_success_envelope("realm.retry_start_up", &r);
     assert_eq!(r["result"]["retried"], json!([SHOP]));
+    assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
+    assert_eq!(
+        std::fs::read_to_string(aside_file(&env)).unwrap(),
+        format!("retry recovery {SHOP}\n")
+    );
+    assert_eq!(registry_state(&env, SHOP), "awaiting_finalise");
+    let h = admin.call("health", json!({})).await;
+    let w = h["result"]["realms"].to_string();
+    assert!(w.contains("runs again at admin's next start"), "{w}");
+    drop(admin);
+    kill(rt).await;
+
+    let admin = env.start_admin(LONG).await;
+    wait_gone(&note(&env)).await;
     assert_eq!(state_of(&admin, "shop").await, "ready");
     assert!(!aside_file(&env).exists());
     assert_eq!(registry_state(&env, SHOP), "ready");
     let again = admin.call("realm.retry_start_up", json!({})).await;
     assert_eq!(again["result"]["retried"], json!([]), "{again}");
+}
+
+/// A start of admin on its own runtime that stops when the returned sender fires, as on
+/// SIGTERM.
+fn start_stoppable(env: &Env) -> (tokio::runtime::Runtime, tokio::sync::oneshot::Sender<()>) {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let cfg = nbm_admin::AdminConfig::new(env.root.clone(), env.uid);
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    rt.spawn(async move {
+        nbm_admin::run(cfg, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    (rt, tx)
+}
+
+/// Two starts in a row stopped during a slow step, each ended by a kill before the stop
+/// finished (as `docker stop` does after its timeout): the stop marks the note first, so
+/// neither start is charged and the realm is not set aside. The first start runs its work
+/// before serving, the second serves first.
+#[tokio::test]
+async fn stops_cut_short_by_a_kill_during_a_slow_step_set_nothing_aside() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    let step = hold(&env, &format!("flush-{SHOP}"));
+    let stopping = hold(&env, "stopping");
+    for _ in 0..2 {
+        let (rt, stop) = start_stoppable(&env);
+        wait_note(&env, &format!("doing flush {SHOP} 0\n")).await;
+        stop.send(()).unwrap();
+        wait_note(&env, &format!("stopping flush {SHOP} 0\n")).await;
+        kill(rt).await;
+    }
+    assert!(!aside_file(&env).exists());
+    std::fs::remove_file(&step).unwrap();
+    std::fs::remove_file(&stopping).unwrap();
+
+    let admin = env.start_admin(LONG).await;
+    wait_gone(&note(&env)).await;
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+    assert!(!aside_file(&env).exists());
 }
 
 #[tokio::test]

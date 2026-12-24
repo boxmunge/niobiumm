@@ -254,6 +254,8 @@ fn contract_version_notes() {
     for part in [
         "store_too_large",
         "store_near_export_limit",
+        "export_too_slow",
+        "store_export_slow",
         "/run/niobiumm/admin/ends",
         "realm_answers_full",
         "page 2",

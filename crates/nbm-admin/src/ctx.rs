@@ -366,4 +366,6 @@ pub struct Ctx {
     pub starting: crate::startup::Starting,
     /// Interrupted operations that wait for an explicit call (see `recover::Parked`).
     pub parked: crate::recover::Parked,
+    /// Running and recent `export.snapshot` copies (see `export_watch`).
+    pub exports: crate::export_watch::Exports,
 }

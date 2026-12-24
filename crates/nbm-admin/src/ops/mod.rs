@@ -4,6 +4,7 @@ pub(crate) mod apply;
 mod asset;
 mod audit_export;
 pub(crate) mod commit_op;
+mod export_copy;
 mod export_snapshot;
 pub(crate) mod families;
 pub(crate) mod finalise;

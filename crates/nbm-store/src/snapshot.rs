@@ -16,6 +16,42 @@ const SNAPSHOT_MODE: u32 = 0o640;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SnapshotCopy {
     pub store_schema: u32,
+    /// The store's size as copied: its page count times its page size.
+    pub bytes: u64,
+}
+
+/// How far a copy got: its page size, the pages it copies and the pages copied so far.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub page_size: u64,
+    pub pages: u64,
+    pub copied: u64,
+}
+
+impl Progress {
+    /// The store's size: pages times page size (0 before it was read).
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.pages.saturating_mul(self.page_size)
+    }
+
+    /// The bytes copied so far.
+    #[must_use]
+    pub fn copied_bytes(&self) -> u64 {
+        self.copied.saturating_mul(self.page_size)
+    }
+}
+
+/// What [`write_snapshot_with`]'s caller may do during a copy.
+#[derive(Default)]
+pub struct CopyHooks<'a> {
+    /// Called once inside the copy's read transaction, as soon as the store it copies is
+    /// fixed: nothing any connection writes after that is in the copy.
+    pub on_fixed: Option<&'a mut dyn FnMut()>,
+    /// Asked between steps; `true` stops the copy, which then keeps nothing.
+    pub stop: Option<&'a dyn Fn() -> bool>,
+    /// Filled in as the copy runs.
+    pub progress: Progress,
 }
 
 /// Copies `src` with SQLite's online backup API into `dest` (created new: mode 0640,
@@ -37,13 +73,27 @@ pub fn write_snapshot(
     generation: [u8; 32],
     attested: Option<Head>,
 ) -> Result<SnapshotCopy, StoreError> {
+    write_snapshot_with(src, dest, generation, attested, &mut CopyHooks::default())
+}
+
+/// [`write_snapshot`] with the caller's [`CopyHooks`].
+///
+/// # Errors
+/// As [`write_snapshot`]; a copy stopped by `hooks.stop` is refused as `store_settling`.
+pub fn write_snapshot_with(
+    src: &Store,
+    dest: &Path,
+    generation: [u8; 32],
+    attested: Option<Head>,
+    hooks: &mut CopyHooks<'_>,
+) -> Result<SnapshotCopy, StoreError> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(SNAPSHOT_MODE)
         .open(dest)
         .map_err(|e| StoreError::io(dest, e))?;
-    let built = build(src, dest, generation, attested);
+    let built = build(src, dest, generation, attested, hooks);
     if built.is_err() {
         for p in [
             dest.to_path_buf(),
@@ -69,11 +119,17 @@ pub const STORE_CAP_BYTES: u64 = 4 << 30;
 /// Pages copied per step; the call's budget ([`crate::within`]) is checked between steps.
 const STEP_PAGES: std::ffi::c_int = 256;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 thread_local! {
     /// Test hook: a pause after each step of a copy on this thread.
     pub(crate) static STEP_PAUSE: std::cell::Cell<std::time::Duration> =
         const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// Test hook: pauses for `by` after each step of every copy later run on this thread.
+#[cfg(feature = "test-hooks")]
+pub fn pause_steps_on_this_thread(by: std::time::Duration) {
+    STEP_PAUSE.with(|p| p.set(by));
 }
 
 /// The retryable refusal of a copy: nothing was kept.
@@ -100,8 +156,19 @@ fn too_large(path: &Path, bytes: u64) -> StoreError {
     ))
 }
 
+/// Refuses a store of `bytes` past [`STORE_CAP_BYTES`] as `store_too_large`.
+///
+/// # Errors
+/// `Refused` (`store_too_large`) past the cap.
+pub fn refuse_past_cap(path: &Path, bytes: u64) -> Result<(), StoreError> {
+    if bytes > STORE_CAP_BYTES {
+        return Err(too_large(path, bytes));
+    }
+    Ok(())
+}
+
 /// The pages of the store in `tx`'s snapshot, refused past [`STORE_CAP_BYTES`].
-fn pages_to_copy(tx: &Transaction, path: &Path) -> Result<i64, StoreError> {
+fn pages_to_copy(tx: &Transaction, path: &Path, p: &mut Progress) -> Result<i64, StoreError> {
     let q = |sql: &str| {
         tx.query_row(sql, [], |r| r.get::<_, i64>(0))
             .map_err(|e| StoreError::sqlite(tx, e))
@@ -113,22 +180,28 @@ fn pages_to_copy(tx: &Transaction, path: &Path) -> Result<i64, StoreError> {
             path.display()
         )));
     };
-    let bytes = n.saturating_mul(each);
-    if bytes > STORE_CAP_BYTES {
-        return Err(too_large(path, bytes));
-    }
+    (p.pages, p.page_size) = (n, each);
+    refuse_past_cap(path, p.bytes())?;
     Ok(pages)
 }
 
 /// Copies the store in `tx`'s snapshot into `dst`, [`STEP_PAGES`] at a time. The source's
 /// read transaction is held throughout, so writes by other connections never restart the
 /// copy, and the call's budget is checked between steps.
-fn copy_pages(tx: &Transaction, dst: &mut Connection, path: &Path) -> Result<(), StoreError> {
+fn copy_pages(
+    tx: &Transaction,
+    dst: &mut Connection,
+    path: &Path,
+    hooks: &mut CopyHooks<'_>,
+) -> Result<(), StoreError> {
     let backup = Backup::new(tx, dst).map_err(|e| StoreError::sqlite(tx, e))?;
     loop {
         let step = backup
             .step(STEP_PAGES)
             .map_err(|e| StoreError::sqlite(tx, e))?;
+        let p = backup.progress();
+        let copied = p.pagecount.saturating_sub(p.remaining);
+        hooks.progress.copied = u64::try_from(copied).unwrap_or(0);
         match step {
             StepResult::Done => return Ok(()),
             StepResult::More => {}
@@ -147,17 +220,18 @@ fn copy_pages(tx: &Transaction, dst: &mut Connection, path: &Path) -> Result<(),
                 ));
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         std::thread::sleep(STEP_PAUSE.with(std::cell::Cell::get));
-        if call_over() {
-            let p = backup.progress();
+        let stopped = hooks.stop.is_some_and(|stop| stop());
+        if stopped || call_over() {
+            let why = if stopped {
+                "the copy was stopped"
+            } else {
+                "the copy did not finish in the time it has"
+            };
             return Err(settling(
                 path,
-                format!(
-                    "the copy did not finish in the time it has ({} of {} pages copied)",
-                    p.pagecount.saturating_sub(p.remaining),
-                    p.pagecount
-                ),
+                format!("{why} ({copied} of {} pages copied)", p.pagecount),
             ));
         }
     }
@@ -168,6 +242,7 @@ fn build(
     dest: &Path,
     generation: [u8; 32],
     attested: Option<Head>,
+    hooks: &mut CopyHooks<'_>,
 ) -> Result<SnapshotCopy, StoreError> {
     // The umask may have trimmed the creation mode.
     fs::set_permissions(dest, fs::Permissions::from_mode(SNAPSHOT_MODE))
@@ -192,12 +267,16 @@ fn build(
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
     // One read transaction: the store checked is the store measured and copied, and the copy
-    // stops at its page count.
+    // stops at its page count. Reading the page count starts the read: from then on the
+    // transaction sees this store whatever is written beside it.
     src.read_tx(|tx| {
-        let pages = pages_to_copy(tx, &path)?;
+        let pages = pages_to_copy(tx, &path, &mut hooks.progress)?;
+        if let Some(fixed) = hooks.on_fixed.as_mut() {
+            fixed();
+        }
         dst.pragma_update(None, "max_page_count", pages)
             .map_err(|e| StoreError::sqlite(&dst, e))?;
-        copy_pages(tx, &mut dst, &path)
+        copy_pages(tx, &mut dst, &path, hooks)
     })?;
     verify(&dst, src.realm_id(), src.extra_hashes())?;
     let store_schema = {
@@ -225,7 +304,10 @@ fn build(
         .and_then(|f| f.sync_all())
         .map_err(|e| StoreError::io(dest, e))?;
     check_copy(dest, src.realm_id(), src.extra_hashes(), generation)?;
-    Ok(SnapshotCopy { store_schema })
+    Ok(SnapshotCopy {
+        store_schema,
+        bytes: hooks.progress.bytes(),
+    })
 }
 
 /// The closed copy, as admin reads a store's main file: it passes the store checks with the

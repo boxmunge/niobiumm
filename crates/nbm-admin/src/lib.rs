@@ -7,6 +7,7 @@ compile_error!("test-hooks is for debug builds only");
 pub mod ctx;
 pub mod envelope;
 mod export_file;
+pub mod export_watch;
 pub mod fault;
 pub mod flush;
 pub mod flusher;

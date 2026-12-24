@@ -264,6 +264,26 @@ fn first_byte_read(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 impl ReadGuard {
+    /// The store's size as SQLite reads it under the guard: page count times page size.
+    ///
+    /// # Errors
+    /// `Sqlite` on failure; `Tampered` for a negative figure.
+    pub(crate) fn bytes(&self, path: &Path) -> Result<u64, StoreError> {
+        let q = |sql: &str| {
+            self.held
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .map_err(sq(path))
+        };
+        let (pages, size) = (q("PRAGMA page_count")?, q("PRAGMA page_size")?);
+        match (u64::try_from(pages), u64::try_from(size)) {
+            (Ok(n), Ok(each)) => Ok(n.saturating_mul(each)),
+            _ => Err(StoreError::Tampered(format!(
+                "{}: {pages} pages of {size} bytes",
+                path.display()
+            ))),
+        }
+    }
+
     /// The journal mode the guard's connection read from the store's header.
     ///
     /// # Errors

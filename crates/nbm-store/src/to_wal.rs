@@ -84,6 +84,18 @@ pub fn meta_unless_wal(path: &Path, realm_id: &RealmId) -> Result<Option<Meta>, 
         .map_err(|e| classify(path, e))
 }
 
+/// The size of a store that is not in WAL mode (page count times page size), read under the
+/// read guard before anything copies it; `None` when the store is in WAL mode.
+///
+/// # Errors
+/// As [`meta_unless_wal`]'s guard.
+pub fn bytes_unless_wal(path: &Path) -> Result<Option<u64>, StoreError> {
+    let Some(guard) = guard_unless_wal(path)? else {
+        return Ok(None);
+    };
+    guard.bytes(path).map(Some)
+}
+
 /// Copies a store that is not in WAL mode into `dest`, byte for byte, while the read guard
 /// keeps every writer out, after checking its schema. Returns the source's [`FileId`] as it
 /// was copied, or `None` (nothing copied) when the store is in WAL mode.
@@ -131,6 +143,12 @@ pub fn copy_unless_wal(
             break;
         };
         dest.write_all(chunk).map_err(io)?;
+        if crate::admin_conn::call_over() {
+            return Err(io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the copy did not finish in the time it has",
+            )));
+        }
     }
     dest.sync_all().map_err(io)?;
     drop(guard);

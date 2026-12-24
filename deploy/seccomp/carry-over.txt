@@ -4,7 +4,6 @@
 sys admin nanosleep # SQLite's busy-wait sleep, reached only when a run happens to contend on a store lock
 sys front access # SQLite's unix VFS calls access() when it cannot create a store's -journal or -wal (EACCES); a run reaches it only when a sidecar's permissions refuse front
 sys front nanosleep # SQLite's busy-wait sleep in front's store code; the in-process suites reach it only when a run happens to contend on a store lock
-sys admin copy_file_range # std::io::copy of a store and its -wal into a private copy (admin's former wal_fold.rs) used it; admin no longer copies files that way, so the binary suites no longer reach it
 sys admin kill # in-process lane: an nbm-admin unit test once ran the test binary as a child and stopped it; that test went with wal_fold.rs, and inproc-only.txt drops the line from the profile
 sys admin pipe2 # in-process lane: the same nbm-admin unit test spawned children (the test binary, mkfifo); inproc-only.txt drops the line from the profile
 sys admin wait4 # in-process lane: the same nbm-admin unit test waited for its children; inproc-only.txt drops the line from the profile

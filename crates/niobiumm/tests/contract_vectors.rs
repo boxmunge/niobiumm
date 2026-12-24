@@ -212,7 +212,14 @@ fn contract_version_notes() {
         "Changes in 2.5 names store_unsettled"
     );
     let s26 = section("Changes in 2.6");
-    for part in ["families_revoked", "held_user_reinvited", "superseded"] {
+    for part in [
+        "families_revoked",
+        "held_user_reinvited",
+        "superseded",
+        "§2.3",
+        "§9.2 step 3",
+        "sqlite-journal",
+    ] {
         assert!(s26.contains(part), "Changes in 2.6 names {part}");
     }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));

@@ -86,15 +86,51 @@ fn an_admin_open_refuses_a_shared_directory_without_the_sticky_bit() {
 }
 
 #[test]
-fn a_wal_beside_a_store_not_in_wal_mode_is_refused_in_both_modes() {
-    let (_d, _dir, path) = store();
-    to_rollback_mode(&path);
-    fs::write(sidecar(&path, "-wal"), b"").unwrap();
-    for mode in [OpenMode::Admin, OpenMode::Front] {
-        let r = open_store(&path, &id(), mode);
-        assert!(matches!(r, Err(StoreError::Tampered(_))), "{mode:?}: {r:?}");
-    }
-    assert!(sidecar(&path, "-wal").exists());
+fn a_file_swapped_in_before_the_connection_opened_is_never_read() {
+    // The store's name changes hands between the checks and the connection (admin's own
+    // rename or unlink of a store, then another file and a hot journal at the names). The
+    // connection lands on the new file; it must not read it, so the journal is not played
+    // back.
+    let (_d, dir, path) = store();
+    let target = super_journal_for(&path, &dir);
+    let (p, t) = (path.clone(), target.clone());
+    crate::open::BEFORE_CONNECT.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move |_: &Path| {
+            let copy = p.with_extension("copy");
+            fs::copy(&p, &copy).unwrap();
+            fs::rename(&copy, &p).unwrap();
+            let _ = fs::remove_file(sidecar(&p, "-journal"));
+            place_journal(&p, &t);
+        }));
+    });
+    let r = open_store(&path, &id(), OpenMode::Admin);
+    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
+    assert!(target.exists() && sidecar(&path, "-journal").exists());
+}
+
+#[test]
+fn an_admin_open_makes_a_missing_placeholder_and_replaces_a_planted_journal() {
+    // A store put back by a restore, or one from a release that had no placeholder, has
+    // none: the open makes it. A journal someone else put there is replaced unread.
+    let (_d, dir, path) = store();
+    let j = sidecar(&path, "-journal");
+    assert!(!j.exists());
+    drop(open_store(&path, &id(), OpenMode::Admin).unwrap());
+    assert!(j.exists());
+    fs::remove_file(&j).unwrap();
+    drop(open_store(&path, &id(), OpenMode::Admin).unwrap());
+    assert!(j.exists());
+    fs::remove_file(&j).unwrap();
+    let target = super_journal_for(&path, &dir);
+    place_journal(&path, &target);
+    assert!(matches!(
+        open_store(&path, &id(), OpenMode::Front),
+        Err(StoreError::Tampered(_))
+    ));
+    drop(open_store(&path, &id(), OpenMode::Admin).unwrap());
+    assert!(target.exists());
+    assert_eq!(fs::metadata(&j).unwrap().len(), 0);
+    drop(open_store(&path, &id(), OpenMode::Front).unwrap());
 }
 
 #[test]

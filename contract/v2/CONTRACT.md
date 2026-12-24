@@ -12,6 +12,8 @@ Contract 2.4: restore refinements; gate cookies hidden by quoting, enrolment can
 
 Contract 2.5: the store check behind `starting` and the realm warning `store_unsettled` (see "Changes in 2.5"). Additive; the image label and `health.contract` stay `2`.
 
+Contract 2.6: `admin`'s placeholder beside each store, no start-up fold of a `-wal`, and bounds on store checks (see "Changes in 2.6"). No schema change; the store, journal and witness formats are unchanged; the image label and `health.contract` stay `2`.
+
 ## Changes from contract 1
 
 This directory is a complete copy of contract 1 with these changes applied. Everything not listed here is unchanged.
@@ -1336,8 +1338,12 @@ Contract 2.5 adds to 2.4 and removes no field or shape.
 
 ## Changes in 2.6
 
-Contract 2.6 adds to 2.5 and removes no field or shape.
+Contract 2.6 adds to 2.5 and removes no field or shape. The store schema, the journal and witness formats and the token format are unchanged.
 
+- §2.3: `data/realms/` also holds `<realm_id>.sqlite-journal` beside each store: an empty regular file owned by `admin` (64103), in the data directory's group, mode 0440. It is `admin`'s placeholder and is permanent: the sticky data directory (mode 3770) keeps any other user from removing or replacing it, so no other file can take that name, and SQLite reads an empty file there as no journal. `admin` makes it before it opens a store, at start-up and whenever it is missing, so a missing placeholder never on its own makes a realm not ready. §9.2 step 3 still removes it with the store's other files when a snapshot is put back. Any other file at that name is never read as a journal. Every later release accepts the file as `admin` makes it.
+- §9.2 step 3: `admin` no longer folds a `-wal` into a store at start-up (the 2.4 note on a `-wal` an earlier release left after a finalise and an unclean stop). A `-wal` with frames beside a store whose main file doesn't carry the witness generation is always left untouched: the realm is `awaiting_finalise`, and `restore.finalise` refuses with `conflict` naming the file and saying to put the snapshot back without it. Redoing the restore (§9.2) brings the realm back. Every `admin` path that opens a store, `export.snapshot` of a realm awaiting finalise and recovery of an interrupted op included, makes this check first.
+- §6.16, §9.1: a check of a store's main file ends within 2 seconds. A check that fails is not repeated for 5 seconds. When a store's checks have failed for 30 seconds with no success, its main file is treated as not the store's: the realm is `awaiting_finalise` with `store_schema_tampered` instead of `starting` with `store_unsettled`, and `restore.finalise` can run. `starting` for this reason therefore lasts at most about 30 seconds after the first failed check.
+- §6.16, §9.1: one read of a realm (`realm.status`, `realm.list`, `health`, the tick) spends at most 20 seconds on its store; a store that takes longer reads as `awaiting_finalise` for that read. `export.snapshot` refuses a store that reports more pages than its main file and `-wal` can hold.
 - §6.5, §6.10, §9.5: `client.rotate` with `revoke_families`, and a `realm.apply` that removes a client or its secret, revoke the client's refresh families in one step and write no `family.revoked` line per family. `client.rotate` with `revoke_families`, and an apply for each secret it removes, write one `client.secret_rotated` line whose `details` carry `families_revoked` (the count); the apply's `realm.applied` line names the clients it removes in `details.clients_removed`. Results are unchanged. Event kinds and line shapes are unchanged.
 - §9.5: a disable or reinvite from the realm admin page stages one `user.disabled` or `user.reinvited` line that stands for every session, family and invite it ends, as the socket's ops do, and no `session.ended`, `family.revoked` or `invite.voided` per holding.
 - §9.5: while a realm's journal is held, the flusher's flush (the one `front`'s markers drive) whose rows would all be counted waits until the newest journal line is 60 seconds old or a full batch is staged, so one `journal.refused` line covers the interval, while the tick, `journal.export`, start-up, shutdown and ops journal them at once; a repeated `user.reinvited` of one member in a commit, with no `credential.added` for them between, is counted with reason `held_user_reinvited`.

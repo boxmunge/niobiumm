@@ -2,11 +2,12 @@
 //! Whether a store's `-wal` is its own is read from the store's main file once per file and
 //! witness generation in a process: routine ops on a ready realm don't read it again, a file
 //! swapped in afterwards is read (and refused when it isn't the store the witness knows), and
-//! a main file that can't be read steadily makes ops wait, not the realm awaiting finalise.
+//! a main file that can't be read steadily makes ops wait for a while, then counts as not the
+//! store's.
 mod common;
 use common::views::*;
 use common::*;
-use nbm_admin::wal_verdict::main_file_reads;
+use nbm_admin::wal_verdict::{age_failures, main_file_reads, UNSETTLED_LIMIT};
 use serde_json::json;
 use std::time::Duration;
 
@@ -72,6 +73,16 @@ async fn a_store_file_swapped_in_after_the_check_is_read_and_refused() {
     assert!(main_file_reads(&path) > checked);
     let v = admin.call("invite.create", json!({"realm": "shop"})).await;
     assert_eq!(v["error"]["code"], "realm_not_ready", "{v}");
+    // No path reads the put-back file through the old -wal: a copy is refused, and both
+    // files stay as they are.
+    let wal = env.lib(&format!("data/realms/{SHOP}.sqlite-wal"));
+    let (main_bytes, wal_bytes) = (std::fs::read(&path).unwrap(), std::fs::read(&wal).unwrap());
+    let v = admin
+        .call("export.snapshot", json!({"realm": "shop"}))
+        .await;
+    assert_eq!(v["error"]["code"], "conflict", "{v}");
+    assert_eq!(std::fs::read(&path).unwrap(), main_bytes);
+    assert_eq!(std::fs::read(&wal).unwrap(), wal_bytes);
 }
 
 #[tokio::test]
@@ -113,4 +124,35 @@ async fn a_main_file_that_cannot_be_read_steadily_makes_ops_retry() {
         .unwrap()
         .iter()
         .all(|w| w["code"] != "admin_starting"));
+}
+
+#[tokio::test]
+async fn a_main_file_that_stays_unreadable_is_reported_as_tampered() {
+    let (env, _s) = two_realms().await;
+    let _front = front_with_frames(&env, SHOP);
+    let path = env.store_path(SHOP);
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.iter_mut().skip(4096).for_each(|b| *b = 0xA5);
+    std::fs::write(&path, bytes).unwrap();
+    let admin = env.start_admin(LONG).await;
+    assert_eq!(status_of(&admin, "shop").await["state"], "starting");
+    // Checks inside the retry period are answered from memory.
+    let read = main_file_reads(&path);
+    assert_eq!(status_of(&admin, "shop").await["state"], "starting");
+    assert_eq!(main_file_reads(&path), read);
+    age_failures(&path, UNSETTLED_LIMIT);
+    assert_eq!(
+        status_of(&admin, "shop").await["state"],
+        "awaiting_finalise"
+    );
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert!(
+        health_realm(&h, "shop")["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["code"] == "store_schema_tampered"),
+        "{h}"
+    );
+    assert_eq!(status_of(&admin, "blog").await["state"], "ready");
 }

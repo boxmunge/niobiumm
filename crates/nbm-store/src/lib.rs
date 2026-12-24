@@ -48,7 +48,7 @@ pub mod to_wal;
 pub mod wal_guard;
 pub mod witness;
 
-pub use admin_conn::ADMIN_STATEMENT_LIMIT;
+pub use admin_conn::{within, ADMIN_STATEMENT_LIMIT};
 pub use config::{
     read_config, write_config, ClientEntry, ClientKind, EnrolmentCfg, GateRouteEntry, KeyEntry,
     KeyState, RealmConfig, RealmSettings, RoleEntry, RoleState,

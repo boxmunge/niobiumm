@@ -116,7 +116,9 @@ async fn tombstone_drops_the_keys_and_clears_whatever_sits_at_the_store_names() 
     let shm = env.lib(&format!("data/realms/{SHOP}.sqlite-shm"));
     let _ = std::fs::remove_file(&shm);
     std::fs::create_dir_all(shm.join("inner")).unwrap();
-    std::fs::write(env.lib(&format!("data/realms/{SHOP}.sqlite-journal")), b"x").unwrap();
+    let journal = env.lib(&format!("data/realms/{SHOP}.sqlite-journal"));
+    let _ = std::fs::remove_file(&journal);
+    std::fs::write(&journal, b"x").unwrap();
     let r = call(
         &ctx,
         "realm.tombstone",

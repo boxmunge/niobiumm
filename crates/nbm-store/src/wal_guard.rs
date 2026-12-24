@@ -3,17 +3,11 @@
 //! witness learns it, so the main file of a store admin wrote always holds the witness
 //! generation. A put-back store's main file never does, and a `-wal` with frames beside it
 //! is never opened in place, since opening the store would make its frames part of it.
-//! An earlier release did not checkpoint there, so admin decides from a private copy
-//! ([`fold_private_copy`]) whether such a `-wal` is the store's own.
-use crate::admin_conn::{configure_admin_conn, explain_interrupt};
+use crate::admin_conn::{call_over, configure_admin_conn_with, explain_interrupt, within};
 use crate::error::StoreError;
-use crate::hot_journal::refuse_journal;
-use crate::meta::{self, Meta};
-use crate::open::{classify, refuse_leftover_sidecars, sidecar, verify, Store};
-use crate::place::check_private_parent;
+use crate::open::{sidecar, verify, Store};
 use nbm_types::RealmId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use std::fs::File;
 use std::path::Path;
 
 /// The `data_generation` in the main file alone, ignoring any `-wal` (`immutable=1`), read
@@ -23,18 +17,27 @@ use std::path::Path;
 /// returned as such. Any other failure is read again, with a short growing pause, until the
 /// read settles or [`MAIN_FILE_SETTLE`] has passed (a checkpoint rewrites the pages for
 /// moments), and only then returned as an `Io` read error (never `Tampered`, and never a
-/// SQLite verdict such as "malformed" that a caller could take for a finding).
+/// SQLite verdict such as "malformed" that a caller could take for a finding). The whole
+/// check, retries included, ends within [`MAIN_FILE_LIMIT`]: an honest schema and `meta`
+/// read touches a few pages. Whether a failure that keeps coming back is a finding is the
+/// caller's call (admin's `wal_verdict`).
 ///
 /// # Errors
 /// `Tampered` when `meta`'s generation isn't 32 bytes; `Io` when the main file could not be
 /// read steadily.
 pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
+    within(MAIN_FILE_LIMIT, || settled_generation(path, realm_id))
+}
+
+fn settled_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], StoreError> {
     let since = std::time::Instant::now();
     let mut pause = std::time::Duration::from_millis(1);
     loop {
         match read_main_generation(path, realm_id) {
             Err(e)
-                if !matches!(e, StoreError::Tampered(_)) && since.elapsed() < MAIN_FILE_SETTLE =>
+                if !matches!(e, StoreError::Tampered(_))
+                    && since.elapsed() < MAIN_FILE_SETTLE
+                    && !call_over() =>
             {
                 std::thread::sleep(pause);
                 pause = pause
@@ -55,6 +58,9 @@ pub fn main_file_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32],
         }
     }
 }
+
+/// The most one check of a store's main file may take, retries included.
+pub const MAIN_FILE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long an unreadable main file is read again before the failure is returned.
 pub const MAIN_FILE_SETTLE: std::time::Duration = std::time::Duration::from_millis(500);
@@ -78,7 +84,7 @@ fn read_main_generation(path: &Path, realm_id: &RealmId) -> Result<[u8; 32], Sto
         path: path.to_path_buf(),
         source: e,
     })?;
-    configure_admin_conn(&mut conn)?;
+    configure_admin_conn_with(&mut conn, MAIN_FILE_LIMIT)?;
     let read = (|| {
         let err = |e| StoreError::sqlite(&conn, e);
         let tx = conn.unchecked_transaction().map_err(err)?;
@@ -138,60 +144,11 @@ pub fn refuse_foreign_wal(
     match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),
         Ok(_) | Err(StoreError::Tampered(_)) => Err(StoreError::Tampered(format!(
-            "{} holds changes that don't belong to this store (its main file doesn't carry the generation the witness recorded); it was left as it is",
+            "{} holds changes that don't belong to this store (its main file doesn't carry the generation the witness recorded); it was left as it is. Put the snapshot back without that -wal and run restore.finalise",
             wal.display()
         ))),
         Err(e) => Err(e),
     }
-}
-
-/// Opens a private copy of a store and its `-wal` (in admin's own work directory), with
-/// admin's connection settings, the schema check and `integrity_check`; reads `meta` as the
-/// `-wal` shows it, then checkpoints (`TRUNCATE`) and closes, so the copy's main file alone
-/// holds that state and no sidecar is left. The caller decides from the returned `meta`
-/// whether the `-wal` was the store's own.
-///
-/// # Errors
-/// `Tampered` when the copy fails a check or a sidecar remains; `Sqlite` or `Io` otherwise.
-pub fn fold_private_copy(copy: &Path, realm_id: &RealmId) -> Result<Meta, StoreError> {
-    check_private_parent(copy)?;
-    refuse_journal(copy)?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
-        | OpenFlags::SQLITE_OPEN_NO_MUTEX
-        | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut conn = Connection::open_with_flags(copy, flags).map_err(|e| StoreError::Sqlite {
-        path: copy.to_path_buf(),
-        source: e,
-    })?;
-    configure_admin_conn(&mut conn)?;
-    let read = (|| {
-        let err = |e| StoreError::sqlite(&conn, e);
-        verify(&conn, &realm_id.to_string(), &[])?;
-        let rows: Vec<String> = conn
-            .prepare("PRAGMA integrity_check(1)")
-            .and_then(|mut s| s.query_map([], |r| r.get(0))?.collect())
-            .map_err(err)?;
-        if !matches!(rows.as_slice(), [only] if only == "ok") {
-            return Err(StoreError::Tampered(format!(
-                "integrity_check: {}",
-                rows.into_iter().next().unwrap_or_default()
-            )));
-        }
-        let tx = conn.unchecked_transaction().map_err(err)?;
-        let m = meta::get(&tx)?;
-        drop(tx);
-        checkpoint(&conn)?;
-        Ok(m)
-    })();
-    let m = read
-        .map_err(|e| explain_interrupt(copy, e))
-        .map_err(|e| classify(copy, e))?;
-    conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
-    refuse_leftover_sidecars(copy, "copy")?;
-    File::open(copy)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| StoreError::io(copy, e))?;
-    Ok(m)
 }
 
 fn checkpoint(conn: &Connection) -> Result<(), StoreError> {

@@ -14,7 +14,7 @@ use nbm_journal::{
 };
 use nbm_proto::SignerRequest;
 use nbm_store::witness::head_to_value;
-use nbm_store::{assets, open_store, Head, OpenMode};
+use nbm_store::{assets, Head};
 use nbm_types::{ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -216,7 +216,7 @@ fn failed(path: &std::path::Path, e: &std::io::Error) -> NbmError {
 }
 
 fn end_everything(paths: &Paths, id: &RealmId, now: i64) -> Result<(), NbmError> {
-    let mut store = open_store(&paths.store(id), id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, id)?;
     store.write_tx(|tx| {
         let sq = |e| nbm_store::StoreError::Sqlite {
             path: tx.path().map(std::path::PathBuf::from).unwrap_or_default(),

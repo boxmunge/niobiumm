@@ -7,7 +7,9 @@
 //! (`admin_conn`) before it reads the file.
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
-use crate::hot_journal::{refuse_journal, refuse_wal_beside_rollback, ReadGuard};
+use crate::hot_journal::{
+    ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard,
+};
 use crate::meta::{self, Meta};
 use crate::open::{check_regular, classify, refuse_leftover_sidecars, verify};
 use crate::place::{check_private_parent, check_store_place};
@@ -31,6 +33,19 @@ fn sq(path: &Path) -> impl Fn(rusqlite::Error) -> StoreError + '_ {
     }
 }
 
+/// Whether something other than admin's placeholder (`hot_journal`) is at the journal's name
+/// beside the store at `path`.
+///
+/// # Errors
+/// `Io` when the name can't be looked up.
+pub fn foreign_journal(path: &Path) -> Result<bool, StoreError> {
+    match refuse_journal(path) {
+        Ok(()) => Ok(false),
+        Err(StoreError::Tampered(_)) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
 /// A read-only connection with admin's settings.
 fn read_only(path: &Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
@@ -41,7 +56,7 @@ fn read_only(path: &Path) -> Result<Connection, StoreError> {
 /// Takes the guard on a store with no journal beside it; `None` when it is in WAL mode.
 fn guard_unless_wal(path: &Path) -> Result<Option<ReadGuard>, StoreError> {
     check_store_place(path)?;
-    refuse_journal(path)?;
+    ensure_placeholder(path)?;
     refuse_wal_beside_rollback(path)?;
     check_regular(path)?;
     let guard = ReadGuard::take(path).map_err(|e| classify(path, e))?;

@@ -10,7 +10,7 @@ use crate::invite_token::{invite_ttl, new_invite_id, InviteToken};
 use crate::timefmt::rfc3339;
 use nbm_store::audit::append;
 use nbm_store::members::{insert_invite, NewInvite};
-use nbm_store::{open_store, OpenMode, RealmConfig, RoleState};
+use nbm_store::{RealmConfig, RoleState};
 use nbm_types::{pointer_push, text_rule, ErrorCode, NbmError, RealmSlug, RoleName};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -111,7 +111,7 @@ pub async fn invite_create(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> 
                 created_at: now,
                 expires_at,
             };
-            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
             store.write_tx(|tx| {
                 insert_invite(tx, &invite)?;
                 append(tx, &record).map(drop)

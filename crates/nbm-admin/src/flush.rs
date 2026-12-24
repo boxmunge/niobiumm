@@ -10,7 +10,7 @@ use crate::paths::Paths;
 use crate::recover::refuse_gen;
 use crate::state::{inspect, RealmState};
 use nbm_journal::{commit, flush_coalescing, Actor, CommitCtx, JournalFile};
-use nbm_store::{open_store, Head, OpenMode};
+use nbm_store::Head;
 use nbm_types::{Clock, NbmError, RealmId};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -141,7 +141,7 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId, pace: Pace) -> Result<F
                 crate::unflushed::mark(&paths, &id)?;
                 return Ok(Flush::SpaceLow);
             }
-            let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+            let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
             drain_into(&paths, id, &*clock, &mut store, pace)?;
             crate::quota::after_flush(&paths, &id);
             crate::unflushed::settle(&paths, &id, &mut store)?;
@@ -161,7 +161,7 @@ pub(crate) fn drain_blocking(
     id: RealmId,
     clock: &dyn Clock,
 ) -> Result<Head, NbmError> {
-    let mut store = open_store(&paths.store(&id), &id, OpenMode::Admin)?;
+    let mut store = crate::wal_verdict::open_checked(paths, &id)?;
     drain_into(paths, id, clock, &mut store, Pace::AtOnce)
 }
 

@@ -1,7 +1,7 @@
 //! Creating and opening a store. Admin mode treats the file as hostile (spec §2.2).
 use crate::admin_conn::{configure_admin_conn, explain_interrupt};
 use crate::error::StoreError;
-use crate::hot_journal::{first_read, refuse_journal, refuse_wal_beside_rollback, ReadGuard};
+use crate::hot_journal::{ensure_placeholder, first_read, refuse_journal, require_placeholder};
 use crate::migrate::compiled_migrations;
 use crate::place::{check_private_parent, check_store_place};
 use crate::schema::{expected_hash, schema_hash, SCHEMA_V1, STORE_SCHEMA};
@@ -318,7 +318,7 @@ fn admin_busy_wait(conn: &mut Connection) -> Result<(), StoreError> {
         if count == 0 {
             since = std::time::Instant::now();
         }
-        if since.elapsed() >= ADMIN_BUSY_WAIT {
+        if since.elapsed() >= ADMIN_BUSY_WAIT || crate::admin_conn::call_over() {
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -356,6 +356,16 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
     e
 }
 
+#[cfg(test)]
+type BeforeConnect = Box<dyn FnOnce(&Path)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: runs once, on this thread, right before an open's connection is opened.
+    pub(crate) static BEFORE_CONNECT: std::cell::RefCell<Option<BeforeConnect>> =
+        std::cell::RefCell::new(None);
+}
+
 /// Opens an existing store.
 ///
 /// `path` must be canonical: SQLite's NOFOLLOW rejects any symbolic link in any component
@@ -365,31 +375,32 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
 pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
-    if mode == OpenMode::Admin {
+    let admin = mode == OpenMode::Admin;
+    if admin {
         check_store_place(path)?;
-    }
-    refuse_journal(path)?;
-    refuse_wal_beside_rollback(path)?;
-    let guard = if mode == OpenMode::Admin {
+        ensure_placeholder(path)?;
         check_regular(path)?;
-        let g = ReadGuard::take(path)
-            .map_err(|e| classify(path, e))
-            .map_err(|e| explain_open_failure(path, mode, e))?;
-        Some(g)
     } else {
-        None
-    };
+        refuse_journal(path)?;
+    }
     let sqlite = |e| StoreError::Sqlite {
         path: path.to_path_buf(),
         source: e,
     };
+    #[cfg(test)]
+    BEFORE_CONNECT.with(|h| h.borrow_mut().take().map(|f| f(path)));
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
-    if let Some(g) = guard {
-        first_read(&conn, path, g)
+    if admin {
+        // Opening reads nothing. Whatever file the connection landed on, the name still holds
+        // admin's store and the placeholder before anything is read (see `hot_journal`).
+        check_store_place(path)?;
+        require_placeholder(path)?;
+        first_read(&conn, path)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;
+        require_placeholder(path)?;
     }
     let realm_id = realm_id.to_string();
     let checked = apply_pragmas(&conn).and_then(|()| {

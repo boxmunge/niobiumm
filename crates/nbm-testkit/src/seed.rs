@@ -241,6 +241,10 @@ pub fn downgrade_to_v2(path: &std::path::Path) {
 /// Puts a store file in rollback-journal (DELETE) mode, as `export.snapshot` wrote its copies
 /// before snapshots were kept in WAL mode. Its `-wal` and `-shm` are gone afterwards.
 pub fn to_delete_mode(path: &std::path::Path) {
+    // A store in DELETE mode writes its journal at the name admin's placeholder holds.
+    let mut journal = path.as_os_str().to_owned();
+    journal.push("-journal");
+    let _ = std::fs::remove_file(journal);
     let raw = rusqlite::Connection::open(path).expect("open the store");
     let mode: String = raw
         .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
@@ -255,6 +259,7 @@ pub fn place_hot_journal(path: &std::path::Path, super_journal: &std::path::Path
     const MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
     let mut journal = path.as_os_str().to_owned();
     journal.push("-journal");
+    let _ = std::fs::remove_file(&journal);
     let mut listed = journal.clone().into_encoded_bytes();
     listed.push(0);
     std::fs::write(super_journal, listed).expect("write the super-journal");

@@ -1,29 +1,57 @@
 //! Whether a store's `-wal` is its own (`nbm_store::wal_guard`), remembered per store for this
-//! process. The answer depends only on the main file carrying the witness generation, and
-//! that changes only when the file is replaced (a new inode) or admin itself writes a new
-//! generation (which the witness then records). So a store found to own its `-wal` is not
-//! read again while its file's device, inode and witness generation are unchanged: the
-//! unlocked main-file read then runs at start-up, after a restore or a swap of the file, and
-//! for a realm whose check has not yet succeeded, not on every routine inspection.
+//! process, and the one way admin opens a realm's store ([`open_checked`]). The answer depends
+//! only on the main file carrying the witness generation. A store found to own its `-wal` is
+//! not read again while its file's device, inode and change time and the witness generation
+//! are unchanged: the main-file read then runs at start-up, after a restore or any change to
+//! the file, and for a realm whose check has not yet succeeded, not on every routine open.
+//!
+//! A check that fails (the main file can't be read steadily) is answered from memory for
+//! [`RETRY_AFTER`], so a slow file costs one bounded read per period, not one per open. A
+//! failure is transient only for so long: once a store's checks have failed for
+//! [`UNSETTLED_LIMIT`] with no success in between, its main file is treated as not the
+//! store's (`Tampered`), so a file that stays broken is reported as such and can be restored.
 use crate::paths::Paths;
 use nbm_journal::witness::read_gen;
-use nbm_store::StoreError;
+use nbm_store::{open_store, OpenMode, Store, StoreError};
 use nbm_types::RealmId;
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 /// What a store's verdict was reached against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Key {
     dev: u64,
     ino: u64,
+    ctime: (i64, i64),
     gen: [u8; 32],
 }
 
-/// Stores found to own their `-wal`, by store path (a path names one realm under one root).
-static VERIFIED: Mutex<BTreeMap<PathBuf, Key>> = Mutex::new(BTreeMap::new());
+/// How long a failed check is answered from memory before the main file is read again.
+pub const RETRY_AFTER: Duration = Duration::from_secs(5);
+/// How long a store's checks may keep failing before its main file counts as not the store's.
+pub const UNSETTLED_LIMIT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone)]
+enum Verdict {
+    Owned(Key),
+    /// Checks of this file (device, inode) have failed since `since`; the last one at `last`.
+    Failing {
+        file: (u64, u64),
+        since: Instant,
+        last: Instant,
+        why: String,
+    },
+}
+
+/// Verdicts by store path (a path names one realm under one root).
+static VERDICTS: Mutex<BTreeMap<PathBuf, Verdict>> = Mutex::new(BTreeMap::new());
+
+fn verdicts() -> MutexGuard<'static, BTreeMap<PathBuf, Verdict>> {
+    VERDICTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[cfg(any(test, feature = "test-hooks"))]
 static READS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
@@ -40,11 +68,21 @@ pub fn main_file_reads(path: &Path) -> usize {
         .unwrap_or(0)
 }
 
+/// Test hook: makes the failed checks of the store at `path` look `by` older.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn age_failures(path: &Path, by: Duration) {
+    if let Some(Verdict::Failing { since, last, .. }) = verdicts().get_mut(path) {
+        *since = since.checked_sub(by).unwrap_or(*since);
+        *last = last.checked_sub(by).unwrap_or(*last);
+    }
+}
+
 fn key(store: &Path, gen: Option<[u8; 32]>) -> Option<Key> {
     let m = std::fs::symlink_metadata(store).ok()?;
     Some(Key {
         dev: m.dev(),
         ino: m.ino(),
+        ctime: (m.ctime(), m.ctime_nsec()),
         gen: gen?,
     })
 }
@@ -64,28 +102,54 @@ fn has_frames(store: &Path) -> bool {
     }
 }
 
-/// Refuses a `-wal` that isn't the store's own. With `fresh` the main file is always read
-/// (finalise and the start-up fold, where the store may just have been put back); otherwise
-/// a verdict reached against the same file and witness generation is reused.
+/// The answer for a store whose checks have failed since `since`.
+fn unsettled(store: &Path, since: Instant, why: &str) -> StoreError {
+    if since.elapsed() >= UNSETTLED_LIMIT {
+        return StoreError::Tampered(format!(
+            "{}: its main file has not been readable for {} s ({why}); it is treated as not this store's",
+            store.display(),
+            UNSETTLED_LIMIT.as_secs()
+        ));
+    }
+    StoreError::Io {
+        path: store.to_path_buf(),
+        source: std::io::Error::other(why.to_owned()),
+    }
+}
+
+/// Refuses a `-wal` that isn't the store's own. With `fresh` the main file is always read;
+/// otherwise a verdict reached against the same file and witness generation is reused, and a
+/// failed check is answered from memory for [`RETRY_AFTER`].
 ///
 /// # Errors
-/// `Tampered` for a `-wal` that isn't the store's own; `Io` when the main file could not be
-/// read steadily (nothing is remembered, so the next check reads again).
+/// `Tampered` for a `-wal` that isn't the store's own, and for a store whose checks have
+/// failed for [`UNSETTLED_LIMIT`]; `Io` when the main file could not be read steadily (read
+/// again on a later check).
 pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), StoreError> {
     let store = paths.store(id);
     if !has_frames(&store) {
         return Ok(());
     }
     let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
-    // Stamped before the read: a file swapped in after the stamp has another inode, so the
-    // next check reads again.
+    // Stamped before the read: a file changed after the stamp has another change time, so
+    // the next check reads again.
     let key = key(&store, gen);
-    let mut verified = VERIFIED.lock().unwrap_or_else(PoisonError::into_inner);
-    if !fresh && key.is_some() && verified.get(&store) == key.as_ref() {
-        return Ok(());
-    }
-    verified.remove(&store);
-    drop(verified);
+    let file = key.map(|k| (k.dev, k.ino));
+    let failing_since = match verdicts().get(&store) {
+        Some(Verdict::Owned(k)) if !fresh && Some(*k) == key => return Ok(()),
+        Some(Verdict::Failing {
+            file: f,
+            since,
+            last,
+            why,
+        }) if Some(*f) == file => {
+            if !fresh && last.elapsed() < RETRY_AFTER {
+                return Err(unsettled(&store, *since, why));
+            }
+            Some(*since)
+        }
+        _ => None,
+    };
     #[cfg(any(test, feature = "test-hooks"))]
     {
         let mut reads = READS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -93,11 +157,83 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
         *n = n.saturating_add(1);
     }
     let read = nbm_store::wal_guard::refuse_foreign_wal(&store, id, gen);
-    if let (Ok(()), Some(k)) = (&read, key) {
-        VERIFIED
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(store, k);
+    let mut v = verdicts();
+    match read {
+        Ok(()) => {
+            match key {
+                Some(k) => v.insert(store, Verdict::Owned(k)),
+                None => v.remove(&store),
+            };
+            Ok(())
+        }
+        Err(StoreError::Io { .. }) => {
+            let why = read.err().map(|e| e.to_string()).unwrap_or_default();
+            let now = Instant::now();
+            let since = failing_since.unwrap_or(now);
+            let answer = unsettled(&store, since, &why);
+            match file {
+                Some(file) => v.insert(
+                    store,
+                    Verdict::Failing {
+                        file,
+                        since,
+                        last: now,
+                        why,
+                    },
+                ),
+                None => v.remove(&store),
+            };
+            Err(answer)
+        }
+        Err(e) => {
+            v.remove(&store);
+            Err(e)
+        }
     }
-    read
+}
+
+/// Opens the store of `id` for admin, after checking that a `-wal` with frames beside it is
+/// its own. Every admin open of a realm's store goes through here (a test holds nbm-admin to
+/// that), so no path opens a put-back store with another store's `-wal` in place.
+///
+/// # Errors
+/// As [`own_wal`], then as `open_store` in Admin mode.
+pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreError> {
+    own_wal(paths, id, false)?;
+    open_store(&paths.store(id), id, OpenMode::Admin)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    /// Only this module opens a realm's store in nbm-admin's own code.
+    #[test]
+    fn every_admin_store_open_checks_the_wal_first() {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut stack = vec![src];
+        let mut found = Vec::new();
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if !name.ends_with(".rs") || name.ends_with("_tests.rs") || name == "wal_verdict.rs"
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                if text.contains("open_store(") {
+                    found.push(path.display().to_string());
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "open the store with open_checked: {found:?}"
+        );
+    }
 }

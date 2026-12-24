@@ -1,4 +1,10 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects
+)]
 mod common;
 use common::*;
 use nbm_store::snapshot::write_snapshot;
@@ -130,5 +136,83 @@ fn snapshot_of_tampered_schema_refused() {
         write_snapshot(&src, &dest, NEW_G, None),
         Err(StoreError::Tampered(_))
     ));
+    assert!(!dest.exists());
+}
+
+/// SQLite's WAL checksum over `data`, continuing from `s`.
+fn wal_sum(mut s: (u32, u32), data: &[u8], big: bool) -> (u32, u32) {
+    for pair in data.as_chunks::<8>().0 {
+        let word = |b: &[u8]| {
+            let a: [u8; 4] = b.try_into().unwrap();
+            if big {
+                u32::from_be_bytes(a)
+            } else {
+                u32::from_le_bytes(a)
+            }
+        };
+        s.0 = s.0.wrapping_add(word(&pair[..4])).wrapping_add(s.1);
+        s.1 = s.1.wrapping_add(word(&pair[4..])).wrapping_add(s.0);
+    }
+    s
+}
+
+/// Rewrites the `-wal` so its last commit frame says the database has `pages` pages,
+/// with every checksum made again, as another writer of the `-wal` could.
+fn claim_pages(wal: &std::path::Path, pages: u32) {
+    let mut w = std::fs::read(wal).unwrap();
+    let magic = u32::from_be_bytes(w[0..4].try_into().unwrap());
+    let big = magic & 1 == 1;
+    let size = usize::try_from(u32::from_be_bytes(w[8..12].try_into().unwrap())).unwrap();
+    let mut sum = (
+        u32::from_be_bytes(w[24..28].try_into().unwrap()),
+        u32::from_be_bytes(w[28..32].try_into().unwrap()),
+    );
+    let frame = 24 + size;
+    let frames = (w.len() - 32) / frame;
+    let last_commit = (0..frames)
+        .rfind(|i| w[32 + i * frame + 4..32 + i * frame + 8] != [0; 4])
+        .unwrap();
+    for i in 0..=last_commit {
+        let at = 32 + i * frame;
+        if i == last_commit {
+            w[at + 4..at + 8].copy_from_slice(&pages.to_be_bytes());
+        }
+        // Page 1's own size field must not contradict the claim.
+        if w[at..at + 4] == 1u32.to_be_bytes() {
+            w[at + 24 + 28..at + 24 + 32].fill(0);
+        }
+        sum = wal_sum(sum, &w[at..at + 8], big);
+        sum = wal_sum(sum, &w[at + 24..at + frame], big);
+        w[at + 16..at + 20].copy_from_slice(&sum.0.to_be_bytes());
+        w[at + 20..at + 24].copy_from_slice(&sum.1.to_be_bytes());
+    }
+    std::fs::write(wal, w).unwrap();
+}
+
+#[test]
+fn snapshot_of_a_store_claiming_more_pages_than_its_files_hold_is_refused() {
+    let (d, live) = fresh();
+    let path = d.path().join("copy.sqlite");
+    let side = |p: &std::path::Path, s: &str| {
+        let mut o = p.as_os_str().to_owned();
+        o.push(s);
+        std::path::PathBuf::from(o)
+    };
+    {
+        // A store and its -wal as a writer left them, copied while the writer is open.
+        let c = rusqlite::Connection::open(&live).unwrap();
+        c.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE meta SET journal_head_seq = 1;")
+            .unwrap();
+        std::fs::copy(&live, &path).unwrap();
+        std::fs::copy(side(&live, "-wal"), side(&path, "-wal")).unwrap();
+    }
+    claim_pages(&side(&path, "-wal"), 20_000);
+    let mut main = std::fs::read(&path).unwrap();
+    main[28..32].fill(0);
+    std::fs::write(&path, main).unwrap();
+    let src = admin(&path);
+    let dest = d.path().join("snap.sqlite");
+    let r = write_snapshot(&src, &dest, NEW_G, None);
+    assert!(matches!(r, Err(StoreError::Tampered(_))), "{r:?}");
     assert!(!dest.exists());
 }

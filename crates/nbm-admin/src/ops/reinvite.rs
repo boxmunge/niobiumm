@@ -12,7 +12,7 @@ use crate::invite_token::{invite_ttl, new_invite_id, InviteToken};
 use crate::timefmt::rfc3339;
 use nbm_journal::Event;
 use nbm_store::members::{credential_ids, NewInvite};
-use nbm_store::{open_store, OpenMode, StoreError};
+use nbm_store::StoreError;
 use nbm_types::{NbmError, RealmSlug, UserId};
 use rusqlite::Transaction;
 use serde::Deserialize;
@@ -66,11 +66,7 @@ fn run(job: &MemberOp, ttl: i64) -> Result<Value, NbmError> {
     };
     // The intent names the passkeys the commit deletes, so recovery deletes exactly these;
     // the commit refuses if the member enrolled another one in between.
-    let store = open_store(
-        &job.paths.store(&job.realm_id),
-        &job.realm_id,
-        OpenMode::Admin,
-    )?;
+    let store = crate::wal_verdict::open_checked(&job.paths, &job.realm_id)?;
     let creds = store.read_tx(|tx| credential_ids(tx, &user))?;
     drop(store);
     let rows = ReinviteRows::new(invite, &creds);

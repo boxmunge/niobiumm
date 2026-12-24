@@ -22,7 +22,7 @@ use nbm_journal::read_gen;
 use nbm_journal::{commit, Actor, CommitCtx, Event, IntentExtra, JournalFile, OpCommit, ZERO_HASH};
 use nbm_store::snapshot::{write_snapshot, SnapshotCopy};
 use nbm_store::witness::{head_to_value, hex32};
-use nbm_store::{meta, open_store, Head, OpenMode, StoreError};
+use nbm_store::{meta, Head, StoreError};
 use nbm_types::{Clock, ErrorCode, NbmError, RealmId, RealmSlug};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -150,7 +150,7 @@ type Copied = (Head, Option<u64>, SnapshotCopy);
 fn ready_copy(j: &Job) -> Result<Copied, NbmError> {
     crate::space::before_commit(&j.paths);
     let mut store =
-        open_store(&j.paths.store(&j.id), &j.id, OpenMode::Admin).map_err(store_err(&j.slug))?;
+        crate::wal_verdict::open_checked(&j.paths, &j.id).map_err(store_err(&j.slug))?;
     let mut journal = JournalFile::open(&j.paths.realm_journal(&j.id))?;
     let mut c = CommitCtx {
         journal: &mut journal,
@@ -197,6 +197,14 @@ fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
         ));
     }
     let to_nbm = store_err(&j.slug);
+    // Nothing reads the store, or anything beside it, until its -wal is found to be its own.
+    crate::wal_verdict::own_wal(&j.paths, &j.id, true).map_err(|e| match e {
+        StoreError::Tampered(m) => conflict(
+            format!("The put-back store of {} can't be copied: {m}.", j.slug),
+            "Put the snapshot back as contract §9.2 step 3 describes, then run restore.finalise.",
+        ),
+        other => to_nbm(other),
+    })?;
     let witness = read_gen(&j.paths.witness_dir(), &j.id).ok().flatten();
     // Refused before anything changes the store: a store not in WAL mode is read as it is.
     let unconverted = nbm_store::to_wal::meta_unless_wal(&path, &j.id).map_err(&to_nbm)?;
@@ -204,7 +212,7 @@ fn awaiting_copy(j: &Job) -> Result<Copied, NbmError> {
         refuse_witnessed(j, witness, m.data_generation)?;
     }
     crate::to_wal::ensure_wal(&j.paths, &j.id, &to_nbm)?;
-    let store = open_store(&path, &j.id, OpenMode::Admin).map_err(&to_nbm)?;
+    let store = crate::wal_verdict::open_checked(&j.paths, &j.id).map_err(&to_nbm)?;
     if let Ok(gen) = store.read_tx(|tx| Ok(meta::get(tx)?.data_generation)) {
         refuse_witnessed(j, witness, gen)?;
     }

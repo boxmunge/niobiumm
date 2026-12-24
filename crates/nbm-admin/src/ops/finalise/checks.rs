@@ -49,6 +49,8 @@ pub(crate) struct Coverage {
     pub generation: [u8; 32],
     /// Staged changes of the replaced store may never have reached the journal.
     pub unflushed: bool,
+    /// The store's member digest as check 2 read it.
+    pub members: [u8; 32],
 }
 
 const DAMAGE_FIX: &str =
@@ -191,6 +193,28 @@ fn store_read(
 /// `digest`.
 pub(crate) fn content_detail(digest: &[u8; 32]) -> Value {
     json!({"v": content::MEMBER_DIGEST_VERSION, "sha256": hex32(digest)})
+}
+
+/// Whether the members a `snapshot.taken` entry recorded (`details.content`) differ from
+/// those of the store, whose digest is `digest`. Only an entry of this binary's digest version
+/// can be compared.
+///
+/// # Errors
+/// `conflict` for an entry of another version (recorded by a newer release): it can't be
+/// checked here.
+fn content_changed(slug: &str, recorded: &Value, digest: &[u8; 32]) -> Result<bool, NbmError> {
+    match recorded.get("v").and_then(Value::as_u64) {
+        Some(v) if v == content::MEMBER_DIGEST_VERSION => Ok(*recorded != content_detail(digest)),
+        v => Err(refuse(
+            ErrorCode::Conflict,
+            "/args/realm",
+            format!(
+                "The export.snapshot entry of {slug}'s restored store records its members in a form this version of admin can't check (version {}), so it can't confirm the store is that copy.",
+                v.map_or_else(|| "missing".to_owned(), |v| v.to_string())
+            ),
+            "Finalise the restore with the release that took the snapshot, or a later one.",
+        )),
+    }
 }
 
 /// Why the journal doesn't cover the restored store.
@@ -378,7 +402,7 @@ pub(crate) fn check(
     // An entry that recorded the copy's member rows places only a store that still holds
     // them; entries from before it did place by generation and head alone.
     let changed = match (&recorded, digest) {
-        (Some(r), Some(d)) => taken.is_some() && *r != content_detail(&d),
+        (Some(r), Some(d)) if taken.is_some() => content_changed(slug, r, &d)?,
         _ => false,
     };
     // Accepting a gap would not make such a store the snapshot: no confirmation waives it.
@@ -435,6 +459,12 @@ pub(crate) fn check(
         prior_epoch: m.restore_epoch,
         generation: m.data_generation,
         unflushed,
+        members: digest.ok_or_else(|| {
+            crate::ops::commit_op::internal(
+                format!("check 2 of {slug} read no member digest"),
+                "Report this as a bug.",
+            )
+        })?,
     })
 }
 

@@ -1,7 +1,7 @@
 //! Finalise step 11: one sealing journal commit, then the new
 //! generation; or, on a resume, the commit an intent with lines records, finished.
 use super::{
-    bad_intent, journal_changed, remove_rec, seal_abandoned, state_of, store_changed,
+    bad_intent, journal_changed, members, remove_rec, seal_abandoned, state_of, store_changed,
     FinaliseState, ZERO_HEAD,
 };
 use crate::fault_point;
@@ -23,11 +23,34 @@ use nbm_types::{Clock, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
 
-/// Whether this is still the store checks 1–3 passed and steps 6–7 reset.
-fn bound(tx: &Transaction, st: &FinaliseState) -> Result<bool, StoreError> {
+/// The member digest steps 6–7 left on the store (`members`), when recorded for this
+/// finalise's epoch.
+fn replayed_members(
+    paths: &Paths,
+    id: &RealmId,
+    st: &FinaliseState,
+) -> Result<Option<[u8; 32]>, NbmError> {
+    let r = members::read(paths, id)?.replayed;
+    Ok(r.filter(|(epoch, _)| *epoch == st.restore_epoch)
+        .map(|(_, d)| d))
+}
+
+/// Whether this is still the store checks 1–3 passed and steps 6–7 reset, holding the member
+/// rows they left (`left`; none recorded is never bound).
+fn bound(
+    tx: &Transaction,
+    st: &FinaliseState,
+    left: Option<&[u8; 32]>,
+) -> Result<bool, StoreError> {
     let m = meta::get(tx)?;
-    Ok(hex32(&m.data_generation) == st.store_generation
-        && m.restore_epoch == Some(st.restore_epoch))
+    if hex32(&m.data_generation) != st.store_generation || m.restore_epoch != Some(st.restore_epoch)
+    {
+        return Ok(false);
+    }
+    match left {
+        Some(d) => Ok(nbm_store::content::member_digest(tx)? == *d),
+        None => Ok(false),
+    }
 }
 
 /// The bound-store check before a resume appends or writes anything: unless the seal's store transaction
@@ -47,8 +70,9 @@ pub(super) fn check_bound(
         .ok_or_else(|| bad_intent("lines"))?;
     // The sealing commit's frames may still be in the `-wal`, before the main file holds G′.
     super::own_frames::take_own_frames(paths, id, &st)?;
+    let left = replayed_members(paths, id, &st)?;
     let store = crate::wal_verdict::open_checked(paths, id)?;
-    if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st)?))? {
+    if store.read_tx(|tx| Ok(committed(tx, last)? || bound(tx, &st, left.as_ref())?))? {
         return Ok(());
     }
     remove_rec(paths, id)?;
@@ -63,8 +87,9 @@ fn effects(
     target: &RealmConfig,
     generation: [u8; 32],
     record: &AuditEntry,
+    left: Option<&[u8; 32]>,
 ) -> Result<(), StoreError> {
-    if !bound(tx, st)? {
+    if !bound(tx, st, left)? {
         return Err(StoreError::Refused(store_changed(slug)));
     }
     tx.execute("DELETE FROM journal_outbox", [])
@@ -101,12 +126,13 @@ pub(crate) fn finish_recorded(
     write_config_if_differs(paths, &target)?;
     let details = summary(&st, &target)?;
     let record = entry(&st.requester, id, now, "restore.finalised", details);
+    let left = replayed_members(paths, id, &st)?;
     let mut store = crate::wal_verdict::open_checked(paths, id)?;
     let done = store.write_tx(|tx| {
         if committed(tx, last)? {
             return Ok(());
         }
-        effects(tx, slug, &st, &target, generation, &record)?;
+        effects(tx, slug, &st, &target, generation, &record, left.as_ref())?;
         meta::set_journal_head(tx, last)
     });
     match done {
@@ -158,7 +184,9 @@ pub(crate) fn seal(
         "restore.finalised",
         summary(st, target)?,
     );
-    let effects = |tx: &Transaction| effects(tx, slug, st, target, generation, &record);
+    let left = replayed_members(paths, id, st)?;
+    let effects =
+        |tx: &Transaction| effects(tx, slug, st, target, generation, &record, left.as_ref());
     let write_file = || write_config_if_differs(paths, target);
     let as_value = |v: Result<Value, serde_json::Error>| {
         v.map_err(|e| internal(format!("finalise state: {e}"), "Report this as a bug."))

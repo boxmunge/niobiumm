@@ -236,6 +236,7 @@ impl Server {
             locks: RealmLocks::default(),
             pool: Pool::new(),
             starting: crate::startup::Starting::default(),
+            parked: crate::recover::Parked::default(),
         });
         let swept = crate::export_file::sweep_partials(&ctx.paths.export_dir())?;
         if swept > 0 {

@@ -41,6 +41,7 @@ async fn ctx_for(env: &Env) -> Ctx {
         locks: RealmLocks::default(),
         pool: nbm_store::Pool::new(),
         starting: Default::default(),
+        parked: Default::default(),
     }
 }
 

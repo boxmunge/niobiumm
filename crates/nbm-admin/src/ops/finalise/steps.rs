@@ -3,8 +3,8 @@
 use super::replay::{replay, walk, Pass1, Plan};
 use super::seal::{seal, summary};
 use super::{
-    bad_intent, journal_changed, pool, refuse, remove_rec, stamp_state, state_of, store_changed,
-    to_value, write_rec, FinaliseState, Step, ZERO_HEAD,
+    bad_intent, journal_changed, members, members_changed, pool, refuse, remove_rec, stamp_state,
+    state_of, store_changed, to_value, write_rec, FinaliseState, Step, ZERO_HEAD,
 };
 use crate::ctx::Ctx;
 use crate::fault_point;
@@ -22,7 +22,7 @@ use nbm_journal::{reanchor, write_head, Anchor, History, IntentRecord, JournalEr
 use nbm_proto::SignerRequest;
 use nbm_store::witness::{head_from_value, hex32};
 use nbm_store::Head;
-use nbm_store::{meta, restore, KeyState, RealmConfig, StoreError, STORE_SCHEMA};
+use nbm_store::{content, meta, restore, KeyState, RealmConfig, StoreError, STORE_SCHEMA};
 use nbm_types::{ErrorCode, NbmError, RealmId};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -131,11 +131,20 @@ async fn bound(
                 r => drop(r?),
             }
         }
-        let m = crate::wal_verdict::open_checked(p, &id)?.read_tx(meta::get)?;
+        let store = crate::wal_verdict::open_checked(p, &id)?;
+        let (m, now) = store.read_tx(|tx| Ok((meta::get(tx)?, content::member_digest(tx)?)))?;
         let epoch_ok = recorded <= Step::Replayed || m.restore_epoch == Some(epoch);
-        let ok = hex32(&m.data_generation) == generation && epoch_ok;
-        ok.then_some(m.restore_epoch)
-            .ok_or_else(|| Fail::Ended(store_changed(&s)))
+        if hex32(&m.data_generation) != generation || !epoch_ok {
+            return Err(Fail::Ended(store_changed(&s)));
+        }
+        // Once steps 6–7 committed, the store holds the member rows they left, or it changed.
+        if m.restore_epoch == Some(epoch) {
+            let left = members::read(p, &id)?.replayed;
+            if left != Some((epoch, now)) {
+                return Err(Fail::Ended(members_changed(&s)));
+            }
+        }
+        Ok(m.restore_epoch)
     });
     match verdict.await {
         Err(f @ (Fail::Tamper(_) | Fail::Ended(_))) => Err(end(ctx, id, f).await),
@@ -172,22 +181,28 @@ fn migrate(p: &Paths, id: &RealmId, slug: &str) -> Result<Result<(), NbmError>, 
     }))
 }
 
-/// Steps 6–7 in one store transaction: the reset, the replay, and the intent at
-/// `replayed` with the counts, written before the commit, then a checkpoint, as in step 5. A
-/// replay error comes back as it is and nothing commits. Returns the last `realm.applied`
-/// configuration.
+/// Steps 6–7 in one store transaction: on a store that still holds the member rows check 2
+/// read, the reset, the replay, the member digest they leave and the intent at `replayed`
+/// with the counts, written before the commit, then a checkpoint, as in step 5. A replay
+/// error comes back as it is and nothing commits; other member rows are `snapshot_changed`.
+/// Returns the last `realm.applied` configuration.
 fn reset_and_replay(
     p: &Paths,
     id: &RealmId,
+    slug: &str,
     mut rec: IntentRecord,
     mut st: FinaliseState,
 ) -> Result<(IntentRecord, FinaliseState, Option<Value>), NbmError> {
+    let checked = members::read(p, id)?.checked;
     let plan = plan(&st)?;
     // Replay's pass 1 is the pass that opens (and verifies) the history.
     let mut pass1 = Pass1::default();
     let history = History::open_with(&p.journal_dir(), id, None, |_, l| pass1.visit(&plan, l))?;
     let mut store = crate::wal_verdict::open_checked(p, id)?;
     let f = store.write_tx(|tx| {
+        if checked.is_none() || checked != Some(content::member_digest(tx)?) {
+            return Err(StoreError::Refused(members_changed(slug)));
+        }
         let ended = restore::reset_runtime(tx, st.restore_epoch)?;
         let run = || -> Result<Option<Value>, NbmError> {
             let r = walk(history.as_ref(), pass1, &plan, Some(tx))?;
@@ -197,6 +212,8 @@ fn reset_and_replay(
             st.configuration = Some(if journal { "journal" } else { "requires_apply" }.into());
             (st.sessions_ended, st.counts) = (Some(ended), Some(r.counts));
             st.rejected = r.rejected_now;
+            let left = content::member_digest(tx)?;
+            members::record_replayed(p, id, st.restore_epoch, &left)?;
             stamp_state(&mut rec, &st, Step::Replayed)?;
             write_rec(p, id, &rec)?;
             Ok(r.final_config)
@@ -217,7 +234,7 @@ async fn base_config(
     st: &FinaliseState,
     entry: &RealmEntry,
     fresh: Option<Option<Value>>,
-) -> Result<RealmConfig, NbmError> {
+) -> Result<RealmConfig, Fail> {
     let final_config = match fresh {
         Some(f) => f,
         None => {
@@ -231,12 +248,15 @@ async fn base_config(
     };
     let revision = st.revision.ok_or_else(|| bad_intent("revision"))?;
     let cfg = super::rebuild::rebuild(final_config.as_ref(), entry, id, revision)?;
-    let realms = ctx.realms.all().0;
-    pool(ctx, move |p| {
-        super::hosts::check_hosts(p, &realms, &cfg)?;
-        Ok(cfg)
-    })
-    .await
+    let (realms, paths) = (ctx.realms.all().0, ctx.paths.clone());
+    let checked = ctx
+        .pool
+        .run(move || super::hosts::check_hosts(&paths, &realms, &cfg).map(|()| cfg))
+        .await;
+    if matches!(checked, Err(Fail::Parked(_))) {
+        ctx.parked.park(id);
+    }
+    checked
 }
 
 /// Step 10: the re-anchor, if planned, then the witness head = the journal head
@@ -335,7 +355,14 @@ pub(super) async fn drive(
     }
     let mut fresh = None;
     if step <= Step::Migrated {
-        let (r, s, f) = pool(ctx, move |p| reset_and_replay(p, &id, rec, st)).await?;
+        let s = slug.to_owned();
+        let (r, s, f) = match pool(ctx, move |p| reset_and_replay(p, &id, &s, rec, st)).await {
+            // The store is unchanged; this finalise can't place it.
+            Err(e) if e.code == ErrorCode::SnapshotChanged => {
+                return Err(end(ctx, id, Fail::Ended(e)).await)
+            }
+            r => r?,
+        };
         (rec, st, fresh) = (r, s, Some(f));
         fault_point!("finalise.replayed");
     }

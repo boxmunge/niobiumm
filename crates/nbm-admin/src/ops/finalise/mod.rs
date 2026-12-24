@@ -4,6 +4,7 @@ mod arrivals;
 mod checks;
 mod hosts;
 mod instance_head;
+mod members;
 mod own_frames;
 mod rebuild;
 mod replay;
@@ -133,6 +134,8 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         pool(ctx, move |p| instance_head::check(p, &h)).await?;
     }
     let _realm = ctx.locks.lock(&id).await;
+    // An explicit call is what a parked finalise waits for; it parks again if still held.
+    ctx.parked.unpark(&id);
     let who = Requester {
         actor: req.actor.clone(),
         request_id: req.id.clone(),
@@ -249,8 +252,10 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
     };
     stamp_state(&mut rec, &st, Step::Checked)?;
     let (r, s, name) = (rec.clone(), slug.clone(), anchor.and_then(|a| a.superseded));
+    let checked = coverage.members;
     pool(ctx, move |p| {
         name_free(p, name.as_deref(), &s)?;
+        members::record_checked(p, &id, &checked)?;
         write_rec(p, &id, &r)
     })
     .await?;
@@ -406,7 +411,19 @@ fn write_rec(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<(), NbmError
 }
 
 fn remove_rec(p: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    remove_intent(&p.witness_dir(), id).map_err(|e| intent_io(p, id, &e))
+    remove_intent(&p.witness_dir(), id).map_err(|e| intent_io(p, id, &e))?;
+    members::remove(p, id)
+}
+
+/// The refusal of a finalise whose store no longer holds the member rows it last left or
+/// checked: the rows changed while it ran. It ends the finalise.
+fn members_changed(slug: &str) -> NbmError {
+    refuse(
+        ErrorCode::SnapshotChanged,
+        "/args/realm",
+        format!("The restored store of {slug} no longer holds the members, passkeys and roles restore.finalise checked and replayed: it was changed while finalise ran, so that finalise was ended before sealing."),
+        "Put the export.snapshot file back as it was exported (contract §9.2 step 3), then run restore.finalise again; it starts from the checks.",
+    )
 }
 
 fn stamp_state(rec: &mut IntentRecord, st: &FinaliseState, step: Step) -> Result<(), NbmError> {

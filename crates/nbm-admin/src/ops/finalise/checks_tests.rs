@@ -117,6 +117,7 @@ fn fix(time: &str) -> String {
 #[test]
 fn verified_head_in_current_file_is_complete() {
     let r = root(true);
+    let got = run(&r, false).unwrap();
     let want = Coverage {
         mode: Mode::Complete,
         start: Some(r.attested),
@@ -124,8 +125,9 @@ fn verified_head_in_current_file_is_complete() {
         prior_epoch: None,
         generation: SNAP_GEN,
         unflushed: false,
+        members: got.members,
     };
-    assert_eq!(run(&r, false).unwrap(), want);
+    assert_eq!(got, want);
     assert_eq!(Mode::Complete.as_str(), "complete");
 }
 
@@ -135,6 +137,7 @@ fn verified_head_in_superseded_file_is_gap_with_start() {
     let a = Anchor::plan(&r.id, Some(r.head), "20251220T000000Z", NOW, json!({})).unwrap();
     let anchored = reanchor(&r.paths.journal_dir(), &r.id, &a).unwrap();
     write_head(&r.paths.witness_dir(), &r.id, anchored).unwrap();
+    let got = run(&r, true).unwrap();
     let want = Coverage {
         mode: Mode::Gap,
         start: Some(r.attested),
@@ -142,8 +145,9 @@ fn verified_head_in_superseded_file_is_gap_with_start() {
         prior_epoch: None,
         generation: SNAP_GEN,
         unflushed: false,
+        members: got.members,
     };
-    assert_eq!(run(&r, true).unwrap(), want);
+    assert_eq!(got, want);
     let t = rfc3339(NOW).unwrap();
     let msg = format!("This backup of shop was taken before its revocation journal was re-anchored, so revocations between {t} and the re-anchor are unknown.");
     assert_eq!(refusal(&r), (msg, fix(&t)));
@@ -152,6 +156,7 @@ fn verified_head_in_superseded_file_is_gap_with_start() {
 #[test]
 fn raw_copy_is_gap_without_start() {
     let r = root(false);
+    let got = run(&r, true).unwrap();
     let want = Coverage {
         mode: Mode::Gap,
         start: None,
@@ -159,8 +164,9 @@ fn raw_copy_is_gap_without_start() {
         prior_epoch: None,
         generation: [1; 32],
         unflushed: false,
+        members: got.members,
     };
-    assert_eq!(run(&r, true).unwrap(), want);
+    assert_eq!(got, want);
     let msg = "The restored store of shop has no attested journal head (a raw copy, not an export.snapshot).";
     assert_eq!(refusal(&r), (msg.into(), fix("this backup was taken")));
     assert_eq!(Mode::Gap.as_str(), "gap");
@@ -175,6 +181,7 @@ fn no_current_file_is_missing() {
         &r.id,
     ))
     .unwrap();
+    let got = run(&r, true).unwrap();
     let want = Coverage {
         mode: Mode::Missing,
         start: None,
@@ -182,8 +189,9 @@ fn no_current_file_is_missing() {
         prior_epoch: None,
         generation: SNAP_GEN,
         unflushed: false,
+        members: got.members,
     };
-    assert_eq!(run(&r, true).unwrap(), want);
+    assert_eq!(got, want);
     let msg = "Realm shop has no revocation journal, so revocations made after this backup can't be re-applied.";
     assert_eq!(refusal(&r), (msg.into(), fix("this backup was taken")));
     assert_eq!(Mode::Missing.as_str(), "missing");
@@ -384,4 +392,15 @@ fn snapshot_attesting_an_earlier_cut_but_taken_after_it_is_refused() {
     let rejected = json!({"after_seq": r.attested.seq, "rejected": []});
     append(&r, vec![(Event::JournalRejected, rejected)]);
     conflict_at(&run(&r, false).unwrap_err(), "/args/realm");
+}
+
+#[test]
+fn recorded_members_compare_only_at_this_digest_version() {
+    let d = [3u8; 32];
+    assert!(!content_changed("shop", &content_detail(&d), &d).unwrap());
+    assert!(content_changed("shop", &content_detail(&[4; 32]), &d).unwrap());
+    let newer = json!({"v": content::MEMBER_DIGEST_VERSION + 1, "sha256": hex32(&d)});
+    let e = content_changed("shop", &newer, &d).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(e.message.contains("can't check"), "{}", e.message);
 }

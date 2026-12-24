@@ -99,11 +99,42 @@ pub(crate) enum Fail {
     Tamper(NbmError),
     /// The op ended itself and removed its intent (`restore.finalise`: a failed migration, or a store put back under it).
     Ended(NbmError),
+    /// Only the owner can clear the cause (`restore.finalise` whose configuration names a host
+    /// another realm holds): the intent stays, and automatic recovery leaves it until the op
+    /// is called again (see [`Parked`]).
+    Parked(NbmError),
+}
+
+/// Realms whose interrupted operation waits for an explicit call ([`Fail::Parked`]), so the
+/// tick and recovery's retry don't redo its work every minute. Kept for this process only: a
+/// start of admin tries each once.
+#[derive(Debug, Default)]
+pub struct Parked(std::sync::Mutex<std::collections::BTreeSet<RealmId>>);
+
+impl Parked {
+    fn set(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeSet<RealmId>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn park(&self, id: RealmId) {
+        self.set().insert(id);
+    }
+
+    pub(crate) fn unpark(&self, id: &RealmId) {
+        self.set().remove(id);
+    }
+
+    #[must_use]
+    pub fn is_parked(&self, id: &RealmId) -> bool {
+        self.set().contains(id)
+    }
 }
 
 impl Fail {
     pub(crate) fn into_error(self) -> NbmError {
-        let (Fail::Retry(e) | Fail::Tamper(e) | Fail::Ended(e)) = self;
+        let (Fail::Retry(e) | Fail::Tamper(e) | Fail::Ended(e) | Fail::Parked(e)) = self;
         e
     }
 }
@@ -193,8 +224,9 @@ pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
 /// intent written after this check is an op's own, finished under its locks, or is found
 /// by the next call.
 pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> {
-    // A realm set aside at start-up is not worked on again by this process.
-    if ctx.starting.set_aside(&id).is_some() {
+    // A realm set aside at start-up is not worked on again by this process, and a parked
+    // operation waits for its explicit call.
+    if ctx.starting.set_aside(&id).is_some() || ctx.parked.is_parked(&id) {
         return None;
     }
     let intent = witness_intent_path(&ctx.paths.witness_dir(), &id);
@@ -228,6 +260,13 @@ pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> 
         Err(Fail::Tamper(e)) => {
             refuse(ctx, &id, &op, &e).await;
             return Some((op, Outcome::Refused(e)));
+        }
+        Err(Fail::Parked(e)) => {
+            eprintln!(
+                "admin: the interrupted {op} of {id} waits until it is called again: {} ({})",
+                e.message, e.fix
+            );
+            return Some((op, Outcome::Unresolved(e)));
         }
         Err(Fail::Ended(e)) => {
             eprintln!(

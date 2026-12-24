@@ -99,8 +99,8 @@ async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
         }
     })
     .await;
-    let args = json!({"realm": "shop", "accept_journal_gap": true});
-    let held = finalise(&r.admin, args).await;
+    let gap = json!({"realm": "shop", "accept_journal_gap": true});
+    let held = finalise(&r.admin, gap.clone()).await;
     assert_eq!(
         refused(&held),
         ("conflict".into(), Some("/args/realm".into())),
@@ -112,4 +112,23 @@ async fn a_rebuilt_configuration_never_takes_a_gate_host_another_realm_holds() {
         "{held}"
     );
     assert!(r.env.lib(&format!("witness/{id}.intent")).exists());
+    // Parked: the tick and recovery's retry leave it until it is called again.
+    let realm = common::rid(&id);
+    assert!(r.admin.ctx.parked.is_parked(&realm));
+    assert!(nbm_admin::recover::recover_realm(&r.admin.ctx, realm)
+        .await
+        .is_none());
+    assert!(r.env.lib(&format!("witness/{id}.intent")).exists());
+    // Once blog lets the host go, calling again resumes it.
+    ok(
+        "realm.apply",
+        &r.admin
+            .call(
+                "realm.apply",
+                args("blog", 2, blog_spec("blog3.example.com"), None),
+            )
+            .await,
+    );
+    ok("restore.finalise", &finalise(&r.admin, gap).await);
+    assert!(!r.admin.ctx.parked.is_parked(&realm));
 }

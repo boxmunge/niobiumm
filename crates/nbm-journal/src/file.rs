@@ -292,6 +292,12 @@ impl JournalFile {
         self.v.state.head
     }
 
+    /// The last complete line's `at`; `None` while the journal is empty.
+    #[must_use]
+    pub fn last_at(&self) -> Option<i64> {
+        self.v.last_at
+    }
+
     /// The realm named by the journal's lines; `None` while it is empty.
     #[must_use]
     pub fn realm_id(&self) -> Option<&RealmId> {

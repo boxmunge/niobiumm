@@ -174,24 +174,51 @@ pub fn space_low(witness_dir: &Path) -> Result<bool, WitnessError> {
 /// and deletes staged rows, so it never races a member change.
 pub const FLUSH_INTENT_OP: &str = "flush";
 
-/// The `op` of the realm's open intent; `None` when there is none.
+/// The most bytes of an intent record [`intent_op`] reads. A journal commit's record holds at
+/// most one bounded batch of lines; a record past this is refused as `Bad`.
+pub const INTENT_READ_MAX: u64 = 16 << 20;
+
+/// The one field of an intent record [`intent_op`] keeps; every other value is skipped
+/// while it is read, never built.
+#[derive(serde::Deserialize)]
+struct OpOnly {
+    op: String,
+}
+
+/// The `op` of the realm's open intent; `None` when there is none. The record is read as a
+/// stream of at most [`INTENT_READ_MAX`] bytes and only `op` is kept, so what this costs
+/// in memory does not grow with the record.
 ///
 /// # Errors
 /// `Io` for any read failure but a missing file; `Bad` when the file isn't a JSON object
-/// with a string `op`.
+/// with a string `op`, or is longer than [`INTENT_READ_MAX`].
 pub fn intent_op(witness_dir: &Path, realm_id: &RealmId) -> Result<Option<String>, WitnessError> {
+    use std::io::Read;
     let path = witness_intent_path(witness_dir, realm_id);
-    let Some(bytes) = read_optional(&path)? else {
-        return Ok(None);
+    let file = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => return Err(WitnessError::Io { path, source }),
     };
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()
-        .and_then(|v| v.get("op").and_then(Value::as_str).map(str::to_owned))
-        .map(Some)
-        .ok_or(WitnessError::Bad {
+    let bad = |path| WitnessError::Bad {
+        path,
+        why: "not a JSON object with a string op, within the size an intent may have",
+    };
+    match file.metadata() {
+        Ok(m) if m.len() > INTENT_READ_MAX => return Err(bad(path)),
+        Ok(_) => {}
+        Err(source) => return Err(WitnessError::Io { path, source }),
+    }
+    // Records are replaced whole, never grown in place; the cap holds a replacement too.
+    let reader = io::BufReader::new(file.take(INTENT_READ_MAX));
+    match serde_json::from_reader::<_, OpOnly>(reader) {
+        Ok(o) => Ok(Some(o.op)),
+        Err(e) if e.is_io() => Err(WitnessError::Io {
             path,
-            why: "not a JSON object with a string op",
-        })
+            source: e.into(),
+        }),
+        Err(_) => Err(bad(path)),
+    }
 }
 
 #[must_use]
@@ -388,5 +415,31 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn intent_op_reads_only_op_and_refuses_an_oversized_record() {
+        let d = tempfile::tempdir().unwrap();
+        let path = witness_intent_path(d.path(), &rid());
+        assert_eq!(intent_op(d.path(), &rid()).unwrap(), None);
+        // `op` after a large field, as canonical JSON orders it.
+        let big = "x".repeat(1 << 20);
+        std::fs::write(&path, format!(r#"{{"lines":["{big}"],"op":"flush"}}"#)).unwrap();
+        assert_eq!(
+            intent_op(d.path(), &rid()).unwrap().as_deref(),
+            Some("flush")
+        );
+        std::fs::write(&path, br#"{"lines":[]}"#).unwrap();
+        assert!(matches!(
+            intent_op(d.path(), &rid()),
+            Err(WitnessError::Bad { .. })
+        ));
+        // A well-formed record past the cap is refused unread.
+        let over = "x".repeat(usize::try_from(INTENT_READ_MAX).unwrap());
+        std::fs::write(&path, format!(r#"{{"lines":["{over}"],"op":"flush"}}"#)).unwrap();
+        assert!(matches!(
+            intent_op(d.path(), &rid()),
+            Err(WitnessError::Bad { .. })
+        ));
     }
 }

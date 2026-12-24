@@ -590,6 +590,56 @@ async fn refresh_dropped_after_commit_is_undone_and_retry_is_served() {
     assert_eq!(revoke_reason(&s, &gid), "");
 }
 
+/// The rotation and its signing run by the request's deadline: a refresh whose deadline
+/// passes while the signer is slow is answered `503` by then, with the rotation undone, so
+/// the client's retry with the same token is served rather than taken for reuse.
+#[tokio::test]
+async fn refresh_signing_ends_by_the_request_deadline() {
+    use std::time::{Duration, Instant};
+    let mut s = shop().await;
+    let v = issued(&mut s, "openid").await;
+    let (token, gid) = (rt(&v), gid_of(&s, &v));
+    let sock = s.front.env.paths.signer_sock();
+    let real = sock.with_extension("real");
+    std::fs::rename(&sock, &real).unwrap();
+    slow_signer(&sock, real.clone(), Duration::from_millis(1500));
+    let realm = s.front.realm().await;
+    let ip = crate::mw::request_id::ClientIp(std::net::IpAddr::from([127, 0, 0, 1]));
+    let rid = crate::mw::request_id::RequestId(
+        nbm_types::Ulid::parse("01jf0000000000000000000001").unwrap(),
+    );
+    let p = super::super::client_auth::Presented {
+        client_id: s.client,
+        secret: s.secret.clone(),
+    };
+    let form = super::super::Form(
+        [
+            ("grant_type", "refresh_token"),
+            ("refresh_token", token.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect(),
+    );
+    let started = Instant::now();
+    let deadline = started + Duration::from_millis(400);
+    let resp = crate::deadline::at(
+        deadline,
+        super::exchange(&s.front.state, &realm, &ip, &rid, &p, &form),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        started.elapsed() < Duration::from_millis(1400),
+        "it waited for the signer"
+    );
+    assert!(!used(&s, &token));
+    std::fs::remove_file(&sock).unwrap();
+    std::fs::rename(&real, &sock).unwrap();
+    ok(&s.refresh(&token, None).await);
+    assert_eq!(revoke_reason(&s, &gid), "");
+}
+
 /// A display name stored before today's text rule, with bidi and zero-width marks, does not
 /// stop its member signing in, exchanging a code or refreshing; tokens carry the name with
 /// those marks dropped.

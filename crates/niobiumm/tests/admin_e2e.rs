@@ -163,11 +163,6 @@ fn admin_page_end_to_end() {
         ("realm_admin.granted", json!({"user_id": ub})),
         ("realm_admin.revoked", json!({"user_id": ub})),
         ("user.disabled", json!({"user_id": ub})),
-        ("session.ended", json!({"user_id": ub})),
-        (
-            "family.revoked",
-            json!({"gid": "01jf6800000000000000000001", "reason": "user_disabled"}),
-        ),
         ("user.enabled", json!({"user_id": ub})),
         ("user.reinvited", json!({"user_id": ub})),
     ] {

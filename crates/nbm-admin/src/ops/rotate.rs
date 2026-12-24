@@ -93,16 +93,22 @@ impl Job {
         // can fail and lose the secret it minted.
         let previous_until = client.prev_valid_until.map(rfc3339_u64).transpose()?;
         let mut journal = JournalFile::open(&paths.realm_journal(id))?;
-        let lines = vec![(
-            Event::ClientSecretRotated,
-            json!({"client_id": client_id}),
-            json!({}),
-        )];
-        let revoked = Cell::new(0usize);
+        // With `revoke_families` the op's one line comes from its transaction, carrying how
+        // many families it revoked.
+        let lines = if self.a.revoke_families {
+            Vec::new()
+        } else {
+            vec![(
+                Event::ClientSecretRotated,
+                json!({"client_id": client_id}),
+                json!({}),
+            )]
+        };
+        let revoked = Cell::new(0u64);
         let revoke_lines = |tx: &Transaction| -> Result<Vec<(Event, Value, Value)>, StoreError> {
-            let lines = families::revoke_client(tx, &client_id, now, FAMILY_REASON)?;
-            revoked.set(lines.len());
-            Ok(lines)
+            let n = families::revoke_client(tx, &client_id, now, now, FAMILY_REASON)?;
+            revoked.set(n);
+            Ok(vec![families::rotated_line(&client_id, n)])
         };
         let hook: Option<&nbm_journal::commit::EffectLines<'_>> = if self.a.revoke_families {
             Some(&revoke_lines)

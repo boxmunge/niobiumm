@@ -32,9 +32,10 @@
 //! **Store effects.** The intent records no SQL, so recovery derives each op's effects from
 //! the target configuration and the recorded admin lines, in idempotent forms:
 //! `config_copy` is rewritten from the target; `role.purged` deletes that role's
-//! assignments; `family.revoked` (recorded by an apply that removes clients, a rotation
-//! that revokes families, or a member op) revokes that family; enrolments the op ended are
-//! voided again. A member op's lines redo its
+//! assignments; a `client.secret_rotated` whose `details` carry `families_revoked` revokes
+//! that client's families created up to the line, and a `realm.applied` whose `details` name
+//! `clients_removed` revokes theirs (in an earlier version's intent, `family.revoked` revokes
+//! that family); enrolments the op ended are voided again. A member op's lines redo its
 //! member changes: `user.disabled` and `user.enabled` set the state, `user.disabled` and
 //! `user.reinvited` clear the member's access and the sweep ends what they held, and
 //! (in an earlier version's intent) `session.ended` ends that session with the op's reason
@@ -204,6 +205,12 @@ pub async fn recover_realm(ctx: &Ctx, id: RealmId) -> Option<(String, Outcome)> 
     }
     let _config = ctx.config_lock.lock().await;
     let _realm = ctx.locks.lock(&id).await;
+    // Finishing a commit needs room for what is left of it (bounded by that one commit):
+    // on a full filesystem the space reserve is released for it, as for an op.
+    let paths = ctx.paths.clone();
+    ctx.pool
+        .run(move || crate::space::before_commit(&paths))
+        .await;
     let (op, done) = recover_one(ctx, id).await?;
     let outcome = match done {
         Ok(o) => o,

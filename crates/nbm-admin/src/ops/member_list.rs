@@ -6,7 +6,7 @@ use crate::ctx::Ctx;
 use crate::envelope::parse_args;
 use crate::server::MAX_LINE;
 use crate::timefmt::rfc3339;
-use nbm_store::members::{list_members, listing_size, pending_invites};
+use nbm_store::members::{list_members, listing_role_rows, listing_size, pending_invites};
 use nbm_store::{open_store, OpenMode};
 use nbm_types::{ErrorCode, NbmError, RealmSlug};
 use serde::Deserialize;
@@ -30,6 +30,15 @@ fn too_many(realm: &RealmSlug, n: u64) -> NbmError {
 const ENVELOPE_RESERVE: usize = 1_024;
 /// The most bytes the encoded `result` may take, so the answer fits one line (§6.1).
 const RESULT_MAX: usize = MAX_LINE - ENVELOPE_RESERVE;
+
+/// The most role assignments a reply can carry: each takes at least four bytes (`"a",`), so
+/// more could never fit [`RESULT_MAX`]. Counted before any is read.
+fn role_rows_max() -> u64 {
+    u64::try_from(RESULT_MAX)
+        .unwrap_or(u64::MAX)
+        .checked_div(4)
+        .unwrap_or(0)
+}
 
 fn too_long(realm: &RealmSlug) -> NbmError {
     NbmError::new(
@@ -100,11 +109,14 @@ pub async fn member_list(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
             let listed = store.read_tx(|tx| {
                 let n = listing_size(tx, now)?;
                 if n > LISTING_MAX {
-                    return Ok(Err(n));
+                    return Ok(Err(too_many(&realm, n)));
+                }
+                if listing_role_rows(tx)? > role_rows_max() {
+                    return Ok(Err(too_long(&realm)));
                 }
                 Ok(Ok((list_members(tx)?, pending_invites(tx, now)?)))
             })?;
-            let (members, invites) = listed.map_err(|n| too_many(&realm, n))?;
+            let (members, invites) = listed?;
             let mut size = Budget::new();
             let mut out_members = Vec::with_capacity(members.len());
             for m in members {

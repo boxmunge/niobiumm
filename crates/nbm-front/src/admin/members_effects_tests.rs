@@ -18,8 +18,7 @@ use axum::http::StatusCode;
 use nbm_store::config::{RoleEntry, RoleState};
 use nbm_store::write_config;
 use nbm_testkit::seed::{
-    bystander_sql, holdings_sql, BYSTANDER_GIDS, BYSTANDER_SID, HOLD_LIVE_GIDS, HOLD_LIVE_SIDS,
-    HOLD_PENDING_INVITE, HOLD_UNBOUND_INVITE,
+    bystander_sql, holdings_sql, BYSTANDER_GIDS, BYSTANDER_SID, HOLD_UNBOUND_INVITE,
 };
 use nbm_types::{Clock, RoleName, Ulid};
 use serde_json::{json, Value};
@@ -82,7 +81,8 @@ fn holdings_gone(front: &Front, u: &Ulid) {
     }
 }
 
-/// R08 and R31, page part: a disable stages exactly what the socket journals.
+/// R08 and R31, page part: a disable stages what the socket journals, one `user.disabled`
+/// that stands for every holding it ends; the counts are in the audit record.
 #[tokio::test]
 async fn page_disable_stages_socket_equivalent_events() {
     let front = Front::new();
@@ -98,23 +98,7 @@ async fn page_disable_stages_socket_equivalent_events() {
     .await;
     assert_eq!((status, body), (StatusCode::OK, member_page(&u)));
     let events = outbox_events(&front);
-    assert_eq!(
-        names(&events),
-        [
-            "user.disabled",
-            "session.ended",
-            "session.ended",
-            "family.revoked",
-            "family.revoked",
-            "invite.voided"
-        ]
-    );
-    let sids: Vec<&Value> = events[1..3].iter().map(|e| &e["subject"]["sid"]).collect();
-    assert_eq!(sids, HOLD_LIVE_SIDS);
-    for (e, gid) in events[3..5].iter().zip(HOLD_LIVE_GIDS) {
-        assert_eq!(e["subject"], json!({"gid": gid, "reason": "user_disabled"}));
-    }
-    assert_eq!(events[5]["subject"]["invite_id"], HOLD_PENDING_INVITE);
+    assert_eq!(names(&events), ["user.disabled"]);
     assert_eq!(
         last_audit(&front),
         (
@@ -161,26 +145,7 @@ async fn page_reinvite_wipes_and_returns_link_once() {
     ));
     assert_eq!(row, format!("admin_page:{a} 259200 0 []"));
     let events = outbox_events(&front);
-    assert_eq!(
-        names(&events),
-        [
-            "user.reinvited",
-            "session.ended",
-            "session.ended",
-            "family.revoked",
-            "family.revoked",
-            "invite.voided"
-        ]
-    );
-    let sids: Vec<&Value> = events[1..3].iter().map(|e| &e["subject"]["sid"]).collect();
-    assert_eq!(sids, HOLD_LIVE_SIDS);
-    for (e, gid) in events[3..5].iter().zip(HOLD_LIVE_GIDS) {
-        assert_eq!(
-            e["subject"],
-            json!({"gid": gid, "reason": "user_reinvited"})
-        );
-    }
-    assert_eq!(events[5]["subject"]["invite_id"], HOLD_PENDING_INVITE);
+    assert_eq!(names(&events), ["user.reinvited"]);
     let (event, details) = last_audit(&front);
     assert_eq!(event, "user.reinvited");
     assert_eq!(details["passkeys_removed"], 2);
@@ -436,8 +401,9 @@ async fn self_revoke_admin_goes_to_account() {
     assert_eq!(names(&outbox_events(&front)), ["realm_admin.revoked"]);
 }
 
-/// A no-op that still ends holdings: disabling a disabled member who still holds something ends it, stages the
-/// end lines without `user.disabled`, and audits `user.holdings_ended` as the socket's sweep.
+/// A no-op that still ends holdings: disabling a disabled member who still holds something
+/// ends it, stages nothing (the member's earlier `user.disabled` stands for it), and audits
+/// `user.holdings_ended` as the socket's sweep.
 #[tokio::test]
 async fn disable_of_disabled_member_ends_leftover_holdings() {
     let front = Front::new();
@@ -450,16 +416,7 @@ async fn disable_of_disabled_member_ends_leftover_holdings() {
     let body = json!({"user_id": u, "state": "disabled"});
     let (status, got, _) = act(&front, &mut b, STATE, body).await;
     assert_eq!((status, got), (StatusCode::OK, member_page(&u)));
-    assert_eq!(
-        names(&outbox_events(&front)),
-        [
-            "session.ended",
-            "session.ended",
-            "family.revoked",
-            "family.revoked",
-            "invite.voided"
-        ]
-    );
+    assert!(outbox_events(&front).is_empty());
     assert_eq!(written(&front).1, 1);
     assert_eq!(
         last_audit(&front),
@@ -497,12 +454,13 @@ fn live_invites(front: &Front) -> String {
 }
 
 /// The invites a realm admin minted from the admin page stop working when they are
-/// disabled or lose the realm-admin flag.
+/// disabled or lose the realm-admin flag. A disable's one `user.disabled` stands for them;
+/// losing the flag stages one `invite.voided` each.
 #[tokio::test]
 async fn invites_minted_by_an_admin_end_with_their_removal() {
-    for (path, body) in [
-        (STATE, json!({"state": "disabled"})),
-        (ADMIN, json!({"realm_admin": false})),
+    for (path, body, staged) in [
+        (STATE, json!({"state": "disabled"}), false),
+        (ADMIN, json!({"realm_admin": false}), true),
     ] {
         let front = Front::new();
         let mut b = signed_in_as(&front, &user(1), true, 0).await;
@@ -524,6 +482,29 @@ async fn invites_minted_by_an_admin_end_with_their_removal() {
             .filter(|e| e["event"] == "invite.voided")
             .map(|e| &e["subject"]["invite_id"])
             .collect();
-        assert_eq!(voided, ids, "{path}");
+        let want: Vec<&str> = if staged { ids.to_vec() } else { Vec::new() };
+        assert_eq!(voided, want, "{path}");
     }
+}
+
+/// While the journal is held, a page reinvite that removes no passkey stages nothing: its
+/// line would remove nothing on replay. One that removes passkeys still stages its line.
+#[tokio::test]
+async fn held_page_reinvite_that_removes_no_passkey_stages_nothing() {
+    let front = Front::new();
+    let mut b = signed_in_as(&front, &user(1), true, 0).await;
+    let (u, v) = (user(2), user(3));
+    holder(&front, &u, &v);
+    let low = nbm_store::witness::witness_space_low_path(&front.env.paths.witness_dir());
+    std::fs::write(low, b"").unwrap();
+    let (status, body, _) = act(&front, &mut b, REINVITE, json!({"user_id": u})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(names(&outbox_events(&front)), ["user.reinvited"]);
+    front.sql("DELETE FROM journal_outbox");
+    let (status, body, _) = act(&front, &mut b, REINVITE, json!({"user_id": u})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(outbox_events(&front).is_empty());
+    let (event, details) = last_audit(&front);
+    assert_eq!(event, "user.reinvited");
+    assert_eq!(details["passkeys_removed"], 0);
 }

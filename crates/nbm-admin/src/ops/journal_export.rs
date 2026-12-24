@@ -9,7 +9,7 @@ use super::NoArgs;
 use crate::ctx::Ctx;
 use crate::envelope::{parse_args, Request};
 use crate::export_file::{discard, not_taken, publish, stage};
-use crate::flush::{flush_locked, log_flush, Flush};
+use crate::flush::{flush_locked, log_flush, Flush, Pace};
 use crate::state::RealmState;
 use crate::timefmt::stamp;
 use nbm_journal::{export_journal, JournalError};
@@ -59,6 +59,13 @@ fn flush_fields(out: &Result<Flush, NbmError>) -> Fields {
                     .into(),
             ),
         ),
+        Ok(Flush::SpaceLow) => (
+            "not_ready",
+            Some(format!(
+                "Free space for the journal is under {} bytes; its staged events wait in the store until there is room.",
+                crate::space::FLUSH_STOP_BYTES
+            )),
+        ),
         Err(e) => ("failed", Some(e.message.clone())),
     };
     let mut m = Fields::new();
@@ -79,7 +86,7 @@ async fn flush_all(ctx: &Ctx) -> BTreeMap<RealmId, Fields> {
             Ok(Flush::NotReady(RealmState::JournalTooNew))
         } else {
             let _realm = ctx.locks.lock(&id).await;
-            flush_locked(ctx, id).await
+            flush_locked(ctx, id, Pace::AtOnce).await
         };
         outcomes.insert(id, flush_fields(&out));
         log_flush(id, out);

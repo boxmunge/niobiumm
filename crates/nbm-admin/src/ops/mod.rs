@@ -5,7 +5,7 @@ mod asset;
 mod audit_export;
 pub(crate) mod commit_op;
 mod export_snapshot;
-mod families;
+pub(crate) mod families;
 pub(crate) mod finalise;
 pub(crate) mod health;
 mod invite;

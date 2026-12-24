@@ -50,6 +50,25 @@ fn list_members_sorted_with_counts() {
     assert_eq!(rows[0].display_name, "Bob");
 }
 
+/// A stored id is read bounded: an overlong one is refused as tampered, named by its first
+/// characters only.
+#[test]
+fn list_members_reads_ids_bounded() {
+    let long = "0".repeat(100_000);
+    let sql = member_sql(A, "Ann", false, 0, 1)
+        + &format!(
+            "INSERT INTO users VALUES ('{long}', x'ffffffffffffffffffffffffffffffff', 'Long', 'active', 0, 2, 2);\n\
+             INSERT INTO user_roles VALUES ('{long}', 'staff');"
+        );
+    let (_d, store) = seeded(&sql);
+    let refused = store.read_tx(list_members);
+    assert!(
+        matches!(&refused, Err(StoreError::Tampered(m)) if m.len() < 200),
+        "{refused:?}"
+    );
+    assert_eq!(store.read_tx(listing_role_rows).unwrap(), 1);
+}
+
 #[test]
 fn last_sign_in_is_latest_credential_use_or_null() {
     let sql = [

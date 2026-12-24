@@ -11,10 +11,10 @@ use crate::error::StoreError;
 pub use crate::member_pages::InviteView;
 use crate::member_pages::{member_by_id, pending_invite};
 use crate::members::{
-    clear_user_access, credential_ids, delete_credentials, end_session, insert_invite, live_gids,
-    live_sids, other_active_admins, other_signable_admins, pending_invite_ids_created_by,
-    pending_invite_ids_for, revoke_family, set_state, sql, tampered, user_facts, void_invite,
-    MemberRow, NewInvite, UserFacts, UserState,
+    clear_user_access, credential_ids, delete_credentials, insert_invite, live_gids, live_sids,
+    other_active_admins, other_signable_admins, pending_invite_ids_created_by,
+    pending_invite_ids_for, set_state, sql, tampered, user_facts, void_invite, MemberRow,
+    NewInvite, UserFacts, UserState,
 };
 use nbm_types::{InviteId, RoleName, Ulid, UserId};
 use rusqlite::{params, Transaction};
@@ -93,7 +93,8 @@ pub fn may_reinvite(tx: &Transaction, user: &UserId) -> Guarded<UserFacts> {
 }
 
 /// The holdings of one member: sessions, token families, and the invites bound to them or
-/// created by them from the admin page, by public id.
+/// created by them from the admin page, by public id. A read for inspection; changes end
+/// holdings set-wise ([`end_holdings`]) and never collect their ids.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct HoldingIds {
     pub sids: Vec<Ulid>,
@@ -116,28 +117,112 @@ impl HoldingIds {
         })
     }
 
-    /// Ends these sessions and revokes these families with `reason`, then voids these
-    /// invites (and drops their ceremonies). Each is a no-op for one already ended.
-    ///
-    /// # Errors
-    /// `Sqlite` on failure.
-    pub fn end(&self, tx: &Transaction, reason: &str, now: i64) -> Result<(), StoreError> {
-        for sid in &self.sids {
-            end_session(tx, &sid.to_string(), reason, now)?;
-        }
-        for gid in &self.gids {
-            revoke_family(tx, &gid.to_string(), reason, now)?;
-        }
-        for id in &self.invites {
-            void_invite(tx, id, now)?;
-        }
-        Ok(())
-    }
-
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.sids.is_empty() && self.gids.is_empty() && self.invites.is_empty()
     }
+}
+
+/// How many holdings of each kind a change ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HoldingCounts {
+    pub sessions: u64,
+    pub families: u64,
+    pub invites: u64,
+}
+
+impl HoldingCounts {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Which of a member's holdings [`end_holdings`] ends.
+#[derive(Debug, Clone, Copy)]
+pub enum HoldingScope<'a> {
+    /// Every live holding.
+    All,
+    /// The sessions and families whose passkey is gone (or unrecorded), and every bound or
+    /// page-created invite but `keep`.
+    Orphaned { keep: &'a InviteId },
+}
+
+/// Ends `user`'s holdings in `scope` with `reason`, set-wise: each kind is one statement over
+/// the member's rows, so the cost in memory never depends on how much they hold. Ending a
+/// session also drops its gate sessions and codes; voiding an invite drops its ceremonies.
+/// Returns how many of each were ended.
+///
+/// # Errors
+/// `Sqlite` on failure.
+pub fn end_holdings(
+    tx: &Transaction,
+    user: &UserId,
+    scope: HoldingScope<'_>,
+    reason: &str,
+    now: i64,
+) -> Result<HoldingCounts, StoreError> {
+    let (orphaned, keep) = match scope {
+        HoldingScope::All => (false, None),
+        HoldingScope::Orphaned { keep } => (true, Some(keep.to_string())),
+    };
+    let gone = |t: &str| {
+        if orphaned {
+            format!(
+                " AND NOT EXISTS (SELECT 1 FROM credentials c WHERE c.id = {t}.credential_id \
+                 AND c.user_id = {t}.user_id)"
+            )
+        } else {
+            String::new()
+        }
+    };
+    let sessions = format!(
+        "sessions.user_id = ?1 AND sessions.ended_at IS NULL{}",
+        gone("sessions")
+    );
+    let families = format!(
+        "families.user_id = ?1 AND families.revoked_at IS NULL{}",
+        gone("families")
+    );
+    // ?2 is the invite to keep, NULL for none.
+    let invites = "(invites.for_user_id = ?1 OR (invites.client_id IS NULL \
+         AND invites.created_by = 'admin_page:' || ?1)) \
+         AND invites.consumed_at IS NULL AND invites.voided_at IS NULL \
+         AND (?2 IS NULL OR invites.invite_id != ?2)";
+    let id = user.to_string();
+    let run = |q: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u64, StoreError> {
+        let n = tx.execute(q, p).map_err(|e| sql(tx, e))?;
+        u64::try_from(n).map_err(|_| tampered("members", &id, "a count is negative"))
+    };
+    for table in ["gate_sessions", "codes"] {
+        run(
+            &format!(
+                "DELETE FROM {table} WHERE session_hash IN \
+                 (SELECT session_hash FROM sessions WHERE {sessions})"
+            ),
+            &[&id],
+        )?;
+    }
+    run(
+        &format!(
+            "DELETE FROM ceremonies WHERE invite_id IN (SELECT invite_id FROM invites WHERE {invites})"
+        ),
+        &[&id, &keep],
+    )?;
+    Ok(HoldingCounts {
+        sessions: run(
+            &format!("UPDATE sessions SET ended_at = ?2, end_reason = ?3 WHERE {sessions}"),
+            &[&id, &now, &reason],
+        )?,
+        families: run(
+            &format!("UPDATE families SET revoked_at = ?2, revoke_reason = ?3 WHERE {families}"),
+            &[&id, &now, &reason],
+        )?,
+        invites: run(
+            &format!("UPDATE invites SET voided_at = ?3 WHERE {invites}"),
+            &[&id, &keep, &now],
+        )?,
+    })
 }
 
 /// Ends every live holding of `user` with `reason` and returns what ended.
@@ -146,10 +231,8 @@ fn end_live(
     user: &UserId,
     reason: &str,
     now: i64,
-) -> Result<HoldingIds, StoreError> {
-    let held = HoldingIds::live(tx, user)?;
-    held.end(tx, reason, now)?;
-    Ok(held)
+) -> Result<HoldingCounts, StoreError> {
+    end_holdings(tx, user, HoldingScope::All, reason, now)
 }
 
 /// What a disable did: whether the state flipped (callers record `user.disabled` only
@@ -157,7 +240,7 @@ fn end_live(
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Disabled {
     pub changed: bool,
-    pub ended: HoldingIds,
+    pub ended: HoldingCounts,
 }
 
 /// Disables `user`, clears their ceremonies, codes and gate sessions, and ends everything
@@ -199,7 +282,7 @@ pub fn enable(tx: &Transaction, user: &UserId, now: i64) -> Guarded<bool> {
 /// What a reinvite ended and how many passkeys it removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reinvited {
-    pub ended: HoldingIds,
+    pub ended: HoldingCounts,
     pub passkeys_removed: u64,
 }
 

@@ -121,7 +121,7 @@ async fn front_disable_while_a_disable_intent_is_open() {
     let user = UserId::parse(U).unwrap();
     let d = front_writes(&copy, &id, |tx| member_admin::disable(tx, &user, FRONT_NOW)).unwrap();
     assert!(d.changed);
-    assert_eq!(d.ended.sids.len(), 2);
+    assert_eq!(d.ended.sessions, 2);
 
     let r = restart(copy).await;
     assert_eq!(

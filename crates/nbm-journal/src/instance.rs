@@ -111,13 +111,19 @@ impl InstanceJournal {
         })
     }
 
-    /// Opens, locks and verifies an existing instance journal and rebuilds the realm set.
+    /// Opens, locks and verifies an existing instance journal, syncs it, and rebuilds the
+    /// realm set. The last line may be one an earlier process wrote but could not sync, so
+    /// the file is synced before anything acts on it; when that fails the handle is
+    /// poisoned ([`InstanceJournal::is_poisoned`]): creations and tombstones it may hold are
+    /// not settled, and no append is made, until a later open syncs it.
     ///
     /// # Errors
     /// `Torn` if it ends in a partial line (see [`InstanceJournal::recover_torn_tail`]),
     /// `Corrupt` / `BadRecord` if the chain or the realm history is invalid, `Io`, `Locked`.
     pub fn open(path: &Path) -> Result<Self, JournalError> {
-        let file = JournalFile::open_kind(path, Kind::Instance)?;
+        let mut file = JournalFile::open_kind(path, Kind::Instance)?;
+        // A failure is kept as the poison flag; the caller reports it.
+        let _ = file.sync_or_poison();
         if let Some(offset) = file.torn_tail() {
             return Err(JournalError::Torn {
                 path: path.to_path_buf(),

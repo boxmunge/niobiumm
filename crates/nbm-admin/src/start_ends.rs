@@ -1,10 +1,9 @@
 //! The file `run/niobiumm/admin/ends`: how many starts of admin ended, without a stop, during
 //! a realm's start-up work before it finished, counted per realm.
 //!
-//! Each line is `<realm_id> <n>` (starts that ended during any of that realm's steps since its
-//! start-up work last finished). A realm's line goes when its start-up work finishes (its
-//! flush, the last step) or when it is set aside; the file goes when the whole start-up work
-//! is done. With nothing counted there is no file. An end outside any realm's step is not
+//! Each line is `<realm_id> <n>` (starts that ended during any of that realm's steps since the
+//! whole start-up work last finished). A realm's line goes when it is set aside; the file goes
+//! when the whole start-up work is done. With nothing counted there is no file. An end outside any realm's step is not
 //! counted: no store is open there, so `front` can't cause it and setting realms aside can't
 //! cure it; the control plane's own restart bound stops such a loop. A line `outside <n>` an
 //! earlier build wrote is ignored.
@@ -100,13 +99,13 @@ pub(crate) fn count_end(
             if aside.contains_key(&id) {
                 return false;
             }
-            let count = ends
-                .realms
-                .get(&id)
-                .copied()
-                .unwrap_or(0)
-                .max(n)
-                .saturating_add(1);
+            let had = ends.realms.get(&id).copied().unwrap_or(0);
+            if had == n.saturating_add(1) {
+                // A start counted this end and ended before it emptied the note.
+                eprintln!("admin: the end the start-up note names during the {step} of {id} is already counted");
+                return false;
+            }
+            let count = had.max(n).saturating_add(1);
             if count >= LIMIT {
                 eprintln!("admin: {count} start-ups ended during the start-up work of {id}, the last during its {step} (an end includes admin being killed, by the box running out of memory too); that realm is set aside until realm.retry_start_up, restore.finalise or realm.tombstone. {}", crate::set_aside::KILLED);
                 ends.realms.remove(&id);
@@ -143,5 +142,32 @@ mod tests {
         };
         assert_eq!(parse(&text), want);
         assert_eq!(parse(""), Ends::default());
+    }
+
+    #[test]
+    fn an_end_already_in_the_file_is_not_counted_again() {
+        let a = RealmId::parse("rlm_01jf0000000000000000000001").unwrap();
+        let note = |n| {
+            Some(Note::Doing(Doing {
+                step: "migration".into(),
+                id: a,
+                ends: n,
+            }))
+        };
+        let mut aside = crate::set_aside::Aside::new();
+        // The note's end was counted into the file; the note was not emptied after it.
+        let mut ends = Ends {
+            realms: BTreeMap::from([(a, 1)]),
+        };
+        assert!(!count_end(note(0), &mut ends, &mut aside));
+        assert_eq!(ends.realms.get(&a), Some(&1));
+        assert!(aside.is_empty());
+        // A second end, noted with the count of one, sets the realm aside.
+        assert!(count_end(note(1), &mut ends, &mut aside));
+        assert!(aside.contains_key(&a));
+        // A first end, nothing in the file yet, counts one.
+        let (mut ends, mut aside) = (Ends::default(), crate::set_aside::Aside::new());
+        assert!(count_end(note(0), &mut ends, &mut aside));
+        assert_eq!(ends.realms.get(&a), Some(&1));
     }
 }

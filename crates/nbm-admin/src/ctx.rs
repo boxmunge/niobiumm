@@ -206,7 +206,15 @@ impl RealmTable {
             InstanceJournal::create(&path)
         };
         let table = match opened {
-            Ok(j) => Table::Open(Box::new(j)),
+            Ok(j) => {
+                if j.is_poisoned() {
+                    eprintln!(
+                        "admin: {} could not be synced, so a creation or tombstone its last line may hold is not settled, and no realm is created or tombstoned, until a start syncs it",
+                        path.display()
+                    );
+                }
+                Table::Open(Box::new(j))
+            }
             Err(JournalError::TooNew { .. }) => {
                 let reg = nbm_store::read_registry(&paths.config_dir())?;
                 Table::TooNew(

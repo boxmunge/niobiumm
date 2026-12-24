@@ -75,12 +75,14 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         return Err(e);
     }
     fault_point!("tombstone.intent");
+    // Unsettled before the append: it is refused without writing, so the line is not there.
+    let settled = !ctx.realms.instance_unsettled();
     let appended = ctx
         .realms
         .append_tombstoned(now, &Actor::Socket(&who.actor), &id);
     let instance_head = match appended {
         Ok(h) => h,
-        Err(e) if ctx.realms.instance_unsettled() => {
+        Err(e) if settled && ctx.realms.instance_unsettled() => {
             // The line may be in the file although its sync failed: whether the realm is
             // tombstoned is decided by the next start, which reads the file again and finishes
             // or undoes the tombstone from its intent. The intent (and any record set aside)

@@ -8,6 +8,8 @@ use nbm_journal::{JournalFile, RealmEntry};
 use nbm_store::{read_config, PendingRealm, RealmConfig, Registry, RegistryState};
 use nbm_types::{ErrorCode, Host, NbmError, RealmId, RealmSlug};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
 
 /// The registry for the known realms: configured realms take the state
 /// [`crate::state::registry_state`] derives, the others their pending state. A realm in
@@ -234,44 +236,108 @@ pub(crate) fn refresh(
     write(paths, &want).map(|()| true)
 }
 
+/// Why the registry `front` reads may still give a realm held aside `ready`, per
+/// configuration directory: set by every rebuild (ops, the tick, start-up), cleared by one
+/// that succeeds or whose fallback marking does.
+static STALE: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+
+fn stale_map() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, String>> {
+    STALE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Why a realm held aside may still read ready to front, while so (`health`).
+pub(crate) fn stale(paths: &Paths) -> Option<String> {
+    stale_map().get(&paths.config_dir()).cloned()
+}
+
+fn record(paths: &Paths, why: Option<String>) -> Option<String> {
+    let mut m = stale_map();
+    match &why {
+        Some(w) => m.insert(paths.config_dir(), w.clone()),
+        None => m.remove(&paths.config_dir()),
+    };
+    why
+}
+
 /// Rebuilds the registry after an op that already happened: a failure is logged, never
-/// returned, because the op stands (spec §2.2 keeps the old registry). Returns why a realm
-/// held aside may still read ready to front, when it may ([`mark_aside_after`]).
+/// returned, because the op stands (spec §2.2 keeps the old registry). Returns (and keeps for
+/// `health`, [`stale`]) why a realm held aside may still read ready to front, when it may
+/// ([`mark_aside_after`]).
 pub(crate) fn rebuild_logged(
     paths: &Paths,
     realms: &BTreeMap<RealmId, RealmEntry>,
     aside: &Aside,
 ) -> Option<String> {
-    match rebuild(paths, realms, aside) {
+    let why = match rebuild(paths, realms, aside) {
         Ok(()) => None,
         Err(e) => {
             eprintln!("admin: registry not rebuilt, the previous one is kept: {e}");
             mark_aside_after(paths, aside, &e)
         }
+    };
+    record(paths, why)
+}
+
+/// The tick's [`refresh`], keeping why a realm held aside may still read ready ([`stale`]).
+/// Returns whether the registry was rewritten.
+pub(crate) fn refresh_logged(
+    paths: &Paths,
+    realms: &BTreeMap<RealmId, RealmEntry>,
+    aside: &Aside,
+) -> bool {
+    match refresh(paths, realms, aside) {
+        Ok(changed) => {
+            record(paths, None);
+            changed
+        }
+        Err(e) => {
+            eprintln!("admin: tick: the registry was not rebuilt, the previous one is kept: {e}");
+            record(paths, mark_aside_after(paths, aside, &e));
+            false
+        }
     }
 }
 
-/// After a rebuild failed with `failed`: marks the realms held aside `awaiting_finalise` in
-/// the registry as it is, so front serves none of them. Returns why one may still read
-/// ready, when that also failed.
+/// After a rebuild failed with `failed`: in the registry as it is, marks the realms held
+/// aside `awaiting_finalise`, so front serves none of them, and gives a configured realm
+/// marked so earlier but no longer held aside its derived state again. Returns why a realm
+/// held aside may still read ready, when that also failed.
 pub(crate) fn mark_aside_after(paths: &Paths, aside: &Aside, failed: &NbmError) -> Option<String> {
-    if aside.is_empty() {
-        return None;
-    }
     let dir = paths.config_dir();
     let marked = if dir.join("registry.json").symlink_metadata().is_err() {
-        Ok(())
+        Ok(false)
     } else {
         nbm_store::read_registry(&dir).and_then(|mut reg| {
+            let before = reg.clone();
             for id in aside.keys() {
                 reg.set_state(id, RegistryState::AwaitingFinalise);
             }
-            write(paths, &reg)
+            let released: Vec<RealmId> = reg
+                .slugs
+                .values()
+                .filter(|e| {
+                    e.state == RegistryState::AwaitingFinalise
+                        && !aside.contains_key(&e.realm_id)
+                        && read_config(&paths.config(&e.realm_id), &e.realm_id).is_ok()
+                })
+                .map(|e| e.realm_id)
+                .collect();
+            for id in &released {
+                reg.set_state(id, crate::state::registry_state(paths, id));
+            }
+            if reg == before {
+                return Ok(false);
+            }
+            write(paths, &reg).map(|()| true)
         })
     };
     match marked {
-        Ok(()) => {
-            eprintln!("admin: the realms held aside are marked awaiting_finalise in the previous registry");
+        Ok(changed) => {
+            if changed {
+                eprintln!("admin: the previous registry now marks the realms held aside awaiting_finalise, and only those");
+            }
             None
         }
         Err(m) => {

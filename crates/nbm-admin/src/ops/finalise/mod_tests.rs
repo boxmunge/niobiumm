@@ -81,3 +81,50 @@ fn a_cut_lists_a_bounded_number_of_seqs() {
         .iter()
         .all(|(_, s, _)| s["rejected"].as_array().unwrap().len() <= seal::REJECTED_PER_LINE));
 }
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn a_put_back_check_while_admin_has_the_store_open_is_refused_for_a_retry() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = Paths::new(std::fs::canonicalize(d.path()).unwrap());
+    let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+    std::fs::create_dir_all(paths.stores_dir()).unwrap();
+    let store = paths.store(&id);
+    nbm_store::create_store(&store, &id, [7; 32]).unwrap();
+    let st = FinaliseState {
+        mode: Mode::Complete,
+        start: None,
+        restore_epoch: 1,
+        store_generation: String::new(),
+        generation: String::new(),
+        anchor: None,
+        requester: Requester::system(),
+        until: None,
+        counts: None,
+        sessions_ended: None,
+        keys_retired: None,
+        rejected: Vec::new(),
+        revision: None,
+        configuration: None,
+    };
+    let rec = IntentRecord {
+        op: "restore.finalise".into(),
+        args_redacted: Value::Null,
+        target_config: None,
+        head_before: Head {
+            seq: 0,
+            hash: [0; 32],
+        },
+        lines: Vec::new(),
+        staging_ids: Vec::new(),
+        step: "checked".into(),
+        kids: Vec::new(),
+        rows: Some(to_value(&st).unwrap()),
+    };
+    // Unheld, the row is read: a store made with another generation was put back again.
+    assert!(put_back_again(&paths, &id, &rec).unwrap());
+    let open = nbm_store::open_store(&store, &id, nbm_store::OpenMode::Front).unwrap();
+    let refused = put_back_again(&paths, &id, &rec).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::RealmNotReady);
+    drop(open);
+}

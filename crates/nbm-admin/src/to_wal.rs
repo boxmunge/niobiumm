@@ -156,27 +156,33 @@ pub fn ensure_wal(
 
 /// Whether the store's header, read through admin's own descriptor, says WAL mode. A file
 /// too short to hold the header is not in WAL mode; a missing store is reported as missing.
+/// Closing that descriptor drops every lock this process holds on the file, so it is read
+/// only while no connection on the store is open here (`nbm_store::read_outside_sqlite`).
 fn header_says_wal(
     stores: &SharedDir,
     name: &CStr,
     store: &Path,
     store_err: &dyn Fn(StoreError) -> NbmError,
 ) -> Result<bool, NbmError> {
-    let f = stores
-        .open_entry(name)
-        .map_err(|e| io_fail("cannot read", store, &e))?
+    let read = nbm_store::read_outside_sqlite(store, || {
+        let Some(f) = stores.open_entry(name)? else {
+            return Ok(None);
+        };
+        let mut header = [0u8; 20];
+        match f.read_exact_at(&mut header, 0) {
+            Ok(()) => Ok(Some(header.get(18..20) == Some(&[2u8, 2][..]))),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(Some(false)),
+            Err(e) => Err(e),
+        }
+    })
+    .map_err(store_err)?;
+    read.map_err(|e| io_fail("cannot read", store, &e))?
         .ok_or_else(|| {
             store_err(StoreError::Io {
                 path: store.to_path_buf(),
                 source: std::io::ErrorKind::NotFound.into(),
             })
-        })?;
-    let mut header = [0u8; 20];
-    match f.read_exact_at(&mut header, 0) {
-        Ok(()) => Ok(header.get(18..20) == Some(&[2u8, 2][..])),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(e) => Err(io_fail("cannot read", store, &e)),
-    }
+        })
 }
 
 /// A store not in WAL mode has no SQLite file beside it that was written for it.
@@ -232,7 +238,7 @@ fn convert(
         .map_err(|e| io_fail("cannot read", &paths.stores_dir(), &e))?;
     prepare_copy(&f, &copy, gid)?;
     crate::fault_point!("to_wal.before_rename");
-    if entry_meta(stores, &store_name, &store)?.map(|m| FileId::of(&m)) != Some(source) {
+    if entry_id(stores, &store_name, &store)? != Some(source) {
         return Err(NbmError::new(
             ErrorCode::Conflict,
             None,
@@ -247,7 +253,7 @@ fn convert(
     work.dir
         .rename_to(&store_name, stores, &store_name)
         .map_err(|e| io_fail("cannot move the converted copy over", &store, &e))?;
-    let landed = entry_meta(stores, &store_name, &store)?.map(|m| (m.dev(), m.ino()));
+    let landed = entry_id(stores, &store_name, &store)?.map(|m| m.dev_ino());
     if landed != Some(mine) {
         return Err(NbmError::new(
             ErrorCode::Conflict,
@@ -263,14 +269,13 @@ fn convert(
     Ok(true)
 }
 
-/// The metadata of the entry `name`, opened without following it; `None` when absent.
-pub(crate) fn entry_meta(
+/// The identity of the entry `name`, never followed and never opened; `None` when absent.
+pub(crate) fn entry_id(
     dir: &SharedDir,
     name: &CStr,
     path: &Path,
-) -> Result<Option<std::fs::Metadata>, NbmError> {
-    dir.open_entry(name)
-        .and_then(|f| f.map(|f| f.metadata()).transpose())
+) -> Result<Option<FileId>, NbmError> {
+    dir.entry_id(name)
         .map_err(|e| io_fail("cannot read", path, &e))
 }
 

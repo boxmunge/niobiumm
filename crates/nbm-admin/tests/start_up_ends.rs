@@ -1,5 +1,5 @@
 //! Ends of admin during its start-up work are counted per realm, whichever of the realm's
-//! steps and whatever ended in between, until that realm's start-up work finishes; ends
+//! steps and whatever ended in between, until the whole start-up work finishes; ends
 //! outside any realm's step charge no realm. Admin's run directory files are taken only as
 //! admin's own regular files.
 #![allow(
@@ -91,18 +91,24 @@ async fn ends_alternating_between_realms_set_each_aside() {
 }
 
 #[tokio::test]
-async fn a_count_ends_when_the_realm_start_up_work_finishes() {
+async fn a_count_ends_only_when_the_whole_start_up_work_finishes() {
     let env = two_realms().await;
     set_note(&env, &format!("doing migration {SHOP} 0\n"));
-    // Held in blog's flush: shop's flush has finished, so shop's count is gone.
+    // Held in blog's flush: shop's own steps have all finished, and its count stays.
     let flush = hold(&env, &format!("flush-{BLOG}"));
     let rt = start_killable(&env);
     wait_note(&env, &format!("doing flush {BLOG} 0\n")).await;
-    assert!(!std::fs::read_to_string(ends_file(&env))
-        .unwrap_or_default()
-        .contains(SHOP));
+    assert!(std::fs::read_to_string(ends_file(&env))
+        .unwrap()
+        .contains(&format!("{SHOP} 1")));
     kill(rt).await;
     std::fs::remove_file(&flush).unwrap();
+    // This start finishes the whole work, which clears every count.
+    let (admin, rt) = env.start_killable_admin().await;
+    wait_started(&admin.ctx).await;
+    assert!(!ends_file(&env).exists(), "the whole work finished");
+    drop(admin);
+    kill(rt).await;
     end_at(
         &env,
         &format!("migration-{SHOP}"),
@@ -113,7 +119,26 @@ async fn a_count_ends_when_the_realm_start_up_work_finishes() {
     wait_started(&admin.ctx).await;
     assert_eq!(state_of(&admin, "shop").await, "ready");
     assert_eq!(state_of(&admin, "blog").await, "ready");
-    assert!(!ends_file(&env).exists(), "the whole work finished");
+}
+
+#[tokio::test]
+async fn ends_in_a_later_realm_flush_do_not_reset_an_earlier_realm_count() {
+    let env = two_realms().await;
+    let m_shop = format!("migration-{SHOP}");
+    end_at(&env, &m_shop, &format!("doing migration {SHOP} 0\n")).await;
+    // shop's steps all run in this start, which then ends in blog's flush.
+    end_at(
+        &env,
+        &format!("flush-{BLOG}"),
+        &format!("doing flush {BLOG} 0\n"),
+    )
+    .await;
+    // shop's count is still one, so this second end in its steps sets it aside.
+    end_at(&env, &m_shop, &format!("doing migration {SHOP} 1\n")).await;
+    let admin = env.start_admin(LONG).await;
+    wait_started(&admin.ctx).await;
+    assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
+    assert_eq!(state_of(&admin, "blog").await, "ready");
 }
 
 #[tokio::test]
@@ -166,6 +191,28 @@ async fn a_realm_set_aside_is_marked_for_front_when_the_registry_cannot_be_rebui
     wait_started(&admin.ctx).await;
     assert_eq!(state_of(&admin, "shop").await, "start_up_failed");
     assert_eq!(registry_state(&env, SHOP), "awaiting_finalise");
+}
+
+#[tokio::test]
+async fn a_released_realm_is_unmarked_for_front_when_the_registry_cannot_be_rebuilt() {
+    let env = two_realms().await;
+    first_start(&env).await;
+    std::fs::remove_file(env.lib(&format!("config/{BLOG}.json"))).unwrap();
+    std::fs::remove_file(env.journal_path(BLOG)).unwrap();
+    set_note(&env, &format!("doing flush {SHOP} 1\n"));
+    let (admin, rt) = env.start_killable_admin().await;
+    wait_started(&admin.ctx).await;
+    assert_eq!(registry_state(&env, SHOP), "awaiting_finalise");
+    let r = admin.call("realm.retry_start_up", json!({})).await;
+    assert_eq!(r["result"]["retried"], json!([SHOP]), "{r}");
+    drop(admin);
+    kill(rt).await;
+    // Released at this start: the registry still can't be derived, and front is given shop
+    // back in the registry as it is.
+    let admin = env.start_admin(LONG).await;
+    wait_started(&admin.ctx).await;
+    assert_eq!(state_of(&admin, "shop").await, "ready");
+    assert_eq!(registry_state(&env, SHOP), "ready");
 }
 
 #[tokio::test]

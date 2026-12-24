@@ -238,6 +238,21 @@ impl SharedDir {
         Ok(rfs::fstat(&self.fd)?.st_gid)
     }
 
+    /// The identity of the entry `name` (never followed), read with `fstatat`: nothing is
+    /// opened, so no descriptor of it is closed (closing one drops this process's locks on
+    /// the file). `None` when it isn't there.
+    ///
+    /// # Errors
+    /// When it can't be looked up.
+    pub fn entry_id(&self, name: &CStr) -> io::Result<Option<nbm_types::fsutil::FileId>> {
+        let st = match rfs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(e) => return Err(io::Error::from(e)),
+        };
+        nbm_store::to_wal::file_id(&st).map(Some)
+    }
+
     /// Whether an entry `name` is there, whatever it is (never followed).
     ///
     /// # Errors

@@ -33,10 +33,33 @@ impl FileId {
         }
     }
 
+    /// From the fields of a `stat` taken without opening the file.
+    #[must_use]
+    pub fn from_parts(
+        (dev, ino): (u64, u64),
+        len: u64,
+        mtime: (i64, i64),
+        ctime: (i64, i64),
+    ) -> Self {
+        Self {
+            dev,
+            ino,
+            len,
+            mtime,
+            ctime,
+        }
+    }
+
     /// The file's length in bytes.
     #[must_use]
     pub fn size(&self) -> u64 {
         self.len
+    }
+
+    /// The file's device and inode.
+    #[must_use]
+    pub fn dev_ino(&self) -> (u64, u64) {
+        (self.dev, self.ino)
     }
 }
 

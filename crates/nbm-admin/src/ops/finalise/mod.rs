@@ -283,11 +283,21 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
 /// Whether the store under an open finalise's record is a snapshot put back since: its
 /// main file's `meta` row carries neither G′ nor the generation check 2 recorded together
 /// with this finalise's restore epoch. A realm reads `awaiting_finalise` for the whole of
-/// its own finalise, so the state alone can't tell. A row that can't be read keeps the record.
+/// its own finalise, so the state alone can't tell. A row that can't be read keeps the record;
+/// one not read now because admin has a connection open on the store refuses the call for a
+/// retry, deciding nothing.
 fn put_back_again(p: &Paths, id: &RealmId, rec: &IntentRecord) -> Result<bool, NbmError> {
     let st = state_of(rec)?;
     let m = match nbm_store::cut_checkpoint::main_file_meta(&p.store(id), id) {
         Ok(m) => m,
+        Err(e) if nbm_store::is_busy(&e) => {
+            return Err(NbmError::new(
+                ErrorCode::RealmNotReady,
+                Some("/args/realm".into()),
+                format!("The store of realm {id} is being read by admin, so whether a snapshot was put back again can't be told now; nothing was changed."),
+                "Run restore.finalise again in a few seconds.",
+            ));
+        }
         Err(e) => {
             eprintln!("admin: restore.finalise of {id}: the store's meta row: {e}");
             return Ok(false);

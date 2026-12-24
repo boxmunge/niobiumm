@@ -124,7 +124,7 @@ fn capital(s: &str) -> String {
 }
 
 fn why(step: &str) -> String {
-    format!("two starts of admin ended during this realm's start-up work before it finished, the last during its {step}")
+    format!("two starts of admin ended during this realm's start-up work before admin's whole start-up work finished, the last during its {step}")
 }
 
 /// The warning code of a realm set aside at start-up, in a realm's list or the instance's.
@@ -137,7 +137,7 @@ const WARNING: &str = "realm_start_up_failed";
 pub(crate) fn warning(step: &str, retry: bool, stale: Option<&str>) -> serde_json::Value {
     let way = if retry { RELEASED } else { RETRY };
     let stale = stale.map_or_else(String::new, |why| {
-        format!(" Front still serves this realm: the registry could not be rewritten to show it under maintenance, which admin retries at every tick. The last failure: {}", nbm_types::logtext::one_line(why, 400))
+        format!(" Front still serves this realm: the registry could not be rewritten to show it under maintenance, which admin retries at every tick, and at every retry of its start-up work while that is retried. The last failure: {}", nbm_types::logtext::one_line(why, 400))
     });
     serde_json::json!({
         "code": WARNING,

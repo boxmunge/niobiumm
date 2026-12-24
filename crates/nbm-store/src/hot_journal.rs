@@ -193,8 +193,13 @@ fn remove_empty_dir(j: &Path) -> Result<(), StoreError> {
 }
 
 /// Whether the main file's header says WAL mode (bytes 18 and 19 are both 2). A file too
-/// short to hold them is not in WAL mode.
+/// short to hold them is not in WAL mode. Read only while no connection on it is open in this
+/// process (`open_conns`).
 fn header_says_wal(path: &Path) -> Result<bool, StoreError> {
+    crate::open_conns::read_outside_sqlite(path, || read_header(path))?
+}
+
+fn read_header(path: &Path) -> Result<bool, StoreError> {
     use rustix::fs::{Mode, OFlags};
     let io = |e: std::io::Error| StoreError::io(path, e);
     let fd = rustix::fs::open(
@@ -216,13 +221,15 @@ fn header_says_wal(path: &Path) -> Result<bool, StoreError> {
 /// for it (a put-back file keeps the old store's sidecars), and SQLite would read that `-wal`
 /// as part of it: refused, before any connection is opened.
 ///
-/// For `to_wal` only, on a put-back store under the realm lock: the header is read through a
-/// descriptor of admin's own, and closing any descriptor of a file drops every SQLite lock
-/// this process holds on it, so an ordinary open never does this (its connection decides
-/// from the main file's generation, read through SQLite, whether a `-wal` is the store's).
+/// For `to_wal` only: the header is read through a descriptor of admin's own, and closing any
+/// descriptor of a file drops every SQLite lock this process holds on it, so it is read only
+/// while no connection on the store is open in this process (`open_conns`). An ordinary open
+/// never does this (its connection decides from the main file's generation, read through
+/// SQLite, whether a `-wal` is the store's).
 ///
 /// # Errors
-/// `Tampered` naming the sidecar; `Io` when a file can't be read.
+/// `Tampered` naming the sidecar; `Io` when a file can't be read, or while a connection on
+/// the store stays open (read again).
 pub(crate) fn refuse_wal_beside_rollback(path: &Path) -> Result<(), StoreError> {
     for suffix in ["-wal", "-shm"] {
         let side = sidecar(path, suffix);
@@ -388,6 +395,32 @@ pub(crate) mod tests {
     fn rw(path: &Path) -> Connection {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         Connection::open_with_flags(path, flags).unwrap()
+    }
+
+    #[test]
+    fn the_header_is_read_only_while_no_connection_on_the_store_is_open() {
+        let (_d, path, _target) = setup();
+        std::fs::write(sidecar(&path, "-wal"), b"").unwrap();
+        let held = crate::open_conns::Held::new(&path);
+        let r = refuse_wal_beside_rollback(&path);
+        assert!(r.as_ref().is_err_and(crate::open_conns::is_busy), "{r:?}");
+        drop(held);
+        refuse_wal_beside_rollback(&path).unwrap();
+    }
+
+    #[test]
+    fn a_put_back_store_is_copied_only_while_no_connection_on_it_is_open() {
+        let (d, path, _target) = setup();
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let mut dest = std::fs::File::create(d.path().join("copy")).unwrap();
+        let held = crate::open_conns::Held::new(&path);
+        let r = crate::to_wal::copy_unless_wal(&path, &id, &mut dest);
+        assert!(r.as_ref().is_err_and(crate::open_conns::is_busy), "{r:?}");
+        drop(held);
+        // The store is in WAL mode: nothing to copy.
+        assert!(crate::to_wal::copy_unless_wal(&path, &id, &mut dest)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

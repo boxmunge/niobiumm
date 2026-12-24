@@ -272,6 +272,21 @@ jobs:
             exit 1
           fi
           sudo -n rm -rf "$root" "/tmp/mounts-run-$$"
+          # No ancestor of the run directory may be writable by others, even when sticky, and
+          # an existing run directory owned by another user is refused, not adopted.
+          sticky="/run/mounts-sticky-$$"
+          sudo -n mkdir -m 1777 "$sticky"
+          if sudo -n sh deploy/prepare-mounts.sh --run-dir "$sticky/admin"; then
+            echo "FAIL: prepare-mounts accepted an admin run directory below a sticky world-writable directory" >&2
+            exit 1
+          fi
+          sudo -n chmod 0755 "$sticky"
+          sudo -n install -d -o 65534 -g 65534 -m 0700 "$sticky/admin"
+          if sudo -n sh deploy/prepare-mounts.sh --run-dir "$sticky/admin"; then
+            echo "FAIL: prepare-mounts adopted an admin run directory owned by another user" >&2
+            exit 1
+          fi
+          sudo -n rm -rf "$sticky"
           sudo -n sh deploy/prepare-mounts.sh "$root" "$run"
           expect() {
             got=$(sudo stat -c '%a %u:%g' "$root/$2")

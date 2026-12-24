@@ -5,10 +5,11 @@
 #   <mount-root> must be absent or an empty root-owned directory.
 #   <admin-run-dir> is admin's run directory (contract §2.3): a directory below /run on the
 #   host's tmpfs, absent or empty, bound into admin at /run/niobiumm/admin (compose.yaml's
-#   NBM_ADMIN_RUN_DIR). Its contents outlive the admin container and go at a host reboot,
+#   NBM_ADMIN_RUN_DIR). Every directory above it must be root-owned and writable by no one
+#   else (sticky or not); one already there must be owned by root or 64103, and is made afresh. Its contents outlive the admin container and go at a host reboot,
 #   with the directory itself: admin can't start until it is made again.
 #   --run-dir makes only the admin run directory, and is safe to run again: one already
-#   there as 64103:64103 0700 is left as it is, contents included. Run it at boot before the
+#   there as 64103:64103 0700 is left as it is, contents included; any other must be empty. Run it at boot before the
 #   containers start, or use deploy/tmpfiles.d/niobiumm.conf, which does the same.
 set -eu
 
@@ -48,55 +49,63 @@ owned_by_root() {
     die "$1 is writable by group or others"
 }
 
-# ancestors_owned_by_root <path>: makes the parent if need be, then checks every directory up
-# to /, not only the parent: a user who could rename any of them could swap the tree below
-# between these checks and the writes that follow.
+# ancestors_owned_by_root <path> <sticky-ok>: makes the parent if need be, then checks every
+# directory up to /, not only the parent: a user who could rename any of them could swap the
+# tree below between these checks and the writes that follow.
 ancestors_owned_by_root() {
     parent=$(dirname "$1")
     [ -d "$parent" ] || mkdir -p "$parent"
     dir=$parent
     while :; do
-        owned_by_root "$dir" 1
+        owned_by_root "$dir" "$2"
         [ "$dir" = / ] && break
         dir=$(dirname "$dir")
     done
 }
 
-# make_run_dir: admin's run directory, on the host's tmpfs, outside the mount root.
+# make_run_dir: admin's run directory, on the host's tmpfs, outside the mount root. mkdir
+# fails if anything is there; it is root's 0700 until handed over, then checked still empty.
 make_run_dir() {
-    install -d -o 64103 -g 64103 -m 0700 "$run"
+    mkdir -m 0700 "$run" || die "cannot make $run"
+    chown 64103:64103 "$run"
+    chmod 0700 "$run"
+    [ -z "$(ls -A "$run")" ] || die "$run was not empty once made"
     [ "$(stat -f -c %T "$run")" = tmpfs ] || die "$run is not on a tmpfs"
     echo "created $run (64103:64103 0700)"
 }
 
-ancestors_owned_by_root "$run"
+# No ancestor of the run directory may be writable by others, sticky or not: a user who could
+# make entries beside it could make it first.
+ancestors_owned_by_root "$run" 0
 [ "$(stat -f -c %T "$(dirname "$run")")" = tmpfs ] \
     || die "$(dirname "$run") is not on a tmpfs: admin's run directory must be on the host's tmpfs"
 
-if [ -z "$root" ]; then
-    if [ -e "$run" ] || [ -L "$run" ]; then
-        [ ! -L "$run" ] && [ -d "$run" ] || die "$run is not a real directory"
-        if [ "$(stat -c '%u:%g %a' "$run")" = '64103:64103 700' ]; then
-            echo "kept $run (64103:64103 0700)"
-            exit 0
-        fi
-        [ -z "$(ls -A "$run")" ] || die "refusing non-empty admin run directory $run that is not 64103:64103 0700"
+# An existing run directory: kept as it is only as 64103:64103 0700 with --run-dir; otherwise
+# it must be owned by root or 64103 and empty, and is removed and made afresh.
+if [ -e "$run" ] || [ -L "$run" ]; then
+    [ ! -L "$run" ] && [ -d "$run" ] || die "$run is not a real directory"
+    if [ -z "$root" ] && [ "$(stat -c '%u:%g %a' "$run")" = '64103:64103 700' ]; then
+        echo "kept $run (64103:64103 0700)"
+        exit 0
     fi
+    case $(stat -c %u "$run") in
+        0 | 64103) ;;
+        *) die "refusing admin run directory $run, owned by neither root nor 64103" ;;
+    esac
+    rmdir "$run" 2>/dev/null || die "refusing non-empty admin run directory $run"
+fi
+if [ -z "$root" ]; then
     make_run_dir
     exit 0
 fi
 
-ancestors_owned_by_root "$root"
+ancestors_owned_by_root "$root" 1
 
 if [ -e "$root" ] || [ -L "$root" ]; then
     owned_by_root "$root" 0
     [ -z "$(ls -A "$root")" ] || die "refusing non-empty mount root $root"
 else
     mkdir -m 0755 "$root"
-fi
-if [ -e "$run" ] || [ -L "$run" ]; then
-    [ ! -L "$run" ] && [ -d "$run" ] || die "$run is not a real directory"
-    [ -z "$(ls -A "$run")" ] || die "refusing non-empty admin run directory $run"
 fi
 
 mk() { # owner group mode relative-path

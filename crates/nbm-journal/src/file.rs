@@ -334,6 +334,16 @@ impl JournalFile {
         self.poisoned
     }
 
+    /// Syncs everything the file holds, as read at open: a line an earlier process wrote but
+    /// could not sync may so far be in the page cache only. A failure leaves the handle as
+    /// after a failed append (poisoned), so nothing is decided from its lines in this process.
+    ///
+    /// # Errors
+    /// The sync's error.
+    pub(crate) fn sync_or_poison(&mut self) -> io::Result<()> {
+        sync_data(&self.file, &self.path).inspect_err(|_| self.poisoned = true)
+    }
+
     pub(crate) fn chain_state(&self) -> &ChainState {
         &self.v.state
     }

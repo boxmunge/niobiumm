@@ -245,6 +245,34 @@ async fn tombstone_whose_line_was_not_synced_is_settled_by_the_next_start() {
     assert_tombstoned(&b, &id).await;
 }
 
+/// The tombstone's line reached the instance journal but its sync failed, and the next start
+/// can't sync the file either: the line it reads may not be on disk, so the tombstone stays
+/// open (its intent kept) until a start syncs the file.
+#[tokio::test]
+async fn an_unsynced_tombstone_waits_for_a_start_that_syncs_the_instance_journal() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let instance = l.admin.ctx.paths.instance_journal();
+    std::env::set_var("NBM_TEST_FAIL_SYNC", &instance);
+    let r = l.admin.call("realm.tombstone", tombstone_args()).await;
+    std::env::remove_var("NBM_TEST_FAIL_SYNC");
+    assert_eq!(refused(&r).0, "internal");
+    let copy = Env::new();
+    copy_root(&l.env, &copy);
+    std::env::set_var("NBM_TEST_FAIL_SYNC", copy.lib("journal/instance.jsonl"));
+    let b = restart(copy).await;
+    std::env::remove_var("NBM_TEST_FAIL_SYNC");
+    assert_eq!(
+        b.admin.recovery,
+        vec![(id.clone(), "realm.tombstone".into(), "unresolved".into())]
+    );
+    assert!(b.env.lib(&format!("witness/{id}.intent")).exists());
+}
+
 /// The creation's line reached the instance journal but its sync failed: nothing is undone
 /// (a retry in this process leaves the intent too), and the next start, which reads the
 /// line, finishes the creation.

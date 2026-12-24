@@ -29,8 +29,9 @@ fn intent_gone(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
 /// `realm.tombstone`: the tombstone in the instance journal is the commit point.
 pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Result<Outcome, Fail> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
-    if !tombstoned && ctx.realms.instance_unsettled() {
-        // The tombstone's line may be in the file although this process never applied it.
+    if ctx.realms.instance_unsettled() {
+        // The tombstone's line may be in the file although this process never applied it, or
+        // read from it although it is not yet on disk (the file could not be synced at open).
         return Err(Fail::Retry(internal(
             format!("the instance journal could not sync its last line, which may tombstone {id}"),
             "Check the journal volume, then restart admin: start-up reads the instance journal again and finishes or undoes the tombstone.",
@@ -72,8 +73,9 @@ pub(super) async fn create(
     rec: IntentRecord,
     live: bool,
 ) -> Result<Outcome, Fail> {
-    if !live && ctx.realms.instance_unsettled() {
-        // The creation's line may be in the file although this process never applied it.
+    if ctx.realms.instance_unsettled() {
+        // The creation's line may be in the file although this process never applied it, or
+        // read from it although it is not yet on disk (the file could not be synced at open).
         return Err(Fail::Retry(internal(
             format!("the instance journal could not sync its last line, which may create {id}"),
             "Check the journal volume, then restart admin: start-up reads the instance journal again and finishes or undoes the creation.",

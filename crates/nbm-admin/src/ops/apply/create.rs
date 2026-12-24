@@ -218,6 +218,8 @@ pub async fn create(
     save_intent(&paths, &id, args, &plan.target, Vec::new(), "intent")
         .map_err(|e| at_step("create.intent", e))?;
     fault_point!("create.intent");
+    // Unsettled before the append: it is refused without writing, so the line is not there.
+    let settled = !ctx.realms.instance_unsettled();
     let pre_commit = async {
         let keys = make_keys(ctx, id, plan.target.realm.issuer.clone(), now)
             .await
@@ -240,7 +242,7 @@ pub async fn create(
             .map_err(|e| ("create.instance_journal", e))
     };
     if let Err((step, e)) = pre_commit.await {
-        if step == "create.instance_journal" && ctx.realms.instance_unsettled() {
+        if step == "create.instance_journal" && settled && ctx.realms.instance_unsettled() {
             return Err(unsynced(&id, &e));
         }
         if let Err(drop_err) = ctx

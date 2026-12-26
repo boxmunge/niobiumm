@@ -16,7 +16,7 @@ use crate::cookies::FormPurpose;
 use crate::http::state::AppState;
 use crate::mw::request_id::{ClientIp, RequestId};
 use crate::realm_ctx::RealmCtx;
-use crate::session::{cookie, SessionCtx};
+use crate::session::SessionCtx;
 use crate::stage::{granting_write_with, ClaimedActor, FrontEvent, Staged};
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
@@ -130,16 +130,13 @@ async fn finish(
 ) -> Response {
     let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
-    let pre = cookie::pre_value(&headers);
-    let pre = or_return!(api::guard(
-        state.mac(),
+    let bound = or_return!(signin::pre_bound(
+        &state,
         &realm,
         &headers,
         form,
-        pre,
         &req.form_token
     ));
-    let bound = cookie::hash(pre);
     let route = FINISH_ROUTE;
     let found = claimable(
         &state,

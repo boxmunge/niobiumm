@@ -11,6 +11,7 @@ use super::{
 };
 use crate::http::state::AppState;
 use crate::mw::request_id::ClientIp;
+use crate::oidc::enrolment;
 use crate::pages::msg::Msg;
 use crate::pages::{respond, Page, PageCtx};
 use crate::realm_ctx::RealmCtx;
@@ -80,8 +81,13 @@ async fn resume(
     ));
     let Some(s) = live else {
         return match session::held_by_inactive(&realm, &headers).await {
-            Ok(true) => denied(&realm, &ctx, &p),
-            Ok(false) => back(&realm, &ctx, &p),
+            Ok(true) => denied(&realm, &ctx, &p, ACCESS_DENIED),
+            // Signed out, a sign-up this browser never acted on is dropped, not returned to.
+            Ok(false) => match enrolment::stray(&state, &realm, &headers).await {
+                Ok(false) => back(&realm, &ctx, &p),
+                Ok(true) => clearing(&realm, see_other(&realm, &ctx, ROUTE, "account", None)),
+                Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
+            },
             Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
         };
     };
@@ -109,7 +115,7 @@ async fn resume(
     match issue::code(&realm, &s, &p, &s.amr, outcome).await {
         Ok(Ok(code)) => clearing(&realm, issue::success(&realm, &ctx, &p, &code)),
         Ok(Err(Lost::Ended)) => back(&realm, &ctx, &p),
-        Ok(Err(Lost::Disabled)) => denied(&realm, &ctx, &p),
+        Ok(Err(Lost::Disabled)) => denied(&realm, &ctx, &p, ACCESS_DENIED),
         Err(e) => unavailable(&realm, &ctx, ROUTE, &e),
     }
 }
@@ -119,18 +125,14 @@ fn back(realm: &RealmCtx, ctx: &PageCtx, p: &Pending) -> Response {
     see_other(realm, ctx, ROUTE, ceremony_page(p), None)
 }
 
-/// The user is disabled (contract §4.3 `access_denied`).
-fn denied(realm: &RealmCtx, ctx: &PageCtx, p: &Pending) -> Response {
-    let to = &p.redirect_uri;
-    let resp = error(
+/// `access_denied` with `description` to the client, dropping the transaction: the user is
+/// disabled (contract §4.3), or cancelled on the enrolment page.
+pub(crate) fn denied(realm: &RealmCtx, ctx: &PageCtx, p: &Pending, description: &str) -> Response {
+    let (to, state) = (&p.redirect_uri, p.state.as_deref());
+    clearing(
         realm,
-        ctx,
-        to,
-        "access_denied",
-        ACCESS_DENIED,
-        p.state.as_deref(),
-    );
-    clearing(realm, resp)
+        error(realm, ctx, to, "access_denied", description, state),
+    )
 }
 
 /// `resp` with the transaction cookie removed.
@@ -140,7 +142,7 @@ pub(crate) fn clearing(realm: &RealmCtx, mut resp: Response) -> Response {
     resp
 }
 
-fn internal(message: &str) -> NbmError {
+pub(crate) fn internal(message: &str) -> NbmError {
     NbmError::internal(message, "report this as a bug")
 }
 

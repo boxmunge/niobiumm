@@ -7,9 +7,10 @@
 // sent beside the page's own fields, naming the invite or enrolment. On the invite page the
 // name field and button appear only once a ceremony has started. With `onPress` (the
 // enrolment page, which any site can send a browser to) they show at once, the page carrying
-// the name, and the ceremony is started only when the person starts pressing or typing there
-// (pointerdown or keydown), never by the page itself, and is not kept fresh while idle; a
-// press that finds it still starting waits for it, so one press is enough.
+// the name, and the ceremony is started only when the person starts pressing the button, by
+// pointer (pointerdown) or keyboard (Enter or Space keydown), or submits the form; never by
+// the page itself, nor by touching, focusing or typing in the field, and it is not kept
+// fresh while idle. A press that finds it still starting waits for it: one press is enough.
 const register = async (ui, start, finish, onPress) => {
   if (!window.PublicKeyCredential) {
     ui.show(ui.say("msg.unsupported"));
@@ -31,8 +32,10 @@ const register = async (ui, start, finish, onPress) => {
       if (busy || done || ceremony.pending() || ceremony.live()) return;
       ceremony.begin();
     };
-    step.addEventListener("pointerdown", prepare);
-    step.addEventListener("keydown", prepare);
+    button.addEventListener("pointerdown", prepare);
+    button.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") prepare();
+    });
     step.hidden = false;
   } else {
     const first = await ceremony.begin();

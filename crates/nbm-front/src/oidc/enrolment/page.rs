@@ -8,8 +8,8 @@ use crate::ceremony::{CLIENT_JS, CORE_MSGS};
 use crate::cookies::{self, BoundCookie, FormPurpose, FormToken};
 use crate::http::state::AppState;
 use crate::oidc::authorize::params::registered;
-use crate::oidc::authorize::resume::{clearing, EXPIRED};
-use crate::oidc::authorize::{error, unavailable};
+use crate::oidc::authorize::resume::{clearing, denied, internal, EXPIRED};
+use crate::oidc::authorize::unavailable;
 use crate::pages::{respond, CeremonyView, ContinueAs, EnrolmentView, Page, PageCtx};
 use crate::realm_ctx::RealmCtx;
 use crate::session;
@@ -24,6 +24,7 @@ use nbm_types::NbmError;
 
 const ROUTE: &str = "/r/{realm}/enrolment";
 const CANCEL_ROUTE: &str = "/r/{realm}/enrolment/cancel";
+const EVENT: &str = "enrolment_page_unavailable";
 const CANCELLED: &str = "The user cancelled the sign-up.";
 
 /// The transaction with its enrolment, its redirect URI checked again against the current
@@ -77,17 +78,7 @@ async fn page(
         }
         Err(e) => return unavailable(&realm, &ctx, ROUTE, &e),
     };
-    let entry = match Entry::open(
-        &state,
-        &realm,
-        &headers,
-        ROUTE,
-        "enrolment_page_unavailable",
-        &ctx,
-    ) {
-        Ok(e) => e,
-        Err(r) => return r,
-    };
+    let entry = or_return!(Entry::open(&state, &realm, &headers, ROUTE, EVENT, &ctx));
     let member = or_return!(signed_in(&state, &realm, &headers).await, |e| unavailable(
         &realm, &ctx, ROUTE, &e
     ));
@@ -132,10 +123,6 @@ async fn signed_in(
     }))
 }
 
-fn internal(message: &str) -> NbmError {
-    NbmError::internal(message, "report this as a bug")
-}
-
 /// The transaction id a cancel form posts (`txn=`), urlencoded; `None` unless exactly one.
 fn posted_txn(body: &[u8]) -> Option<String> {
     let mut all = form_urlencoded::parse(body).filter(|(k, _)| k == "txn");
@@ -162,17 +149,7 @@ async fn cancel(
     if !cookies::origin_matches(&headers, &realm.host) || !same_txn {
         return respond(&Page::Error(StatusCode::FORBIDDEN), &ctx, &realm.logger);
     }
-    let p = &b.pending;
-    let state = p.state.as_deref();
-    let resp = error(
-        &realm,
-        &ctx,
-        &p.redirect_uri,
-        "access_denied",
-        CANCELLED,
-        state,
-    );
-    clearing(&realm, resp)
+    denied(&realm, &ctx, &b.pending, CANCELLED)
 }
 
 pub(super) fn routes() -> Router<AppState> {

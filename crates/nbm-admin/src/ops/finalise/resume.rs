@@ -59,16 +59,19 @@ pub(super) fn recorded(rec: &IntentRecord) -> Result<Args, NbmError> {
 }
 
 /// The next call on an open finalise intent: equal parsed arguments resume it, others are
-/// refused naming the recorded ones.
+/// refused naming the recorded ones. The one change allowed is adding `accept_journal_gap`,
+/// the answer to a resume's unflushed refusal: the intent then records it.
 pub(super) async fn resume_call(
     ctx: &Ctx,
     id: RealmId,
     slug: &str,
     args: &Args,
     who: Requester,
-    rec: IntentRecord,
+    mut rec: IntentRecord,
 ) -> Result<Value, NbmError> {
-    if !recorded(&rec)?.same_call(args) {
+    let mut want = recorded(&rec)?;
+    want.accept_journal_gap |= args.accept_journal_gap;
+    if !want.same_call(args) {
         let recorded = serde_json::to_string(&rec.args_redacted).map_err(|_| bad_intent("args"))?;
         return Err(refuse(
             ErrorCode::Conflict,
@@ -79,6 +82,7 @@ pub(super) async fn resume_call(
             "Run restore.finalise with those arguments to finish it first (its store is the one it reset), then call again with the new ones.",
         ));
     }
+    rec.args_redacted = to_value(&want)?;
     let rec = finished_by(rec, who)?;
     let (st, target) = finish(ctx, id, slug, rec).await.map_err(Fail::into_error)?;
     let now = ctx.clock.now();

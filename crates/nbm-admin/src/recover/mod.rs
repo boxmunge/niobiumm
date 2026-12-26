@@ -307,18 +307,20 @@ async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, 
     let (realms, too_new) = ctx.realms.all();
     let tombstoned = ctx.realms.tombstoned(&id);
     let (false, Some(tombstoned)) = (too_new, tombstoned) else {
-        let e = NbmError::new(
-            ErrorCode::RealmNotReady,
-            None,
-            "The instance journal was written by a newer version, so no intent can be finished.",
-            "Run the newer version of the identity service.",
-        );
+        let e = crate::ctx::too_new("no intent can be finished");
         return Some((op, Err(Fail::Retry(e))));
     };
     let live = realms.contains_key(&id);
     let done = match (op.as_str(), rec.lines.is_empty()) {
         // Never `roll_forward` (its rollback guard) or `discard` (its keep_only).
-        ("restore.finalise", _) if live => Err(Fail::Parked(finalise_waits())),
+        ("restore.finalise", _) if live => {
+            let (p, now) = (ctx.paths.clone(), ctx.clock.now());
+            match ctx.pool.run(move || crate::ops::finalise::end_if_rolled_back(&p, &id, now)).await {
+                Ok(true) => Ok(Outcome::Discarded),
+                Ok(false) => Err(Fail::Parked(finalise_waits())),
+                Err(e) => Err(Fail::Retry(e)),
+            }
+        }
         ("realm.tombstone", _) => lifecycle::tombstone(ctx, id, tombstoned).await,
         ("realm.create", true) => lifecycle::create(ctx, id, rec, live).await,
         (_, false) if live => forward::roll_forward(ctx, id, rec).await,

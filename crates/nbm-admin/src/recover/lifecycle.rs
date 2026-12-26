@@ -3,15 +3,15 @@
 use super::forward::{redo_keys, target_config, write_config_if_differs};
 use super::{internal, Fail, Outcome};
 use crate::ctx::Ctx;
-use crate::ops::commit_op::write_config_copy;
+use crate::ops::commit_op::{entry, write_config_copy, Requester};
 use crate::paths::Paths;
 use nbm_journal::{
     commit, remove_intent, Actor, CommitCtx, Event, IntentExtra, IntentRecord, JournalFile,
     OpCommit,
 };
 use nbm_proto::SignerRequest;
-use nbm_store::audit::{append, AuditEntry};
-use nbm_store::{KeyState, RealmConfig, StoreError};
+use nbm_store::audit::append;
+use nbm_store::{RealmConfig, StoreError};
 use nbm_types::{Clock, NbmError, RealmId};
 use rusqlite::Transaction;
 use serde_json::{json, Value};
@@ -161,16 +161,8 @@ fn first_commit(
     let now = clock.now();
     let effects = |tx: &Transaction| -> Result<(), StoreError> {
         write_config_copy(tx, cfg, now)?;
-        let entry = AuditEntry {
-            at: now,
-            actor_kind: "system".into(),
-            actor_id: None,
-            event: "realm.applied".into(),
-            target: Some(id.to_string()),
-            source_ip: None,
-            request_id: None,
-            details: json!({"recovered": rec.op, "step": rec.step}),
-        };
+        let details = json!({"recovered": rec.op, "step": rec.step});
+        let entry = entry(&Requester::system(), &id, now, "realm.applied", details);
         append(tx, &entry).map(drop)
     };
     let write_file = || write_config_if_differs(paths, cfg);
@@ -206,13 +198,7 @@ pub(super) async fn discard(ctx: &Ctx, id: RealmId) -> Result<Outcome, Fail> {
         .pool
         .run(move || nbm_store::read_config(&paths.config(&id), &id))
         .await?;
-    // The signer holds exactly the unretired keys (a retired key's private key is gone).
-    let kids = cfg
-        .keys
-        .iter()
-        .filter(|k| k.state != KeyState::Retired)
-        .map(|k| k.kid.clone())
-        .collect();
+    let kids = super::forward::unretired(&cfg);
     ctx.signer
         .call(SignerRequest::KeyKeepOnly { realm_id: id, kids })
         .await?;

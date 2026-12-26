@@ -95,8 +95,10 @@ async fn end(ctx: &Ctx, id: RealmId, f: Fail) -> Fail {
 /// resume (not `checked_now`) before `anchored`, the journal must still end where checks 1–2
 /// verified it; up to `replayed` the store passes check 2's store half again, since raw
 /// copies share a generation. Always: the store is the one checks 1–3 passed (its
-/// generation) and, past `replayed`, the one steps 6–7 reset (its epoch).
-/// Returns the store's epoch.
+/// generation) and, past `replayed`, the one steps 6–7 reset (its epoch). On a resume, staged
+/// changes that may not be journaled (`unflushed`) are refused as check 3 refuses them unless
+/// the intent records `accept_journal_gap`; the intent is kept for that answer.
+/// Returns the store's epoch, and whether such changes are pending.
 async fn bound(
     ctx: &Ctx,
     id: RealmId,
@@ -105,13 +107,13 @@ async fn bound(
     st: &FinaliseState,
     recorded: Step,
     checked_now: bool,
-) -> Result<Option<i64>, Fail> {
+) -> Result<(Option<i64>, bool), Fail> {
     // From `keys_set`, a planned re-anchor pins the head itself: it sets aside only a file
     // that ends at the recorded link, `head_before` (and may have done so already).
     let journal = recorded < Step::KeysSet || recorded == Step::KeysSet && st.anchor.is_none();
     let (want, s) = (rec.head_before, slug.to_owned());
     let (generation, epoch) = (st.store_generation.clone(), st.restore_epoch);
-    let st = st.clone();
+    let (st, accept) = (st.clone(), super::resume::recorded(rec)?.accept_journal_gap);
     let verdict = run(ctx, move |p| {
         if !checked_now && journal {
             let head = match History::open(&p.journal_dir(), &id) {
@@ -148,7 +150,12 @@ async fn bound(
                 return Err(Fail::Ended(members_changed(&s)));
             }
         }
-        Ok(m.restore_epoch)
+        let unflushed = !checked_now && crate::unflushed::pending(p, &id);
+        if unflushed && !accept {
+            let space = super::checks::flush_stopped(p);
+            return Err(Fail::Retry(super::checks::unflushed_refusal(&s, space)));
+        }
+        Ok((m.restore_epoch, unflushed))
     });
     match verdict.await {
         Err(f @ (Fail::Tamper(_) | Fail::Ended(_))) => Err(end(ctx, id, f).await),
@@ -347,7 +354,11 @@ pub(super) async fn drive(
 ) -> Result<(FinaliseState, RealmConfig), Fail> {
     let mut st = state_of(&rec)?;
     let recorded = Step::parse(&rec.step).ok_or_else(|| bad_intent("step"))?;
-    let epoch = bound(ctx, id, slug, &rec, &st, recorded, checked_now).await?;
+    let (epoch, unflushed) = bound(ctx, id, slug, &rec, &st, recorded, checked_now).await?;
+    // Accepted unflushed changes are a gap, as a fresh call records them.
+    if unflushed && st.mode == super::checks::Mode::Complete {
+        st.mode = super::checks::Mode::Gap;
+    }
     let step = resume_point(recorded, epoch, &st)?;
     if step == Step::Checked {
         go_on(ctx)?;

@@ -109,8 +109,14 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
         }
         return Ok(Some(Flush::NotReady(found.state)));
     }
+    // An open intent waits for recovery, except a finalise ended here because the store it
+    // replaced is back (`end_if_rolled_back`); a parked finalise then waits no more.
+    let end = move || crate::ops::finalise::end_if_rolled_back(&paths, &id, clock);
     if found.intent_open {
-        return Ok(Some(Flush::IntentOpen));
+        if found.state != RealmState::Ready || !ctx.pool.run(end).await? {
+            return Ok(Some(Flush::IntentOpen));
+        }
+        ctx.parked.unpark(&id);
     }
     if found.state != RealmState::Ready {
         return Ok(Some(Flush::NotReady(found.state)));

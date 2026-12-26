@@ -11,12 +11,13 @@
 //! is finished the same way, in one store transaction, and then removed.
 use super::{internal, Fail};
 use crate::ctx::Ctx;
+use crate::ops::commit_op::{entry, Requester};
 use crate::ops::member_effects::{
     end_reason, subject_str, Ended, Holdings, ReinviteRows, DISABLE_SWEEP, REINVITE_SWEEP,
 };
 use crate::paths::Paths;
 use nbm_journal::{remove_intent, witness_intent_path, Event, IntentRecord, Origin};
-use nbm_store::audit::{append, AuditEntry};
+use nbm_store::audit::append;
 use nbm_store::StoreError;
 use nbm_types::{Clock, InviteId, RealmId, UserId};
 use rusqlite::Transaction;
@@ -151,16 +152,7 @@ impl Sweep {
             "families_revoked": ended.families_revoked,
             "invites_voided": ended.invites_voided,
         });
-        let entry = AuditEntry {
-            at: now,
-            actor_kind: "system".into(),
-            actor_id: None,
-            event: AUDIT_EVENT.into(),
-            target: Some(id.to_string()),
-            source_ip: None,
-            request_id: None,
-            details,
-        };
+        let entry = entry(&Requester::system(), id, now, AUDIT_EVENT, details);
         append(tx, &entry).map(drop)
     }
 }

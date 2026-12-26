@@ -115,6 +115,15 @@ impl DemoBox for ProcBox {
         self.h.restart(Role::Admin);
         self.h.admin("ping", serde_json::json!({}));
     }
+
+    fn symlink_store(&mut self, realm: &str, target: &str) {
+        // One uid for every role here, so the sticky store directory doesn't stop `front`.
+        let out = self.demo("symlink-store", &format!("realm={realm}&target={target}"));
+        assert_eq!(
+            out["ok"], true,
+            "front can symlink-store under admin's uid: {out}"
+        );
+    }
 }
 
 #[test]

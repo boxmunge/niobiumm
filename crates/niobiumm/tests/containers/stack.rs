@@ -157,6 +157,34 @@ impl Stack {
             .success()
     }
 
+    /// Whether a path under the mount root is a regular file and not a symbolic link, as root.
+    pub fn sudo_is_file(&self, rel: &str) -> bool {
+        let path = self.root.join(rel);
+        let mut cmd = Command::new("sudo");
+        cmd.args(["-n", "sh", "-c", r#"[ -f "$1" ] && [ ! -L "$1" ]"#, "sh"])
+            .arg(&path);
+        cmd.status()
+            .unwrap_or_else(|e| panic!("cannot run {}: {e}", describe(&cmd)))
+            .success()
+    }
+
+    /// As root: moves `rel` to `aside`, then puts a symbolic link to `target` at `rel`, owned
+    /// by `owner` ("uid:gid").
+    pub fn plant_link(&self, rel: &str, aside: &str, target: &str, owner: &str) {
+        let mut cmd = Command::new("sudo");
+        cmd.args([
+            "-n",
+            "sh",
+            "-c",
+            r#"set -e; mv -T "$1" "$2"; ln -s "$3" "$1"; chown -h "$4" "$1""#,
+            "sh",
+        ])
+        .arg(self.root.join(rel))
+        .arg(self.root.join(aside))
+        .args([target, owner]);
+        run_ok(cmd);
+    }
+
     /// A file under the mount root read as root; `None` when it does not exist.
     pub fn sudo_read(&self, rel: &str) -> Option<Vec<u8>> {
         if !self.sudo_exists(rel) {

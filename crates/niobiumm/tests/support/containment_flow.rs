@@ -2,8 +2,9 @@
 //! need a compromised `front`), written once and driven twice: by the process
 //! harness in `containment_e2e.rs` and by the container stack in `containers/containment.rs`.
 //!
-//! Each plant is something `front` can really do (spec §2.7); the proof is what `admin` makes
-//! of it. Health is the source of each realm's state and warnings: it never refuses, so a
+//! Each plant is something `front` can really do (spec §2.7), except the store link where
+//! `front` runs under its own uid (see [`DemoBox::symlink_store`]); the proof is what `admin`
+//! makes of it. Health is the source of each realm's state and warnings: it never refuses, so a
 //! tampered realm is still reported.
 #![allow(
     clippy::unwrap_used,
@@ -35,6 +36,12 @@ pub trait DemoBox {
     fn exists(&self, rel: &str) -> bool;
     /// Restart admin and wait until it answers `ping`.
     fn restart_admin(&mut self);
+    /// Leaves `realm`'s store as a symbolic link to `target`'s, the original beside it as
+    /// `<realm>.sqlite.orig`. Where `front` shares admin's uid, `front`'s `symlink-store` does
+    /// it. Where it has its own uid, `front`'s attempt must be refused and change nothing (a
+    /// store of admin's in the sticky store directory can't be renamed by another user); the
+    /// link `front` would have made is then put there from outside, owned by `front`'s uid.
+    fn symlink_store(&mut self, realm: &str, target: &str);
 }
 
 /// The realm ids, one per plant plus the control realm `ctl`.
@@ -316,15 +323,12 @@ pub fn plants_are_defeated(b: &mut impl DemoBox, r: &Realms) {
     for (action, query) in [
         ("plant-trigger", format!("realm={}", r.trig)),
         ("plant-view", format!("realm={}", r.view)),
-        (
-            "symlink-store",
-            format!("realm={}&target={}", r.link, r.ctl),
-        ),
         ("forge-heads", format!("realm={}", r.heads)),
     ] {
         let out = b.demo(action, &query);
         assert_eq!(out["ok"], true, "front can {action} (spec §2.7): {out}");
     }
+    b.symlink_store(&r.link, &r.ctl);
     let out = b.demo("unknown-store", "");
     assert_eq!(out["ok"], true, "{out}");
     let u = out["detail"]["realm_id"]

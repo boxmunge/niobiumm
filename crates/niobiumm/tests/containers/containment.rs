@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 
+const EPERM: i64 = 1;
 const ENOENT: i64 = 2;
 const EACCES: i64 = 13;
 const EROFS: i64 = 30;
@@ -53,7 +54,25 @@ impl DemoBox for StackBox {
         self.s.restart("admin");
         self.admin("ping", json!({}));
     }
+
+    fn symlink_store(&mut self, realm: &str, target: &str) {
+        let store = |id: &str| format!("var/lib/niobiumm/data/realms/{id}.sqlite");
+        let (link, aside) = (store(realm), format!("{}.orig", store(realm)));
+        assert!(self.s.sudo_is_file(&link), "{link} is not a regular file");
+        let query = format!("realm={realm}&target={target}");
+        refused_with(self, "symlink-store", &query, EPERM);
+        assert!(
+            self.s.sudo_is_file(&link) && !self.exists(&aside),
+            "front's refused symlink-store changed {link}"
+        );
+        // The link front would have made: its target is the path inside the containers.
+        self.s
+            .plant_link(&link, &aside, &format!("/{}", store(target)), FRONT_UID_GID);
+    }
 }
+
+/// `front`'s user in deploy/compose.yaml.
+const FRONT_UID_GID: &str = "64101:64100";
 
 fn demo_image_config() -> Value {
     let image = demo_image_ref();

@@ -304,7 +304,7 @@ The journal flusher is not part of the tick. It polls every 2 seconds (§4.3).
 - stage `front`-origin membership events, so a plain restore would replay a role assignment or realm-admin grant it planted;
 - see client secrets as apps present them at `/token`, and every cookie;
 - rewrite the store's `audit` table, so the audit is trustworthy only up to its last off-box export;
-- plant triggers, views or symbolic links in the data directory. `admin` detects them and takes the realm offline (§2.2); it doesn't run them;
+- plant triggers or views in a store, or symbolic links at free names in the data directory (a store's `-wal` or `-shm` name, say). `admin` detects them and takes the realm offline (§2.2); it doesn't run them. It can't swap an existing store for a link, since it can't rename or remove a file of admin's in the sticky store directory;
 - hand `admin` a crafted database file aimed at SQLite's parser (the accepted residual in §2.2);
 - deny service, for example by corrupting stores or forcing realms into `awaiting_finalise`.
 
@@ -1174,10 +1174,11 @@ The test runs the image and asserts that each of these actions **fails**:
 It also runs these actions, which succeed inside `front`, and asserts that `admin` defeats each one:
 - **plant a trigger** on a store table: `admin` detects it (`store_schema_tampered`, realm `awaiting_finalise`) and the trigger never fires in `admin`;
 - **plant a view** shadowing a table name: detected the same way;
-- **swap the store for a symbolic link** to another file: `admin` refuses to open it and takes the realm offline;
 - **stage a forged `admin`-only event** (`realm.applied`, `journal.rejected`, `snapshot.taken`), a staged row carrying a forged `seq`, time or origin, and a `front` event claiming a forged time and actor: the first two are discarded as `journal.refused`, the third is journaled with `admin`'s own `seq` and time and its claims kept only in `details.claimed`, and the realm stays `ready`;
 - **write a forged `config_copy`, `journal_head` and `attested_head`**: none of them changes what `admin` or finalise does;
 - **create a store file and a marker for a realm that doesn't exist**: ignored and warned about.
+
+`front`'s attempt to **swap a store for a symbolic link** to another store fails with `EPERM`, since the sticky store directory keeps it from renaming a file of admin's. The test then puts that link in place from outside, owned by `front`'s uid, and asserts that `admin` refuses to open it and takes the realm offline.
 
 The proof shows only what §2.7 claims. What `front` **can** do while compromised is documented there, not tested away.
 

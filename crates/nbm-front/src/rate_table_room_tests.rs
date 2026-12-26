@@ -365,3 +365,28 @@ fn members_dropping_each_others_keys_in_turn_stay_limited_at_the_real_share() {
     // Addresses are still counted as usual beside them.
     assert_eq!(allowed(l, &a, &v6(11, 0), limit, limit * 2), limit);
 }
+
+#[test]
+fn members_past_the_share_leave_the_realms_address_keys_their_room() {
+    let budget = KeyBudget::new(Logger::capture().0);
+    let volume = VolumeLimiters::new(&budget);
+    let a = realm_a();
+    let l = &volume.authorize;
+    let limit = 600;
+    for sub in 0..10 {
+        for _ in 0..2 {
+            assert_eq!(l.allow_from(&a, &v6(1, sub), T0, limit), Decision::Allowed);
+        }
+    }
+    // More members than the share, each counted once.
+    for m in 0..share() + 100 {
+        let member = RateKey::User(nbm_types::UserId::parse(&format!("01jf{m:0>22}")).unwrap());
+        assert_eq!(l.allow(&a, &member, T0, limit), Decision::Allowed);
+    }
+    assert_eq!(l.keys(&a), 11 + share() + 100);
+    // The addresses held before keep their counts, and a new one is counted to its limit in
+    // the table, not in a shared count.
+    assert_eq!(allowed(l, &a, &v6(1, 0), limit, limit), limit - 2);
+    assert_eq!(allowed(l, &a, &v6(2, 0), limit, limit * 2), limit);
+    assert_eq!(budget.used(), l.keys(&a));
+}

@@ -15,10 +15,11 @@ use crate::rate::lock;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 /// The most requests that may hold or wait for one realm's connection at once. A quarter of
-/// front's in-flight cap, so two busy realms hold at most half of the request places.
+/// front's in-flight cap; with the [`KEEP_FREE`] requests that may wait [`PLACE_WAIT`] for a
+/// place, a busy realm holds at most 40 of the 128 request places, two at most 80.
 pub const MAX_WAITERS: usize = crate::http::serve::MAX_IN_FLIGHT / 4;
 /// The places a source may always take while one is free.
 pub const SOURCE_PLACES: usize = MAX_WAITERS / 8;
@@ -37,11 +38,13 @@ struct Held {
     by: HashMap<QueueSource, usize>,
 }
 
-/// The places held, and a wake-up for requests waiting for one to be given back.
-#[derive(Default)]
+/// The places held, a wake-up for requests waiting for one to be given back, and the
+/// [`KEEP_FREE`] permits to wait at all: so a busy realm holds at most [`MAX_WAITERS`] +
+/// [`KEEP_FREE`] of front's request places.
 struct Places {
     held: Mutex<Held>,
     freed: Notify,
+    waiters: Semaphore,
 }
 
 /// Why [`Queue::take`] found no place.
@@ -63,7 +66,12 @@ pub(super) struct Place {
 
 impl Queue {
     pub(super) fn new() -> Self {
-        Self(Arc::default())
+        let waiters = Semaphore::const_new(KEEP_FREE);
+        Self(Arc::new(Places {
+            held: Mutex::default(),
+            freed: Notify::new(),
+            waiters,
+        }))
     }
 
     pub(super) fn take(&self, source: Option<QueueSource>) -> Result<Place, Full> {
@@ -93,6 +101,11 @@ impl Queue {
     /// [`Self::take`], waiting up to [`PLACE_WAIT`] (within the request's deadline) for a place
     /// to be given back while none is free.
     pub(super) async fn take_within(&self, source: Option<QueueSource>) -> Result<Place, Full> {
+        // Only a request that found no place waits, holding one of the permits to wait.
+        let first = self.take(source);
+        let (Err(_), Ok(_waiting)) = (&first, self.0.waiters.try_acquire()) else {
+            return first;
+        };
         let freed = async {
             loop {
                 // Listening before trying, so a place given back in between is not missed.
@@ -172,6 +185,21 @@ mod tests {
             assert!(q.take(src(n)).is_err());
         }
         assert_eq!(q.take(src(15)).err(), Some(Full::Realm));
+    }
+
+    #[tokio::test]
+    async fn at_most_keep_free_requests_wait_for_a_place_at_once() {
+        let q = Queue::new();
+        let _held = take_all(&q, None);
+        let waiting: Vec<_> = std::iter::from_fn(|| q.0.waiters.try_acquire().ok()).collect();
+        assert_eq!(waiting.len(), KEEP_FREE);
+        // The next request is refused without waiting.
+        let started = std::time::Instant::now();
+        assert_eq!(q.take_within(src(1)).await.err(), Some(Full::Realm));
+        assert!(started.elapsed() < PLACE_WAIT);
+        // Waiters that leave make room for others to wait.
+        drop(waiting);
+        assert_eq!(q.0.waiters.available_permits(), KEEP_FREE);
     }
 
     #[tokio::test]

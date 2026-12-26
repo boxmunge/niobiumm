@@ -29,8 +29,8 @@
 //! to it. So taking turns at dropping each other's keys never resets a count: a network's keys
 //! are dropped and admitted again for free at most about the limit a window.
 //! A member's key in a writing limiter ([`CountTable::add_all`] with `pin`) is never dropped:
-//! the realm's members bound those keys, so one with no room to drop takes room in the budget
-//! past the realm's share, and is counted like any other key.
+//! the realm's members bound those keys, so they need only room in the budget, outside the
+//! realm's share: they never take the room of its other keys, and are counted like any other.
 //! Only when the whole budget is full and the table holds no key of that realm it may drop is a
 //! new key not counted and refused until the window ends ([`Added::Untracked`]).
 use crate::log::{Level, Line, Logger};
@@ -137,11 +137,11 @@ impl KeyBudget {
         self.registered.load(Ordering::Relaxed)
     }
 
-    /// One key for a table holding `mine` keys of a realm, unless the table holds its share
-    /// of the realm (and not `past_share`), or the budget, or (beyond the table's reserved
-    /// slice) the room outside the reserve, is full.
-    fn take(&self, mine: usize, past_share: bool) -> Room {
-        if mine >= self.share && !past_share {
+    /// One key for a table holding `mine` keys of a realm, `shared` of them counting toward
+    /// its share (members' keys never do), unless the table holds its share of the realm, or
+    /// the budget, or (beyond the table's reserved slice) the room outside the reserve, is full.
+    fn take(&self, (mine, shared): (usize, usize)) -> Room {
+        if shared >= self.share {
             return Room::TableFull;
         }
         let mut used = lock(&self.used);
@@ -327,9 +327,8 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     /// so is a request with a new key, however its room is found, once the dropped counts of
     /// that shared count's keys add up to the cap floor ([`Counts::drops_charged`]), so that
     /// dropping is never a way around the shared counts. With `pin` (a member's request in a
-    /// writing limiter) the new keys are never dropped later, and take room past the realm's
-    /// share when none can be made by dropping: such a request is counted, or refused for a
-    /// full budget.
+    /// writing limiter) the new keys are never dropped later and need only room in the budget,
+    /// outside the realm's share: such a request is counted, or refused for a full budget.
     pub(crate) fn add_all(
         &self,
         realm: &RealmId,
@@ -422,14 +421,10 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
             if realms.get(realm).is_some_and(|c| c.keys.contains_key(*key)) {
                 continue;
             }
-            let placed = match self.make_room(realms, realm, start, mine, shared) {
-                // A member's key no drop made room for needs only room in the budget.
-                Err(NoRoom::AllCapped) if origin == Origin::Pinned => {
-                    match self.take(realms, realm, start, true) {
-                        Room::Taken => Ok(false),
-                        _ => Err(NoRoom::Budget),
-                    }
-                }
+            let pin = origin == Origin::Pinned;
+            let placed = match self.make_room(realms, realm, start, mine, shared, pin) {
+                // A member's key is counted or refused, never let through uncounted.
+                Err(NoRoom::AllCapped) if pin => Err(NoRoom::Budget),
                 other => other,
             };
             match placed {
@@ -509,7 +504,7 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     ) -> Added {
         let held = realms.get(realm).is_some_and(|c| c.keys.contains_key(key));
         if !held {
-            match self.make_room(realms, realm, start, &[], None) {
+            match self.make_room(realms, realm, start, &[], None, false) {
                 Ok(_) => {}
                 Err(NoRoom::Budget) => {
                     self.budget.full();
@@ -530,24 +525,18 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         Added::Counted(entry.1)
     }
 
-    /// Takes room in the budget for one more key of `realm` (past its share with
-    /// `past_share`), first dropping this table's ended windows elsewhere if the budget is full.
-    fn take(
-        &self,
-        realms: &mut HashMap<RealmId, Counts<K>>,
-        realm: &RealmId,
-        start: i64,
-        past_share: bool,
-    ) -> Room {
-        let held =
-            |realms: &HashMap<RealmId, Counts<K>>| realms.get(realm).map_or(0, |c| c.keys.len());
-        match self.budget.take(held(realms), past_share) {
-            Room::BudgetFull => {
-                self.drop_all_ended(realms, start);
-                self.budget.take(held(realms), past_share)
-            }
-            room => room,
-        }
+    /// The keys `realm`'s table holds, and those of them that count toward its share: members'
+    /// keys never do, so they never take the room of the realm's other keys, and a member's
+    /// key (`pin`) needs no share at all.
+    fn held(&self, counts: Option<&Counts<K>>, pin: bool) -> (usize, usize) {
+        let all = counts.map_or(0, |c| c.keys.len());
+        let pinned = |c: &Counts<K>| c.keys.values().filter(|e| e.2 == Origin::Pinned).count();
+        let shared = match all {
+            _ if pin => 0,
+            n if n < self.budget.share => n,
+            n => n.saturating_sub(counts.map_or(0, pinned)),
+        };
+        (all, shared)
     }
 
     /// Takes room for one more key of `realm`, whose ended windows are already dropped. A table
@@ -564,6 +553,7 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         start: i64,
         keep: &[&K],
         shared: Option<(u8, u32)>,
+        pin: bool,
     ) -> Result<bool, NoRoom> {
         let counts = realms.get(realm);
         let charged = shared.is_some_and(|(slot, _)| counts.is_some_and(|c| c.drops_charged(slot)));
@@ -574,9 +564,16 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         if charged && spent {
             return Err(NoRoom::AllCapped);
         }
-        let table_full = match self.take(realms, realm, start, false) {
+        let table_full = match self.budget.take(self.held(realms.get(realm), pin)) {
             Room::Taken => return Ok(charged),
-            room => room == Room::TableFull,
+            Room::TableFull => true,
+            Room::BudgetFull => {
+                self.drop_all_ended(realms, start);
+                if self.budget.take(self.held(realms.get(realm), pin)) == Room::Taken {
+                    return Ok(charged);
+                }
+                false
+            }
         };
         let Some(counts) = realms.get_mut(realm) else {
             return Err(NoRoom::Budget);
@@ -591,12 +588,10 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
                 NoRoom::AllCapped
             });
         }
-        match self.budget.take(after, false) {
-            Room::Taken => Ok(charged),
-            // Members' keys past the share leave no room for this one.
-            Room::TableFull => Err(NoRoom::AllCapped),
-            Room::BudgetFull => Err(NoRoom::Budget),
-        }
+        let room = self.budget.take(self.held(realms.get(realm), pin));
+        (room == Room::Taken)
+            .then_some(charged)
+            .ok_or(NoRoom::Budget)
     }
 
     /// Logs, at most once a minute per realm and table, that `realm`'s keys in table `name`

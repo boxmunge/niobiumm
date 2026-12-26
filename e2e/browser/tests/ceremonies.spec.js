@@ -111,9 +111,13 @@ test("a second passkey is added from the account page", async () => {
   // A second device makes the second passkey.
   await first.remove();
   const second = await addAuthenticator(page);
+  // The account page it lands on readies the next add in the background; let that finish,
+  // or the next test's restart of front cuts it off mid-flight (a 502 from the proxy).
+  const readied = responseTo(page, "/account/passkeys/add/start");
   await add.click();
   await page.waitForURL(`${ORIGIN}${ACCOUNT}`);
   await expect(passkeys(page)).toHaveCount(2);
+  expect((await readied).status()).toBe(200);
   expect(await second.credentials()).toHaveLength(1);
 });
 

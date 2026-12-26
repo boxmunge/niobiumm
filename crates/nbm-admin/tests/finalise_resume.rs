@@ -383,7 +383,7 @@ async fn next_call_resumes_when_startup_could_not() {
 async fn call_with_other_args_conflicts() {
     let _g = SERIAL.lock().await;
     let (_l, _r, id, copy, ctx) = unresolved_at_keys_listed().await;
-    let other = json!({"realm": "shop", "accept_journal_gap": true});
+    let other = json!({"realm": "shop", "replay_until_seq": 1});
     let r = call(&ctx, "restore.finalise", other).await;
     assert_eq!(
         refused(&r),
@@ -455,7 +455,7 @@ async fn other_arguments_keep_a_finalise_cut_short_before_its_reset() {
     let (_l, r, id, _) = setup().await;
     let copy = crash_at(&r, "finalise.migrated").await;
     let rs = restart(copy).await;
-    let other = json!({"realm": "shop", "accept_journal_gap": true});
+    let other = json!({"realm": "shop", "replay_until_seq": 1});
     let v = finalise(&rs.admin, other).await;
     assert_eq!(
         refused(&v),

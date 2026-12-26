@@ -34,7 +34,7 @@ use super::sweep::Sweep;
 use super::{internal, Fail, Outcome};
 use crate::ctx::Ctx;
 use crate::ops::apply::CLIENTS_REMOVED;
-use crate::ops::commit_op::write_config_copy;
+use crate::ops::commit_op::{entry, write_config_copy, Requester};
 use crate::ops::families::{self, FAMILIES_REVOKED};
 use crate::ops::member_effects::{
     recover_line, recover_rows, subject_str, DISABLE_SWEEP, REINVITE_SWEEP,
@@ -45,7 +45,7 @@ use nbm_journal::{
     JournalFile, JournalLine, Origin,
 };
 use nbm_proto::SignerRequest;
-use nbm_store::audit::{append, AuditEntry};
+use nbm_store::audit::append;
 use nbm_store::{
     enrolments, meta, outbox, read_config, write_config, Head, KeyState, RealmConfig, StoreError,
 };
@@ -142,16 +142,18 @@ pub(crate) async fn redo_keys(ctx: &Ctx, cfg: &RealmConfig) -> Result<(), NbmErr
             kid: active.kid.clone(),
         })
         .await?;
-    let kids = cfg
-        .keys
-        .iter()
-        .filter(|k| k.state != KeyState::Retired)
-        .map(|k| k.kid.clone())
-        .collect();
+    let kids = unretired(cfg);
     ctx.signer
         .call(SignerRequest::KeyKeepOnly { realm_id, kids })
         .await?;
     Ok(())
+}
+
+/// The kids the signer holds for `cfg`: every unretired key (a retired key's private key is
+/// gone).
+pub(super) fn unretired(cfg: &RealmConfig) -> Vec<String> {
+    let live = cfg.keys.iter().filter(|k| k.state != KeyState::Retired);
+    live.map(|k| k.kid.clone()).collect()
 }
 
 /// Refuses to write a target whose gate hosts another realm (or another realm's open operation)
@@ -419,16 +421,8 @@ fn store_effects(
     }
     void_enrolments(tx, rec, target, &admin_lines, committed)?;
     if let Some(event) = audit_event(&rec.op).filter(|_| !committed) {
-        let entry = AuditEntry {
-            at: now,
-            actor_kind: "system".into(),
-            actor_id: None,
-            event: event.into(),
-            target: Some(id.to_string()),
-            source_ip: None,
-            request_id: None,
-            details: json!({"recovered": rec.op, "step": rec.step, "journal_seq": last.seq}),
-        };
+        let details = json!({"recovered": rec.op, "step": rec.step, "journal_seq": last.seq});
+        let entry = entry(&Requester::system(), id, now, event, details);
         append(tx, &entry)?;
     }
     meta::set_journal_head(tx, last)?;
@@ -484,14 +478,17 @@ fn void_enrolments(
             .iter()
             .filter(|l| l.event == Event::ClientSecretRotated)
         {
-            let raw = subject_str(line, "client_id")?;
-            let client = ClientId::parse(raw).map_err(|_| {
-                StoreError::Tampered(format!("recorded client_id {raw} does not parse"))
-            })?;
-            enrolments::void_for_client(tx, &client, now)?;
+            enrolments::void_for_client(tx, &client_of(line)?, now)?;
         }
     }
     Ok(())
+}
+
+/// The `client_id` a line records.
+fn client_of(line: &JournalLine) -> Result<ClientId, StoreError> {
+    let raw = subject_str(line, "client_id")?;
+    ClientId::parse(raw)
+        .map_err(|_| StoreError::Tampered(format!("recorded client_id {raw} does not parse")))
 }
 
 /// The store effect an admin line stands for, if any, at the line's own time.
@@ -516,11 +513,7 @@ fn line_effect(tx: &Transaction, op: &str, line: &JournalLine) -> Result<(), Sto
         }
         // A rotation that revoked the client's families says so with their count.
         Event::ClientSecretRotated if line.details.get(FAMILIES_REVOKED).is_some() => {
-            let raw = subject_str(line, "client_id")?;
-            let client = ClientId::parse(raw).map_err(|_| {
-                StoreError::Tampered(format!("recorded client_id {raw} does not parse"))
-            })?;
-            families::revoke_client(tx, &client, line.at, line.at, SECRET_ROTATED)?;
+            families::revoke_client(tx, &client_of(line)?, line.at, line.at, SECRET_ROTATED)?;
         }
         // Written by an earlier version, one per family.
         Event::FamilyRevoked => {

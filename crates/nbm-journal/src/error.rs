@@ -117,7 +117,7 @@ impl From<JournalError> for NbmError {
             ),
             JournalError::Torn { .. } => (
                 ErrorCode::RealmNotReady,
-                "Restart admin so it finishes the interrupted operation from its intent record.",
+                "Restart admin: start-up cuts a partial last line off instance.jsonl, and an interrupted operation's intent record settles a realm journal's. If it comes back, report it with admin's log.",
             ),
             JournalError::TooNew { .. } => (
                 ErrorCode::RealmNotReady,

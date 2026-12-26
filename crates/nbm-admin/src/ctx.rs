@@ -186,6 +186,16 @@ pub enum Lookup {
     Unknown,
 }
 
+/// The refusal of what a too-new instance journal rules out (`what`).
+pub(crate) fn too_new(what: &str) -> NbmError {
+    NbmError::new(
+        ErrorCode::RealmNotReady,
+        None,
+        format!("The instance journal was written by a newer version; {what}."),
+        "Run the newer version of the identity service.",
+    )
+}
+
 impl RealmTable {
     /// Opens and locks `instance.jsonl`, creating it only on a pristine root. If its format
     /// is newer than this binary, falls back to the registry for the realm names.
@@ -196,7 +206,17 @@ impl RealmTable {
     pub fn load(paths: &Paths) -> Result<Self, NbmError> {
         let path = paths.instance_journal();
         let opened = if path.exists() {
-            InstanceJournal::open(&path)
+            // A partial last line never reached its commit point (a whole line): it is cut
+            // off, and recovery settles the creation or tombstone it belonged to.
+            match InstanceJournal::open(&path) {
+                Err(JournalError::Torn { .. }) => {
+                    if let Some(at) = InstanceJournal::recover_torn_tail(&path)? {
+                        eprintln!("admin: instance.jsonl: partial last line cut at byte {at}");
+                    }
+                    InstanceJournal::open(&path)
+                }
+                opened => opened,
+            }
         } else {
             refuse_unless_pristine(paths)?;
             InstanceJournal::create(&path)
@@ -265,12 +285,7 @@ impl RealmTable {
                 .append_created(at, actor, id, slug, auth_host)
                 .map(drop)
                 .map_err(Into::into),
-            Table::TooNew(_) => Err(NbmError::new(
-                ErrorCode::RealmNotReady,
-                None,
-                "The instance journal was written by a newer version; no realm can be created.",
-                "Run the newer version of the identity service.",
-            )),
+            Table::TooNew(_) => Err(too_new("no realm can be created")),
         }
     }
 
@@ -288,12 +303,7 @@ impl RealmTable {
     ) -> Result<nbm_store::Head, NbmError> {
         match &mut *self.locked() {
             Table::Open(j) => j.append_tombstoned(at, actor, id).map_err(Into::into),
-            Table::TooNew(_) => Err(NbmError::new(
-                ErrorCode::RealmNotReady,
-                None,
-                "The instance journal was written by a newer version; no realm can be tombstoned.",
-                "Run the newer version of the identity service.",
-            )),
+            Table::TooNew(_) => Err(too_new("no realm can be tombstoned")),
         }
     }
 

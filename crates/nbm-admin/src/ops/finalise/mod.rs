@@ -105,24 +105,15 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
             "Send the seq of the last journal entry to trust, or leave replay_until_seq out.",
         ));
     }
-    if let Some(h) = a.expected_journal_head.as_ref() {
-        if Sha256Hex::parse(&h.hash).is_err() {
-            return Err(refuse(
-                ErrorCode::InvalidValue,
-                "/args/expected_journal_head/hash",
-                "expected_journal_head.hash must be 64 lowercase hex digits.".into(),
-                "Send the last_hash journal.export returned for this realm.",
-            ));
-        }
-    }
-    if let Some(h) = a.expected_instance_head.as_ref() {
-        if Sha256Hex::parse(&h.hash).is_err() {
-            return Err(refuse(
-                ErrorCode::InvalidValue,
-                "/args/expected_instance_head/hash",
-                "expected_instance_head.hash must be 64 lowercase hex digits.".into(),
-                "Send the newest instance head the control plane holds (journal.export or realm.tombstone).",
-            ));
+    let heads = [
+        (&a.expected_journal_head, "journal", "Send the last_hash journal.export returned for this realm."),
+        (&a.expected_instance_head, "instance", "Send the newest instance head the control plane holds (journal.export or realm.tombstone)."),
+    ];
+    for (h, kind, fix) in heads {
+        if matches!(h, Some(h) if Sha256Hex::parse(&h.hash).is_err()) {
+            let field = format!("/args/expected_{kind}_head/hash");
+            let m = format!("expected_{kind}_head.hash must be 64 lowercase hex digits.");
+            return Err(refuse(ErrorCode::InvalidValue, &field, m, fix));
         }
     }
     let slug = a.realm.as_str().to_owned();
@@ -319,6 +310,33 @@ fn put_back_again(
     let own = gen == st.generation
         || (gen == st.store_generation && (early || m.restore_epoch == Some(st.restore_epoch)));
     Ok(!own)
+}
+
+/// Ends an open `restore.finalise` whose realm reads `ready` on a store of neither its
+/// generations (the one check 2 recorded, G′): the replaced store was put back, and the record
+/// would keep it from flushing and outlive it. Its own store carries one of the two until
+/// the witness holds G′, so a finalise still under way is never ended. The caller holds the
+/// realm lock. Returns whether the record was ended.
+///
+/// # Errors
+/// The record can't be removed.
+pub(crate) fn end_if_rolled_back(p: &Paths, id: &RealmId, now: i64) -> Result<bool, NbmError> {
+    let rec = match read_intent(&p.witness_dir(), id) {
+        Ok(Some(rec)) if rec.op == "restore.finalise" => rec,
+        _ => return Ok(false),
+    };
+    let gens = state_of(&rec).map(|st| [st.store_generation, st.generation]);
+    let found = crate::state::inspect(p, id, false, now);
+    let other = match (gens, found.meta.as_ref()) {
+        (Ok(g), Some(m)) => !g.contains(&hex32(&m.data_generation)),
+        _ => false,
+    };
+    if !other || found.state != RealmState::Ready || found.tampered {
+        return Ok(false);
+    }
+    eprintln!("admin: restore.finalise of {id}: the interrupted finalise was ended, since the realm reads ready on another store (the one it replaced, put back); the next call starts from the checks");
+    remove_rec(p, id)?;
+    Ok(true)
 }
 
 /// The restore epoch: steps 6–7 are recognised by it in the store, so it must

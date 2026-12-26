@@ -103,7 +103,10 @@ impl Queue {
     pub(super) async fn take_within(&self, source: Option<QueueSource>) -> Result<Place, Full> {
         // Only a request that found no place waits, holding one of the permits to wait.
         let first = self.take(source);
-        let (Err(_), Ok(_waiting)) = (&first, self.0.waiters.try_acquire()) else {
+        if first.is_ok() {
+            return first;
+        }
+        let Ok(_waiting) = self.0.waiters.try_acquire() else {
             return first;
         };
         let freed = async {
@@ -222,6 +225,29 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(q.take_within(src(2)).await.is_ok());
         assert!(started.elapsed() < PLACE_WAIT);
+    }
+
+    #[test]
+    fn a_request_that_finds_a_place_takes_no_permit_to_wait() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let q = Queue::new();
+        let (stop, least) = (AtomicBool::new(false), AtomicUsize::new(KEEP_FREE));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    least.fetch_min(q.0.waiters.available_permits(), Ordering::Relaxed);
+                }
+            });
+            for _ in 0..200_000 {
+                assert!(rt.block_on(q.take_within(src(1))).is_ok());
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        // Requests without a place keep every permit to wait for one.
+        assert_eq!(least.load(Ordering::Relaxed), KEEP_FREE);
     }
 
     #[test]

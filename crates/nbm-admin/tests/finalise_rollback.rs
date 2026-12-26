@@ -23,12 +23,15 @@ fn sql(env: &Env, id: &str, q: &str) {
 }
 
 /// `shop` with a member, snapshotted and restored on a copy; also a raw copy of the live
-/// store the snapshot replaced. Returns the live root, the restore, the id and that copy.
+/// store the snapshot replaced, which gained a member since. Returns the live root, the
+/// restore, the id and that copy.
 async fn setup(args: Value) -> (Live, Restored, String, PathBuf, Value) {
     let l = live().await;
     let id = shop(&l).await;
     sql(&l.env, &id, &member_sql(U, "Una", false, 1, 1));
     let snap = snapshot(&l, "shop").await;
+    let later = "01jf1000000000000000000002";
+    sql(&l.env, &id, &member_sql(later, "Ida", false, 2, 2));
     let replaced = raw_copy(&l, &id);
     let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
     (l, r, id, replaced, args)
@@ -183,5 +186,97 @@ async fn a_finalise_under_way_is_never_ended_by_start_up_or_a_flush() {
         assert!(intent_open(&rs.env, &id), "{point}");
         let res = ok("restore.finalise", &finalise(&rs.admin, args).await);
         assert_eq!(res["journal"], "complete", "{point}: {res}");
+    }
+}
+
+/// `front` writes the witness generation and head into the restored store's meta row,
+/// checkpoints it into the main file and leaves its marker; the member rows stay.
+fn front_forges_witness(env: &Env, id: &str) {
+    let gen = std::fs::read_to_string(env.lib(&format!("witness/{id}.gen"))).unwrap();
+    let head: Value =
+        serde_json::from_slice(&std::fs::read(env.lib(&format!("witness/{id}.head"))).unwrap())
+            .unwrap();
+    let (seq, hash) = (
+        head["seq"].as_u64().unwrap(),
+        head["hash"].as_str().unwrap(),
+    );
+    let q = format!(
+        "UPDATE meta SET data_generation = X'{gen}', journal_head_seq = {seq}, journal_head_hash = X'{hash}'; PRAGMA wal_checkpoint(TRUNCATE);"
+    );
+    sql(env, id, &q);
+    let marker = env.lib("data/outbox-pending");
+    std::fs::create_dir_all(&marker).unwrap();
+    std::fs::write(marker.join(id), b"").unwrap();
+}
+
+#[tokio::test]
+async fn a_finalise_under_way_is_kept_when_its_store_is_given_the_witness_generation() {
+    let _g = SERIAL.lock().await;
+    for point in ["finalise.migrated", "finalise.replayed"] {
+        let (_l, r, id, _, args) = setup(json!({"realm": "shop"})).await;
+        let copy = crash_at(&r, point, &args).await;
+        front_forges_witness(&copy, &id);
+        let rs = restart(copy).await;
+        assert_eq!(rs.admin.recovery[0].2, "unresolved", "{point}");
+        let f = flush_realm(&rs.admin.ctx, rid(&id)).await.unwrap();
+        assert_eq!(f, Flush::IntentOpen, "{point}");
+        assert!(intent_open(&rs.env, &id), "{point}");
+        // The resume finds the store changed and asks for the snapshot again.
+        let v = finalise(&rs.admin, args).await;
+        assert_eq!(refused(&v).0, "internal", "{point}: {v}");
+    }
+}
+
+/// Arguments that differ from the recorded ones only by an expected journal head no journal
+/// holds: any journal check that ran would refuse them at that head, not at `/args`.
+fn other_head() -> Value {
+    let head = json!({"seq": 999, "hash": "ab".repeat(32)});
+    json!({"realm": "shop", "expected_journal_head": head})
+}
+
+#[tokio::test]
+async fn a_call_with_other_arguments_is_refused_before_any_check_and_changes_nothing() {
+    let _g = SERIAL.lock().await;
+    for point in [
+        "finalise.migrated",
+        "finalise.replayed",
+        "finalise.keys_listed",
+        "finalise.anchored",
+    ] {
+        let (_l, r, id, _, args) = setup(json!({"realm": "shop"})).await;
+        let copy = crash_at(&r, point, &args).await;
+        // Staged changes a gap check would ask to accept.
+        std::fs::write(copy.lib(&format!("witness/{id}.unflushed")), b"").unwrap();
+        let rs = restart(copy).await;
+        let before = root_digest(&rs.env, &id);
+        let v = finalise(&rs.admin, other_head()).await;
+        let want = ("conflict".to_owned(), Some("/args".to_owned()));
+        assert_eq!(refused(&v), want, "{point}: {v}");
+        assert_eq!(root_digest(&rs.env, &id), before, "{point}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_snapshot_placed_again_ends_an_open_finalise_only_past_its_replay() {
+    let _g = SERIAL.lock().await;
+    for (point, ended) in [("finalise.replayed", false), ("finalise.keys_listed", true)] {
+        let l = live().await;
+        let id = shop(&l).await;
+        sql(&l.env, &id, &member_sql(U, "Una", false, 1, 1));
+        let snap = snapshot(&l, "shop").await;
+        let r = restore(&l.env, &id, &snap, Signer::Plain, |_| {}).await;
+        let copy = crash_at(&r, point, &json!({"realm": "shop"})).await;
+        put_back(&copy, &id, &snap);
+        let rs = restart(copy).await;
+        let v = finalise(&rs.admin, other_head()).await;
+        // Ended, the call starts from the checks, whose journal check refuses the head.
+        let field = if ended {
+            "/args/expected_journal_head"
+        } else {
+            "/args"
+        };
+        let want = ("conflict".to_owned(), Some(field.to_owned()));
+        assert_eq!(refused(&v), want, "{point}: {v}");
+        assert_eq!(intent_open(&rs.env, &id), !ended, "{point}");
     }
 }

@@ -313,10 +313,11 @@ fn put_back_again(
 }
 
 /// Ends an open `restore.finalise` whose realm reads `ready` on a store of neither its
-/// generations (the one check 2 recorded, G′): the replaced store was put back, and the record
-/// would keep it from flushing and outlive it. Its own store carries one of the two until
-/// the witness holds G′, so a finalise still under way is never ended. The caller holds the
-/// realm lock. Returns whether the record was ended.
+/// generations (the one check 2 recorded, G′) and holds neither member digest it recorded: the
+/// replaced store was put back, and the record would keep it from flushing and outlive it. Its
+/// own store carries one of the two generations until the witness holds G′, and its member rows
+/// match a recorded digest throughout, so a finalise still under way is never ended. The caller
+/// holds the realm lock. Returns whether the record was ended.
 ///
 /// # Errors
 /// The record can't be removed.
@@ -331,12 +332,22 @@ pub(crate) fn end_if_rolled_back(p: &Paths, id: &RealmId, now: i64) -> Result<bo
         (Ok(g), Some(m)) => !g.contains(&hex32(&m.data_generation)),
         _ => false,
     };
-    if !other || found.state != RealmState::Ready || found.tampered {
+    if !other || found.state != RealmState::Ready || found.tampered || holds_its_members(p, id)? {
         return Ok(false);
     }
     eprintln!("admin: restore.finalise of {id}: the interrupted finalise was ended, since the realm reads ready on another store (the one it replaced, put back); the next call starts from the checks");
     remove_rec(p, id)?;
     Ok(true)
+}
+
+/// The store in place holds the member rows the finalise checked or replayed: it is the
+/// restored store with another generation and head written into it, not the one it replaced
+/// (whose member rows differ), so the record is kept and a resume meets `store_changed`.
+fn holds_its_members(p: &Paths, id: &RealmId) -> Result<bool, NbmError> {
+    let rec = members::read(p, id)?;
+    let store = crate::wal_verdict::open_checked(p, id)?;
+    let d = store.read_tx(nbm_store::content::member_digest)?;
+    Ok(rec.checked == Some(d) || rec.replayed.is_some_and(|(_, r)| r == d))
 }
 
 /// The restore epoch: steps 6–7 are recognised by it in the store, so it must

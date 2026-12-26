@@ -316,16 +316,22 @@ fn put_back_again(
 /// generations (the one check 2 recorded, G′) and holds neither member digest it recorded: the
 /// replaced store was put back, and the record would keep it from flushing and outlive it. Its
 /// own store carries one of the two generations until the witness holds G′, and its member rows
-/// match a recorded digest throughout, so a finalise still under way is never ended. The caller
-/// holds the realm lock. Returns whether the record was ended.
+/// match a recorded digest throughout, so a finalise still under way is never ended. Only a
+/// record at or before `keys_listed` is ended: later, the signer may hold only the new keys.
+/// The caller holds the realm lock. Returns whether the record was ended.
 ///
 /// # Errors
 /// The record can't be removed.
 pub(crate) fn end_if_rolled_back(p: &Paths, id: &RealmId, now: i64) -> Result<bool, NbmError> {
-    let rec = match read_intent(&p.witness_dir(), id) {
-        Ok(Some(rec)) if rec.op == "restore.finalise" => rec,
-        _ => return Ok(false),
+    let Ok(Some(rec)) = read_intent(&p.witness_dir(), id) else {
+        return Ok(false);
     };
+    // Past `keys_listed` the signer may hold only the new keys, which the store put back can't
+    // use: the record stays, and the operator's next call decides.
+    let keys_kept = Step::parse(&rec.step).is_some_and(|s| s <= Step::KeysListed);
+    if rec.op != "restore.finalise" || !keys_kept {
+        return Ok(false);
+    }
     let gens = state_of(&rec).map(|st| [st.store_generation, st.generation]);
     let found = crate::state::inspect(p, id, false, now);
     let other = match (gens, found.meta.as_ref()) {
@@ -345,19 +351,14 @@ pub(crate) fn end_if_rolled_back(p: &Paths, id: &RealmId, now: i64) -> Result<bo
 /// (whose member rows differ), so the record is kept and a resume meets `store_changed`.
 fn holds_its_members(p: &Paths, id: &RealmId) -> Result<bool, NbmError> {
     let rec = members::read(p, id)?;
-    let store = crate::wal_verdict::open_checked(p, id)?;
-    let d = store.read_tx(nbm_store::content::member_digest)?;
+    let d = crate::wal_verdict::open_checked(p, id)?.read_tx(nbm_store::content::member_digest)?;
     Ok(rec.checked == Some(d) || rec.replayed.is_some_and(|(_, r)| r == d))
 }
 
 /// The restore epoch: steps 6–7 are recognised by it in the store, so it must
 /// differ from the restored store's own; one second on when they collide.
 fn new_epoch(now: i64, prior: Option<i64>) -> i64 {
-    if prior == Some(now) {
-        now.saturating_add(1)
-    } else {
-        now
-    }
+    now.saturating_add(i64::from(prior == Some(now)))
 }
 
 /// The superseded name, picked now, must be free.

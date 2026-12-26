@@ -280,3 +280,18 @@ async fn the_same_snapshot_placed_again_ends_an_open_finalise_only_past_its_repl
         assert_eq!(intent_open(&rs.env, &id), !ended, "{point}");
     }
 }
+
+#[tokio::test]
+async fn a_finalise_past_its_key_listing_is_kept_over_the_store_it_replaced() {
+    let _g = SERIAL.lock().await;
+    for point in ["finalise.keys_set", "finalise.anchored"] {
+        let (_l, r, id, replaced, args) = setup(json!({"realm": "shop"})).await;
+        let copy = crash_at(&r, point, &args).await;
+        put_back(&copy, &id, &replaced);
+        let rs = restart(copy).await;
+        assert_eq!(rs.admin.recovery[0].2, "unresolved", "{point}");
+        let f = flush_realm(&rs.admin.ctx, rid(&id)).await.unwrap();
+        assert_eq!(f, Flush::IntentOpen, "{point}");
+        assert!(intent_open(&rs.env, &id), "{point}");
+    }
+}

@@ -139,8 +139,11 @@ jobs:
       - id: version
         run: |
           id=$(cargo pkgid -p niobiumm)
-          echo "value=${id##*[#@]}" >> "$GITHUB_OUTPUT"
-          echo "epoch=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
+          {
+            echo "value=${id##*[#@]}"
+            echo "epoch=$(git log -1 --format=%ct)"
+            echo "commit=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -152,6 +155,8 @@ jobs:
           build-args: |
             NBM_VERSION=${{ steps.version.outputs.value }}
             SOURCE_DATE_EPOCH=${{ steps.version.outputs.epoch }}
+          # The same label scripts/repro-image.sh sets, so the two image configs match.
+          labels: org.opencontainers.image.revision=${{ steps.version.outputs.commit }}
           cache-from: type=gha,scope=image-multiarch
           cache-to: type=gha,scope=image-multiarch,mode=max
       # Reproducibility: a cold build in a fresh builder must match the cached build above.

@@ -4,6 +4,8 @@ use crate::http::serve::{MAX_RESPONSE, RESPONSE_BYTES};
 use axum::http::request::Parts;
 use axum::http::Method;
 use nbm_types::{ClientId, RealmId};
+use std::cell::Cell;
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -60,13 +62,14 @@ const _: () = assert!(
 );
 
 /// Who a request comes from, for its share of a realm's store queue: its IPv4 address or its
-/// IPv6 `/48` (one allocation is one source there). Set by the source-share layer around the
-/// rest of the request; work outside a request has none.
+/// IPv6 `/48` (one allocation is one source there), or the app client it authenticated as
+/// ([`Self::to_client`]). Set by the source-share layer around the rest of the request; work
+/// outside a request has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct QueueSource(u64);
 
 tokio::task_local! {
-    static QUEUE_SOURCE: QueueSource;
+    static QUEUE_SOURCE: Cell<QueueSource>;
     /// Set when a realm's store queue refused the request a place.
     static QUEUE_REFUSED: Arc<AtomicBool>;
 }
@@ -83,7 +86,18 @@ impl QueueSource {
 
     /// Runs `f` as a request from this source.
     pub async fn scope<F: std::future::Future>(self, f: F) -> F::Output {
-        QUEUE_SOURCE.scope(self, f).await
+        QUEUE_SOURCE.scope(Cell::new(self), f).await
+    }
+
+    /// Makes the request running (if any) a source of its own, app client `client` of `realm`:
+    /// called once the client has authenticated, so its store places no longer count against
+    /// its address's.
+    pub(super) fn to_client(realm: &RealmId, client: &ClientId) {
+        let mut h = std::hash::DefaultHasher::new();
+        (realm, client).hash(&mut h);
+        // Tagged by bit 62, which neither an IPv4 source (bit 63) nor a `/48` (48 bits) has.
+        let me = Self((h.finish() >> 2) | (1 << 62));
+        let _ = QUEUE_SOURCE.try_with(|s| s.set(me));
     }
 
     /// [`Self::scope`], and whether a realm's store queue refused `f` a place
@@ -114,7 +128,7 @@ impl QueueSource {
     /// The current request's source; `None` outside a request.
     #[must_use]
     pub fn current() -> Option<Self> {
-        QUEUE_SOURCE.try_with(|s| *s).ok()
+        QUEUE_SOURCE.try_with(Cell::get).ok()
     }
 }
 
@@ -203,36 +217,19 @@ pub(crate) struct ShareLimits {
     pub max_response: usize,
 }
 
+const fn places(share: usize, queue: usize) -> Places {
+    Places { share, queue }
+}
+
 impl ShareLimits {
     pub(crate) const PRODUCTION: Self = Self {
-        ordinary: Places {
-            share: SOURCE_SHARE,
-            queue: SOURCE_QUEUE,
-        },
-        light: Places {
-            share: LIGHT_SHARE,
-            queue: LIGHT_QUEUE,
-        },
-        body: Places {
-            share: BODY_SHARE,
-            queue: BODY_QUEUE,
-        },
-        client: Places {
-            share: CLIENT_SHARE,
-            queue: CLIENT_QUEUE,
-        },
-        wide_ordinary: Places {
-            share: WIDE_SOURCE_SHARE,
-            queue: WIDE_SOURCE_QUEUE,
-        },
-        wide_light: Places {
-            share: WIDE_LIGHT_SHARE,
-            queue: WIDE_LIGHT_QUEUE,
-        },
-        wide_body: Places {
-            share: WIDE_BODY_SHARE,
-            queue: WIDE_BODY_QUEUE,
-        },
+        ordinary: places(SOURCE_SHARE, SOURCE_QUEUE),
+        light: places(LIGHT_SHARE, LIGHT_QUEUE),
+        body: places(BODY_SHARE, BODY_QUEUE),
+        client: places(CLIENT_SHARE, CLIENT_QUEUE),
+        wide_ordinary: places(WIDE_SOURCE_SHARE, WIDE_SOURCE_QUEUE),
+        wide_light: places(WIDE_LIGHT_SHARE, WIDE_LIGHT_QUEUE),
+        wide_body: places(WIDE_BODY_SHARE, WIDE_BODY_QUEUE),
         wait: SOURCE_WAIT,
         response_bytes: RESPONSE_BYTES,
         source_bytes: SOURCE_RESPONSE_BYTES,

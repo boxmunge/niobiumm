@@ -151,14 +151,7 @@ impl Shares {
     /// each share and in all, are under their budgets.
     fn bytes_allow(&self, table: &Table, keys: [Option<&Key>; 2]) -> bool {
         if table.bytes >= self.limits.response_bytes {
-            self.log.emit_coalesced(
-                "responses_full",
-                Line::new(
-                    Level::Warn,
-                    "responses_full",
-                    "the bytes for answers waiting to be written are all taken; answering new requests 503",
-                ),
-            );
+            warn_once(&self.log, "responses_full", "the bytes for answers waiting to be written are all taken; answering new requests 503");
             return false;
         }
         keys.into_iter().flatten().all(|key| {
@@ -379,7 +372,8 @@ impl ShareTicket {
     }
 
     /// Moves the request from its source's share to app client `client`'s in `realm`: the
-    /// source's place is let go first, then the client's is waited for as any share's is.
+    /// source's place is let go first, then the client's is waited for as any share's is; the
+    /// request's store places then count as the client's ([`QueueSource::to_client`]).
     /// Call it once the client's secret (or access token) has verified, and before the
     /// request changes anything: on [`ClientShareFull`] its answer is replaced by `503`.
     ///
@@ -387,6 +381,7 @@ impl ShareTicket {
     /// [`ClientShareFull`] when the client's share has no place within the wait.
     pub async fn to_client(&self, realm: RealmId, client: ClientId) -> Result<(), ClientShareFull> {
         if self.move_to(Key::Client(realm, client)).await {
+            QueueSource::to_client(&realm, &client);
             Ok(())
         } else {
             Err(ClientShareFull)
@@ -435,24 +430,10 @@ impl ShareTicket {
         let admin_fits =
             others.saturating_add(held.bytes).saturating_add(n) <= self.shares.limits.admin_bytes;
         if !realm_fits {
-            self.shares.log.emit_coalesced(
-                "realm_answers_full",
-                Line::new(
-                    Level::Warn,
-                    "realm_answers_full",
-                    "one realm's admin pages hold their share of the bytes for answers waiting to be written; answering its new admin page loads 503",
-                ),
-            );
+            warn_once(&self.shares.log, "realm_answers_full", "one realm's admin pages hold their share of the bytes for answers waiting to be written; answering its new admin page loads 503");
         }
         if realm_fits && !admin_fits {
-            self.shares.log.emit_coalesced(
-                "admin_answers_full",
-                Line::new(
-                    Level::Warn,
-                    "admin_answers_full",
-                    "the admin pages of all realms hold their share of the bytes for answers waiting to be written; answering new admin page loads 503",
-                ),
-            );
+            warn_once(&self.shares.log, "admin_answers_full", "the admin pages of all realms hold their share of the bytes for answers waiting to be written; answering new admin page loads 503");
         }
         if other_realm
             || !realm_fits
@@ -474,23 +455,7 @@ impl ShareTicket {
     }
 }
 
-/// The layer with front's limits.
-pub fn layer(
-    log: Logger,
-) -> impl Layer<
-    Route,
-    Service: Service<Request, Response = Response, Error = Infallible, Future: Send>
-                 + Clone
-                 + Send
-                 + Sync
-                 + 'static,
-> + Clone
-       + Send
-       + Sync
-       + 'static {
-    layer_with(log, ShareLimits::PRODUCTION)
-}
-
+/// The layer with `limits`: [`ShareLimits::PRODUCTION`] for front's own.
 pub(crate) fn layer_with(
     log: Logger,
     limits: ShareLimits,
@@ -561,6 +526,11 @@ async fn share(shares: Arc<Shares>, req: Request, next: Next) -> Response {
         // the answer bytes taken.
         None => busy(&head),
     }
+}
+
+/// Logs a warning under `event`, at most once a minute.
+pub(super) fn warn_once(log: &Logger, event: &'static str, msg: impl Into<String>) {
+    log.emit_coalesced(event, Line::new(Level::Warn, event, msg));
 }
 
 fn wiring_bug(

@@ -2,7 +2,7 @@
 //! the process's key budget (`rate_table`), never written to the store.
 use crate::mw::client_ip::ClientIp;
 use crate::rate::{until_window_end, Decision, KeyKind, RateKey};
-use crate::rate_table::{shared_cap, AddedAll, CountTable, KeyBudget, SHARED_SLOTS};
+use crate::rate_table::{shared_cap, AddedAll, CountTable, KeyBudget};
 use nbm_types::RealmId;
 use sha2::{Digest, Sha256};
 use std::collections::hash_map::RandomState;
@@ -42,8 +42,8 @@ pub enum WhenFull {
     /// For limiters whose requests write to the store: count a request from an address
     /// ([`VolumeLimiter::allow_from`]) in the shared count its network hashes to (see
     /// `rate_table`), up to [`shared_cap`] of its limit a window, and refuse it past that.
-    /// A request under a member or client key only, bounded by the realm's configuration, is
-    /// let through uncounted.
+    /// A member's key, bounded by the realm's members, is never dropped and always counted
+    /// while the key budget has room.
     Shared,
 }
 
@@ -122,28 +122,28 @@ impl VolumeLimiter {
             .map(|(ip, l)| (self.slot(ip), shared_cap(l)));
         let mem: Vec<_> = keys.iter().map(|(k, l)| (MemKey::of(k), *l)).collect();
         let cap = shared.map(|(_, l)| l);
-        match self.table.add_all(realm, &mem, now, shared) {
-            AddedAll::Counted => Decision::Allowed,
-            AddedAll::Uncounted | AddedAll::Shared => {
-                self.table.note_full(realm, self.name, cap);
-                Decision::Allowed
-            }
-            AddedAll::SharedFull => {
-                self.table.note_full(realm, self.name, cap);
-                self.throttled(now)
-            }
-            AddedAll::AtCap | AddedAll::Untracked => self.throttled(now),
+        let pin = limit.is_some() && keys.iter().all(|(k, _)| k.kind() == KeyKind::User);
+        let added = self.table.add_all(realm, &mem, now, shared, pin);
+        if matches!(
+            added,
+            AddedAll::Uncounted | AddedAll::Shared | AddedAll::SharedFull
+        ) {
+            self.table.note_full(realm, self.name, cap);
+        }
+        match added {
+            AddedAll::Counted | AddedAll::Uncounted | AddedAll::Shared => Decision::Allowed,
+            AddedAll::SharedFull | AddedAll::AtCap | AddedAll::Untracked => self.throttled(now),
         }
     }
 
-    /// The shared count `ip`'s network prefix is counted in. `SHARED_SLOTS` divides 2^16, so
-    /// the choice is uniform.
-    pub(crate) fn slot(&self, ip: &ClientIp) -> usize {
-        let [a, b, ..] = self
+    /// The shared count `ip`'s network prefix is counted in: one byte of a keyed hash, one of
+    /// the 256 `rate_table::SHARED_SLOTS`, so the choice is uniform.
+    pub(crate) fn slot(&self, ip: &ClientIp) -> u8 {
+        let [a, ..] = self
             .slots
             .hash_one(ip.wide_rate_key().as_str())
             .to_le_bytes();
-        usize::from(u16::from_le_bytes([a, b])) % SHARED_SLOTS
+        a
     }
 
     fn throttled(&self, now: i64) -> Decision {

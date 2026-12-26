@@ -23,7 +23,14 @@
 //! ([`shared_cap`]), until the window ends ([`AddedAll::SharedFull`]). A network shares its
 //! count with the other networks that hash to it, so one source's networks reach only a few of
 //! the counts, and once a table is full at most about [`SHARED_SPLIT`] times the limit more
-//! requests a window are admitted in all.
+//! requests a window are admitted in all. A dropped key's count is not lost: it is added to the
+//! dropped tally of the shared count of the request that inserted it, and once that tally
+//! reaches the cap floor, room a request of that shared count makes by dropping keys is charged
+//! to it. So taking turns at dropping each other's keys never resets a count: a network's keys
+//! are dropped and admitted again for free at most about the limit a window.
+//! A member's key in a writing limiter ([`CountTable::add_all`] with `pin`) is never dropped:
+//! the realm's members bound those keys, so one with no room to drop takes room in the budget
+//! past the realm's share, and is counted like any other key.
 //! Only when the whole budget is full and the table holds no key of that realm it may drop is a
 //! new key not counted and refused until the window ends ([`Added::Untracked`]).
 use crate::log::{Level, Line, Logger};
@@ -53,6 +60,8 @@ pub const SHARED_SLOTS: usize = 256;
 /// The share of a limit each shared count admits: together the counts admit about this many
 /// times the limit a window (at least one request each, so `SHARED_SLOTS` for small limits).
 pub const SHARED_SPLIT: u32 = 16;
+
+const _: () = assert!(SHARED_SLOTS == 256, "a shared count's slot is one byte");
 
 /// What one shared count admits a window for requests whose lowest limit is `limit`.
 #[must_use]
@@ -129,10 +138,10 @@ impl KeyBudget {
     }
 
     /// One key for a table holding `mine` keys of a realm, unless the table holds its share
-    /// of the realm, or the budget, or (beyond the table's reserved slice) the room outside the
-    /// reserve, is full.
-    fn take(&self, mine: usize) -> Room {
-        if mine >= self.share {
+    /// of the realm (and not `past_share`), or the budget, or (beyond the table's reserved
+    /// slice) the room outside the reserve, is full.
+    fn take(&self, mine: usize, past_share: bool) -> Room {
+        if mine >= self.share && !past_share {
             return Room::TableFull;
         }
         let mut used = lock(&self.used);
@@ -164,18 +173,10 @@ impl KeyBudget {
     }
 
     fn full(&self) {
-        self.logger.emit_coalesced(
-            "rate_memory_full",
-            Line::new(
-                Level::Error,
-                "rate_memory_full",
-                format!(
-                    "the in-memory rate counts hold {} keys; requests with new keys are refused \
-                     until their windows end",
-                    self.max
-                ),
-            ),
-        );
+        let max = self.max;
+        let what = format!("the in-memory rate counts hold {max} keys; requests with new keys are refused until their windows end");
+        let line = Line::new(Level::Error, "rate_memory_full", what);
+        self.logger.emit_coalesced("rate_memory_full", line);
     }
 
     /// Keys held now.
@@ -185,17 +186,25 @@ impl KeyBudget {
     }
 }
 
-/// One realm's counts: `key -> (window start, count)`, the window last swept, the lowest
-/// cap a caller has given in that window (keys at it are never dropped to make room), and the
-/// requests admitted in that window against each shared count of [`CountTable::add_all`]
-/// (empty until a shared count is first used), and the counts of the keys dropped to make room
-/// in that window, added up.
+/// Who inserted a key: a request counted in a shared count, one with none, or a member's
+/// request in a writing limiter, whose key is never dropped to make room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Slot(u8),
+    Unslotted,
+    Pinned,
+}
+
+/// One realm's counts: `key -> (window start, count, who inserted it)`, the window last swept,
+/// the lowest cap a caller has given in that window (keys at it are never dropped to make
+/// room), and for each shared count of [`CountTable::add_all`] (empty until one is first used)
+/// the requests admitted against it in that window and the counts of the keys its requests
+/// inserted that were dropped to make room in that window, added up.
 struct Counts<K> {
     swept: i64,
     floor: Option<u32>,
-    shared: Vec<u32>,
-    dropped: u64,
-    keys: HashMap<K, (i64, u32)>,
+    shared: Vec<(u32, u32)>,
+    keys: HashMap<K, (i64, u32, Origin)>,
 }
 
 impl<K> Counts<K> {
@@ -204,19 +213,17 @@ impl<K> Counts<K> {
             swept: start,
             floor: None,
             shared: Vec::new(),
-            dropped: 0,
             keys: HashMap::new(),
         }
     }
 
-    /// Whether dropping keys now costs the request a place in its shared count: once the keys
-    /// dropped in the window add up to the count it takes to bring every held key to the cap
-    /// floor. Dropping is free below that, as it was when only a table whose keys were all at
-    /// the floor turned to the shared counts; above it, taking turns at dropping each other's
-    /// keys never gets round the shared counts. Without a floor every drop is charged.
-    fn drops_charged(&self) -> bool {
-        let held = u64::try_from(self.keys.len()).unwrap_or(u64::MAX);
-        self.dropped >= u64::from(self.floor.unwrap_or(0)).saturating_mul(held)
+    /// Whether dropping keys now costs a request of shared count `slot` a place in it: once the
+    /// counts of its requests' keys dropped in the window add up to the cap floor. So keys of
+    /// one network dropped and admitted again in turn reach their shared count after about as
+    /// many requests as one key's limit. Without a floor every drop is charged.
+    fn drops_charged(&self, slot: u8) -> bool {
+        let tally = self.shared.get(usize::from(slot)).map_or(0, |s| s.1);
+        tally >= self.floor.unwrap_or(0)
     }
 }
 
@@ -271,9 +278,9 @@ struct Placed<'k, K> {
     /// Keys with no room: the realm's keys that may be dropped are all the request's own.
     missing: Vec<&'k K>,
     full: bool,
-    /// Room for a key was made by dropping keys counted in the window, past the drops the window
-    /// allows for free ([`Counts::drops_charged`]).
-    dropped: bool,
+    /// A key took room after its shared count's free drops were spent
+    /// ([`Counts::drops_charged`]).
+    charged: bool,
 }
 
 pub(crate) struct CountTable<K> {
@@ -298,8 +305,8 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         lock(&self.realms)
             .get(realm)
             .and_then(|c| c.keys.get(key))
-            .filter(|(w, _)| *w == start)
-            .map_or(0, |(_, n)| *n)
+            .filter(|(w, _, _)| *w == start)
+            .map_or(0, |(_, n, _)| *n)
     }
 
     /// Adds one to `key` in the window holding `now`, unless its count has reached `cap`.
@@ -314,21 +321,23 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     /// nothing: a key already at its cap refuses the request before any key is counted, and a
     /// request refused for want of room counts none of its keys. Room is made for every new key
     /// of the request before any is counted, and never by dropping another key of the same
-    /// request. With `shared` (a slot below [`SHARED_SLOTS`], taken modulo it, and a cap), a new
-    /// key the realm's table has no room for (its keys all at the cap floor, or only the
-    /// request's own keys below it) is admitted against that shared count of the realm's table,
-    /// once a request, up to the cap a window; so is a request whose new key took room by
-    /// dropping keys counted in the window once the window's dropped counts add up to the cap
-    /// floor times the keys held, so that dropping is never a way around the shared counts and
-    /// reaching them costs what filling the table to the floor does.
+    /// request. With `shared` (a slot and a cap), a new key the realm's table has no room for
+    /// (its keys all at the cap floor, or only the request's own keys below it) is admitted
+    /// against that shared count of the realm's table, once a request, up to the cap a window;
+    /// so is a request with a new key, however its room is found, once the dropped counts of
+    /// that shared count's keys add up to the cap floor ([`Counts::drops_charged`]), so that
+    /// dropping is never a way around the shared counts. With `pin` (a member's request in a
+    /// writing limiter) the new keys are never dropped later, and take room past the realm's
+    /// share when none can be made by dropping: such a request is counted, or refused for a
+    /// full budget.
     pub(crate) fn add_all(
         &self,
         realm: &RealmId,
         keys: &[(K, u32)],
         now: i64,
-        shared: Option<(usize, u32)>,
+        shared: Option<(u8, u32)>,
+        pin: bool,
     ) -> AddedAll {
-        let shared = shared.map(|(slot, max)| (slot % SHARED_SLOTS, max));
         let start = window_start(now, self.window);
         let mut realms = lock(&self.realms);
         for (_, cap) in keys {
@@ -337,21 +346,19 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         let held = realms.get(realm).map(|c| &c.keys);
         let at_cap = |(k, cap): &(K, u32)| {
             held.and_then(|h| h.get(k))
-                .is_some_and(|(w, n)| *w == start && n >= cap)
+                .is_some_and(|(w, n, _)| *w == start && n >= cap)
                 || *cap == 0
         };
         if keys.iter().any(at_cap) {
             return AddedAll::AtCap;
         }
         let mine: Vec<&K> = keys.iter().map(|(k, _)| k).collect();
-        // A request its shared count would refuse drops nobody's keys past the free drops.
-        let may_drop = shared.is_none_or(|(slot, max)| {
-            realms
-                .get(realm)
-                .and_then(|c| c.shared.get(slot))
-                .is_none_or(|n| *n < max)
-        });
-        let room = match self.room_for_all(&mut realms, realm, start, &mine, may_drop) {
+        let origin = match shared {
+            _ if pin => Origin::Pinned,
+            Some((slot, _)) => Origin::Slot(slot),
+            None => Origin::Unslotted,
+        };
+        let room = match self.room_for_all(&mut realms, realm, start, &mine, shared, origin) {
             Ok(room) => room,
             Err(()) => return AddedAll::Untracked,
         };
@@ -362,21 +369,12 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
                 "a key of the request was dropped to make room for another"
             );
             self.forget(&mut realms, realm, &room.added);
-            self.budget.logger.emit(Line::new(
-                Level::Error,
-                "rate_table_bug",
-                format!("realm {realm}: a request's key was dropped to make room for another; counting the request in its shared count"),
-            ));
-            return match shared {
-                None => AddedAll::Uncounted,
-                Some((slot, max)) if spend_shared(&mut realms, realm, slot, max) => {
-                    AddedAll::Shared
-                }
-                Some(_) => AddedAll::SharedFull,
-            };
+            let what = format!("realm {realm}: a request's key was dropped to make room for another; refusing the request");
+            (self.budget.logger).emit(Line::new(Level::Error, "rate_table_bug", what));
+            return AddedAll::Untracked;
         }
         let mut outcome = AddedAll::Counted;
-        if room.full || room.dropped {
+        if room.full || room.charged {
             if let Some((slot, max)) = shared {
                 if !spend_shared(&mut realms, realm, slot, max) {
                     self.forget(&mut realms, realm, &room.added);
@@ -393,7 +391,7 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         for (key, _) in keys {
             if let Some(entry) = counts.keys.get_mut(key) {
                 if entry.0 != start {
-                    *entry = (start, 0);
+                    (entry.0, entry.1) = (start, 0);
                 }
                 entry.1 = entry.1.saturating_add(1);
             }
@@ -402,8 +400,8 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     }
 
     /// Makes room for every key of `mine` the realm's table does not hold, inserting each at
-    /// count 0 and never dropping a key of `mine` for another, nor any key past the window's
-    /// free drops unless `may_drop`.
+    /// count 0 as inserted by `origin`, and never dropping a key of `mine` for another, nor
+    /// any key past the free drops of `shared` once that shared count is spent.
     /// `Err` when the budget is full (nothing is left inserted).
     fn room_for_all<'k>(
         &self,
@@ -411,26 +409,37 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         realm: &RealmId,
         start: i64,
         mine: &[&'k K],
-        may_drop: bool,
+        shared: Option<(u8, u32)>,
+        origin: Origin,
     ) -> Result<Placed<'k, K>, ()> {
         let mut room = Placed {
             added: Vec::new(),
             missing: Vec::new(),
             full: false,
-            dropped: false,
+            charged: false,
         };
         for key in mine {
             if realms.get(realm).is_some_and(|c| c.keys.contains_key(*key)) {
                 continue;
             }
-            match self.make_room(realms, realm, start, mine, may_drop) {
-                Ok(dropped) => {
-                    room.dropped |= dropped;
+            let placed = match self.make_room(realms, realm, start, mine, shared) {
+                // A member's key no drop made room for needs only room in the budget.
+                Err(NoRoom::AllCapped) if origin == Origin::Pinned => {
+                    match self.take(realms, realm, start, true) {
+                        Room::Taken => Ok(false),
+                        _ => Err(NoRoom::Budget),
+                    }
+                }
+                other => other,
+            };
+            match placed {
+                Ok(charged) => {
+                    room.charged |= charged;
                     realms
                         .entry(*realm)
                         .or_insert_with(|| Counts::new(start))
                         .keys
-                        .insert((*key).clone(), (start, 0));
+                        .insert((*key).clone(), (start, 0, origin));
                     room.added.push(*key);
                 }
                 Err(NoRoom::AllCapped) => {
@@ -500,7 +509,7 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
     ) -> Added {
         let held = realms.get(realm).is_some_and(|c| c.keys.contains_key(key));
         if !held {
-            match self.make_room(realms, realm, start, &[], true) {
+            match self.make_room(realms, realm, start, &[], None) {
                 Ok(_) => {}
                 Err(NoRoom::Budget) => {
                     self.budget.full();
@@ -510,9 +519,9 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
             }
         }
         let counts = realms.entry(*realm).or_insert_with(|| Counts::new(start));
-        let entry = counts.keys.entry(key.clone()).or_insert((start, 0));
+        let entry = (counts.keys.entry(key.clone())).or_insert((start, 0, Origin::Unslotted));
         if entry.0 != start {
-            *entry = (start, 0);
+            (entry.0, entry.1) = (start, 0);
         }
         if cap.is_some_and(|c| entry.1 >= c) {
             return Added::AtCap(entry.1);
@@ -521,54 +530,72 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
         Added::Counted(entry.1)
     }
 
-    /// Takes room for one more key of `realm`, whose ended windows are already dropped. A full
-    /// budget first drops this table's ended windows elsewhere; a table at its share of the
-    /// realm, or a budget still full, drops the realm's lowest counts here, unless they are at
-    /// the realm's cap floor, and never a key of `keep`; without `may_drop`, a table that would
-    /// have to drop keys past the window's free drops has no room (`AllCapped`). `Ok(true)` when
-    /// keys counted in the window were dropped for the room past those free drops.
+    /// Takes room in the budget for one more key of `realm` (past its share with
+    /// `past_share`), first dropping this table's ended windows elsewhere if the budget is full.
+    fn take(
+        &self,
+        realms: &mut HashMap<RealmId, Counts<K>>,
+        realm: &RealmId,
+        start: i64,
+        past_share: bool,
+    ) -> Room {
+        let held =
+            |realms: &HashMap<RealmId, Counts<K>>| realms.get(realm).map_or(0, |c| c.keys.len());
+        match self.budget.take(held(realms), past_share) {
+            Room::BudgetFull => {
+                self.drop_all_ended(realms, start);
+                self.budget.take(held(realms), past_share)
+            }
+            room => room,
+        }
+    }
+
+    /// Takes room for one more key of `realm`, whose ended windows are already dropped. A table
+    /// at its share of the realm, or a budget still full, drops the realm's lowest counts here,
+    /// unless they are at the realm's cap floor, and never a key of `keep` or a member's key.
+    /// Once the drops of shared count `shared` are charged ([`Counts::drops_charged`]), a new
+    /// key of its request costs it a place however the room is found (`Ok(true)`), and finds
+    /// none once it is spent (`AllCapped`): room that one drop freed for several keys is no way
+    /// round it either.
     fn make_room(
         &self,
         realms: &mut HashMap<RealmId, Counts<K>>,
         realm: &RealmId,
         start: i64,
         keep: &[&K],
-        may_drop: bool,
+        shared: Option<(u8, u32)>,
     ) -> Result<bool, NoRoom> {
-        let held =
-            |realms: &HashMap<RealmId, Counts<K>>| realms.get(realm).map_or(0, |c| c.keys.len());
-        let table_full = match self.budget.take(held(realms)) {
-            Room::Taken => return Ok(false),
-            Room::TableFull => true,
-            Room::BudgetFull => {
-                self.drop_all_ended(realms, start);
-                if self.budget.take(held(realms)) == Room::Taken {
-                    return Ok(false);
-                }
-                false
-            }
+        let counts = realms.get(realm);
+        let charged = shared.is_some_and(|(slot, _)| counts.is_some_and(|c| c.drops_charged(slot)));
+        let spent = shared.is_some_and(|(slot, max)| {
+            let spent = counts.and_then(|c| c.shared.get(usize::from(slot)));
+            spent.is_some_and(|s| s.0 >= max)
+        });
+        if charged && spent {
+            return Err(NoRoom::AllCapped);
+        }
+        let table_full = match self.take(realms, realm, start, false) {
+            Room::Taken => return Ok(charged),
+            room => room == Room::TableFull,
         };
         let Some(counts) = realms.get_mut(realm) else {
             return Err(NoRoom::Budget);
         };
-        let charged = counts.drops_charged();
-        if charged && !may_drop && counts.keys.keys().any(|k| !keep.contains(&k)) {
-            return Err(NoRoom::AllCapped);
-        }
+        let any_droppable = |c: &Counts<K>| c.keys.iter().any(|(k, e)| droppable(k, e.2, keep));
         let (before, after) = drop_lowest(counts, keep);
         self.budget.give(before, after);
         if before == after {
-            let only_kept = counts.keys.keys().all(|k| keep.contains(&k));
-            return Err(if only_kept && !table_full {
+            return Err(if !any_droppable(counts) && !table_full {
                 NoRoom::Budget
             } else {
                 NoRoom::AllCapped
             });
         }
-        if self.budget.take(after) == Room::Taken {
-            Ok(charged)
-        } else {
-            Err(NoRoom::Budget)
+        match self.budget.take(after, false) {
+            Room::Taken => Ok(charged),
+            // Members' keys past the share leave no room for this one.
+            Room::TableFull => Err(NoRoom::AllCapped),
+            Room::BudgetFull => Err(NoRoom::Budget),
         }
     }
 
@@ -584,14 +611,11 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
                  the window ends"
             ),
         };
-        self.budget.logger.emit_coalesced(
-            &format!("rate_table_capped {realm} {name}"),
-            Line::new(
-                Level::Warn,
-                "rate_table_capped",
-                format!("realm {realm}: every key the {name} counts hold is at its limit; {then}"),
-            ),
-        );
+        let what =
+            format!("realm {realm}: every key the {name} counts hold is at its limit; {then}");
+        let line = Line::new(Level::Warn, "rate_table_capped", what);
+        let key = format!("rate_table_capped {realm} {name}");
+        self.budget.logger.emit_coalesced(&key, line);
     }
 
     /// Drops every realm's ended windows and gives their keys back to the budget.
@@ -620,14 +644,14 @@ impl<K: Eq + Hash + Clone> CountTable<K> {
 fn spend_shared<K>(
     realms: &mut HashMap<RealmId, Counts<K>>,
     realm: &RealmId,
-    slot: usize,
+    slot: u8,
     max: u32,
 ) -> bool {
     let count = realms.get_mut(realm).and_then(|c| {
         if c.shared.is_empty() {
-            c.shared.resize(SHARED_SLOTS, 0);
+            c.shared.resize(SHARED_SLOTS, (0, 0));
         }
-        c.shared.get_mut(slot)
+        c.shared.get_mut(usize::from(slot)).map(|s| &mut s.0)
     });
     match count.filter(|n| **n < max) {
         Some(n) => {
@@ -642,11 +666,10 @@ fn spend_shared<K>(
 /// keys held before and after.
 fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize) {
     let before = counts.keys.len();
-    counts.keys.retain(|_, (w, _)| *w >= start);
+    counts.keys.retain(|_, (w, _, _)| *w >= start);
     if counts.swept != start {
         counts.floor = None;
         counts.shared.clear();
-        counts.dropped = 0;
     }
     counts.swept = start;
     let len = counts.keys.len();
@@ -656,21 +679,35 @@ fn drop_ended<K: Eq + Hash>(counts: &mut Counts<K>, start: i64) -> (usize, usize
     (before, len)
 }
 
-/// Removes every key at the lowest count held, all in the current window, unless that count
-/// has reached the realm's cap floor; keys of `keep` are neither counted nor removed. The
-/// dropped keys' counts (at least one each) are added to the window's dropped total. Returns
-/// the keys held before and after.
+/// Whether a key inserted by `origin` may be dropped to make room for the keys of `keep`.
+fn droppable<K: PartialEq>(key: &K, origin: Origin, keep: &[&K]) -> bool {
+    origin != Origin::Pinned && !keep.contains(&key)
+}
+
+/// Removes every droppable key at the lowest count held, all in the current window, unless
+/// that count has reached the realm's cap floor. Each dropped key's count (at least one) is
+/// added to the dropped tally of the shared count whose request inserted it. Returns the keys
+/// held before and after.
 fn drop_lowest<K: Eq + Hash>(counts: &mut Counts<K>, keep: &[&K]) -> (usize, usize) {
     let before = counts.keys.len();
-    let others = counts.keys.iter().filter(|(k, _)| !keep.contains(k));
-    let lowest = others.map(|(_, (_, n))| *n).min();
+    let others = counts.keys.iter().filter(|(k, e)| droppable(*k, e.2, keep));
+    let lowest = others.map(|(_, e)| e.1).min();
     if let Some(lowest) = lowest.filter(|l| counts.floor.is_none_or(|f| *l < f)) {
-        counts
-            .keys
-            .retain(|k, (_, n)| *n > lowest || keep.contains(&k));
-        let gone = u64::try_from(before.saturating_sub(counts.keys.len())).unwrap_or(u64::MAX);
-        let each = u64::from(lowest.max(1));
-        counts.dropped = counts.dropped.saturating_add(gone.saturating_mul(each));
+        if counts.shared.is_empty() {
+            counts.shared.resize(SHARED_SLOTS, (0, 0));
+        }
+        let Counts { keys, shared, .. } = counts;
+        keys.retain(|k, (_, n, origin)| {
+            let gone = *n <= lowest && droppable(k, *origin, keep);
+            let slot = match origin {
+                Origin::Slot(s) if gone => shared.get_mut(usize::from(*s)),
+                _ => None,
+            };
+            if let Some(t) = slot {
+                t.1 = t.1.saturating_add(lowest.max(1));
+            }
+            !gone
+        });
     }
     (before, counts.keys.len())
 }

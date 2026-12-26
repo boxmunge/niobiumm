@@ -98,6 +98,18 @@ test("a new member creates a passkey on the enrolment page and lands on the app"
   });
   await page.waitForTimeout(500);
   expect(starts).toHaveLength(0);
+  // Nor by touching the field area: clicking its label or into the field, typing there or
+  // tabbing out of it is not a decision to sign up.
+  const field = step.locator("input");
+  await step.locator("label").click();
+  await field.click();
+  await field.press("End");
+  await field.pressSequentially("e");
+  await field.press("Backspace");
+  await field.press("Tab");
+  await page.waitForTimeout(500);
+  expect(starts).toHaveLength(0);
+  await expect(field).toHaveValue("Eve");
   const button = step.locator("button");
   const started = page.waitForResponse((r) => new URL(r.url()).pathname === `${PAGE}/start`);
   await button.click();

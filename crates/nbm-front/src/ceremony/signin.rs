@@ -14,7 +14,9 @@ use crate::http::api_error::{ApiError, PageCode};
 use crate::http::state::AppState;
 use crate::log::{Level, Line, Logger};
 use crate::mw::request_id::{ClientIp, RequestId};
+use crate::oidc::authorize::resume::clearing;
 use crate::oidc::authorize::txn::Pending;
+use crate::oidc::enrolment;
 use crate::pages::{respond, CeremonyView, Page, PageCtx};
 use crate::realm_ctx::RealmCtx;
 use crate::session::{self, cookie};
@@ -59,8 +61,18 @@ async fn page(
     let pending = open
         .as_ref()
         .and_then(|o| Pending::from_data(&o.data).map(|p| (o, p)));
+    // A sign-up this browser never acted on is not carried on here (see `enrolment::stray`):
+    // the page drops it, so its finish goes to the account page.
+    let mut adopt = true;
     if let Some((txn, p)) = pending {
-        match confirm(&state, &realm, &headers, txn, &p).await {
+        let found = match confirm(&state, &realm, &headers, txn, &p).await {
+            Ok(None) => enrolment::stray(&state, &realm, &headers).await.map(|s| {
+                adopt = !s;
+                None
+            }),
+            found => found,
+        };
+        match found {
             Ok(Some(view)) => return respond(&Page::SignIn(view), &ctx, &realm.logger),
             Ok(None) => {}
             Err(e) => {
@@ -75,12 +87,17 @@ async fn page(
     let view = CeremonyView {
         start_token: entry.start.clone(),
         finish_token: entry.finish.clone(),
-        txn: open.map(|p| p.id),
+        txn: open.filter(|_| adopt).map(|p| p.id),
         script: Some(CLIENT_JS),
         script_msgs: CORE_MSGS,
         confirm: None,
     };
-    entry.seal(respond(&Page::SignIn(view), &ctx, &realm.logger))
+    let resp = entry.seal(respond(&Page::SignIn(view), &ctx, &realm.logger));
+    if adopt {
+        resp
+    } else {
+        clearing(&realm, resp)
+    }
 }
 
 /// Confirm mode: a pending authorization that needs a fresh ceremony, in a browser that
@@ -131,26 +148,34 @@ async fn start(
     body: JsonBody,
 ) -> Response {
     let req: StartReq = or_return!(api::parse(&body.0));
-    let pre = cookie::pre_value(&headers);
     let form = FormPurpose::CeremonyStart;
-    let pre = or_return!(api::guard(
-        state.mac(),
-        &realm,
-        &headers,
-        form,
-        pre,
-        &req.form_token
-    ));
+    let bound = or_return!(pre_bound(&state, &realm, &headers, form, &req.form_token));
     begin(
         &state,
         &realm,
         &ip,
         &rid,
         "/r/{realm}/sign-in/start",
-        cookie::hash(pre),
+        bound,
         None,
     )
     .await
+}
+
+/// The hash of the pre-session cookie that `token`, a form token for `form`, is bound to, once
+/// [`api::guard`] accepts it: what a ceremony start or finish binds its ceremony to.
+///
+/// # Errors
+/// The guard's refusal.
+pub(crate) fn pre_bound(
+    state: &AppState,
+    realm: &RealmCtx,
+    headers: &HeaderMap,
+    form: FormPurpose,
+    token: &str,
+) -> Result<[u8; 32], Response> {
+    let pre = cookie::pre_value(headers);
+    api::guard(state.mac(), realm, headers, form, pre, token).map(cookie::hash)
 }
 
 /// Starts a discoverable sign-in bound to `bound` and answers its id and options; `route` is
@@ -318,14 +343,24 @@ pub(crate) fn run(
 
 /// Where a finished sign-in goes: the pending authorization the page was opened for, or the
 /// account page. A transaction the page had but the cookie no longer holds, or holds under
-/// another id, is answered with its own message; the session stands either way.
-fn outcome(realm: &RealmCtx, state: &AppState, headers: &HeaderMap, txn: Option<&str>) -> Response {
+/// another id, is answered with its own message; the session stands either way. A sign-up
+/// the browser never acted on goes to the account page too, and is dropped.
+async fn outcome(
+    (realm, state, rid): (&RealmCtx, &AppState, &RequestId),
+    headers: &HeaderMap,
+    txn: Option<&str>,
+) -> Response {
     let slug = &realm.slug;
     let refusal = |code| ApiError::of(code).into_response(StatusCode::CONFLICT);
+    let account = || api::ok(&json!({"next": format!("/r/{slug}/account")}));
     match (txn, realm.open_authz(state.mac(), headers)) {
-        (None, _) => api::ok(&json!({"next": format!("/r/{slug}/account")})),
+        (None, _) => account(),
         (Some(t), Some(open)) if open.id == t => {
-            api::ok(&json!({"next": format!("/r/{slug}/{AUTHZ_CONTINUE}")}))
+            match enrolment::stray(state, realm, headers).await {
+                Ok(false) => api::ok(&json!({"next": format!("/r/{slug}/{AUTHZ_CONTINUE}")})),
+                Ok(true) => clearing(realm, account()),
+                Err(e) => engine::unavailable(realm, FINISH_ROUTE, rid, &e),
+            }
         }
         (Some(_), Some(_)) => refusal(PageCode::SigninReplaced),
         (Some(_), None) => refusal(PageCode::SigninStale),
@@ -343,15 +378,7 @@ async fn finish(
 ) -> Response {
     let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
-    let pre = cookie::pre_value(&headers);
-    let pre = or_return!(api::guard(
-        state.mac(),
-        &realm,
-        &headers,
-        form,
-        pre,
-        &req.form_token
-    ));
+    let bound = or_return!(pre_bound(&state, &realm, &headers, form, &req.form_token));
     let (plan, cookie_value, absolute) =
         match Plan::gather(&realm, &headers, &ip, &rid, req.credential).await {
             Ok(v) => v,
@@ -364,13 +391,13 @@ async fn finish(
         FINISH_ROUTE,
         CeremonyKind::Authenticate,
         &req.ceremony,
-        cookie::hash(pre),
+        bound,
         move |tx, row| run(tx, row, plan, |_, _, _| Ok(Some((vec![], vec![])))),
     )
     .await;
     match done {
         Ok(Ok(())) => {
-            let resp = outcome(&realm, &state, &headers, req.txn.as_deref());
+            let resp = outcome((&realm, &state, &rid), &headers, req.txn.as_deref()).await;
             with_session(resp, &realm, &cookie_value, absolute)
         }
         Ok(Err(_)) => rp::passkey_failed(&realm),

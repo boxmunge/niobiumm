@@ -419,8 +419,9 @@ fn enrolment_script_lint() {
     }
     assert!(register.contains("ui.say(\"msg.unsupported\")"));
     assert_eq!(register.matches("whileIdle(").count(), 1);
-    // On the enrolment page the ceremony starts only from the person's pointerdown or
-    // keydown: the start on load and the idle refresh are on the invite page's branch only.
+    // On the enrolment page the ceremony starts only from a press of the button itself
+    // (pointerdown, or Enter or Space keydown), never from the field around it: the start on
+    // load and the idle refresh are on the invite page's branch only.
     let (press_branch, load_branch) = (
         register
             .find("if (onPress) {")
@@ -429,13 +430,19 @@ fn enrolment_script_lint() {
     );
     let branch = &register[press_branch..load_branch];
     assert!(
-        branch.contains("addEventListener(\"pointerdown\", prepare)"),
+        branch.contains("button.addEventListener(\"pointerdown\", prepare);"),
         "{branch}"
     );
     assert!(
-        branch.contains("addEventListener(\"keydown\", prepare)"),
+        branch.contains("button.addEventListener(\"keydown\", (e) => {"),
         "{branch}"
     );
+    assert!(
+        branch.contains("if (e.key === \"Enter\" || e.key === \" \") prepare();"),
+        "{branch}"
+    );
+    assert!(!branch.contains("step.addEventListener"), "{branch}");
+    assert_eq!(branch.matches("addEventListener(").count(), 2, "{branch}");
     assert!(!branch.contains("await ceremony.begin()"), "{branch}");
     assert!(!branch.contains("whileIdle("), "{branch}");
     assert!(register.find("await ceremony.begin()").unwrap() > load_branch);

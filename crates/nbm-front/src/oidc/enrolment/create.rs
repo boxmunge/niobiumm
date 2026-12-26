@@ -8,6 +8,7 @@ use super::{bound, grantable, live};
 use crate::ceremony::api::{self, JsonBody};
 use crate::ceremony::invite::{self, Registration};
 use crate::ceremony::redeem::{self, Asked, Redeems};
+use crate::ceremony::signin;
 use crate::ceremony::{engine, AUTHZ_CONTINUE};
 use crate::cookies::FormPurpose;
 use crate::http::api_error::{ApiError, PageCode};
@@ -17,9 +18,7 @@ use crate::oidc::authorize::txn::Pending;
 use crate::rate::{self, Decision, FailureBucket, Levels, RateKey};
 use crate::rate_browser::BrowserKey;
 use crate::realm_ctx::RealmCtx;
-use crate::session::cookie;
 use axum::extract::{Path, State};
-use axum::http::header::SET_COOKIE;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
@@ -98,9 +97,8 @@ pub(super) async fn opened(
 ) -> Result<(LiveEnrolment, [u8; 32]), Response> {
     let req: StartReq = api::parse(&body.0)?;
     let form = FormPurpose::CeremonyStart;
-    let pre = cookie::pre_value(headers);
-    let pre = api::guard(state.mac(), realm, headers, form, pre, &req.form_token)?;
-    let (ip_key, browser_key) = (RateKey::Ip(ip.rate_key()), BrowserKey(cookie::hash(pre)));
+    let bound = signin::pre_bound(state, realm, headers, form, &req.form_token)?;
+    let (ip_key, browser_key) = (RateKey::Ip(ip.rate_key()), BrowserKey(bound));
     let levels = Levels {
         ip: (FailureBucket::InviteInvalidIp, &ip_key),
         browser: &browser_key,
@@ -112,7 +110,7 @@ pub(super) async fn opened(
         return Err(api::throttled(retry_after));
     }
     match target(state, realm, headers, &req.txn).await {
-        Ok(Some((_, e))) => Ok((e, cookie::hash(pre))),
+        Ok(Some((_, e))) => Ok((e, bound)),
         Ok(None) => Err(refuse(realm, rid, route, &levels).await),
         Err(e) => Err(engine::unavailable(realm, route, rid, &e)),
     }
@@ -191,17 +189,14 @@ async fn finish(
 ) -> Response {
     let req: FinishReq = or_return!(api::parse(&body.0));
     let form = FormPurpose::CeremonyFinish;
-    let pre = cookie::pre_value(&headers);
-    let pre = or_return!(api::guard(
-        state.mac(),
+    let bound = or_return!(signin::pre_bound(
+        &state,
         &realm,
         &headers,
         form,
-        pre,
         &req.form_token
     ));
     let name = or_return!(invite::checked(&req.display_name, &req.credential));
-    let bound = cookie::hash(pre);
     let route = FINISH_ROUTE;
     let found = claimable(
         &state,
@@ -240,12 +235,12 @@ async fn finish(
     match done {
         Ok(Ok(())) => {
             let next = format!("/r/{}/{AUTHZ_CONTINUE}?txn={}", realm.slug, req.txn);
-            let mut resp = api::ok(&json!({ "next": next }));
-            resp.headers_mut().append(
-                SET_COOKIE,
-                cookie::set_session(&cookie_value, &realm.slug, absolute),
-            );
-            resp
+            signin::with_session(
+                api::ok(&json!({ "next": next })),
+                &realm,
+                &cookie_value,
+                absolute,
+            )
         }
         Ok(Err(_)) => uniform(),
         Err(r) => r,

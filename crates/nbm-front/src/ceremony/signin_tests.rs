@@ -107,7 +107,9 @@ fn authz_for(front: &Front, id: &str, lifetime: i64) -> String {
         id: id.to_owned(),
         created_at: now,
         expires_at: now + lifetime,
-        data: json!({}),
+        // A pending authorization without an enrolment.
+        data: json!({"c": "cl_01jf0000000000000000000000", "u": "https://app.example.com/cb",
+                     "sp": false, "so": false, "x": "x", "f": false}),
     };
     front.state.mac().seal(TxnPurpose::Authz, &payload).unwrap()
 }

@@ -140,6 +140,19 @@ pub async fn pending(
     Ok(live(realm, b.pending.client, b.enrolment).await?.is_some())
 }
 
+/// Whether the browser's transaction carries an enrolment that [`pending`] does not hold: a
+/// page other than the enrolment page's own never carries such a transaction on.
+///
+/// # Errors
+/// As [`pending`].
+pub async fn stray(
+    state: &AppState,
+    realm: &RealmCtx,
+    headers: &HeaderMap,
+) -> Result<bool, NbmError> {
+    Ok(bound(state, realm, headers)?.is_some() && !pending(state, realm, headers).await?)
+}
+
 /// Enrolment `id`, while it is live, `client` created it and still has `enrolment`.
 ///
 /// # Errors
@@ -209,6 +222,9 @@ mod create_tests;
 #[cfg(test)]
 #[path = "harness_tests.rs"]
 pub(crate) mod harness;
+#[cfg(test)]
+#[path = "held_tests.rs"]
+mod held_tests;
 #[cfg(test)]
 #[path = "page_tests.rs"]
 mod page_tests;

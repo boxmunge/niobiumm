@@ -129,7 +129,10 @@ fn assemble(state: AppState, realm_routes: Router<AppState>) -> Router {
         // `.layer` wraps what is already there: the last call is the outermost layer.
         .layer(admission::layer())
         .layer(body_limit::layer())
-        .layer(source_share::layer(log.clone()))
+        .layer(source_share::layer_with(
+            log.clone(),
+            source_share::ShareLimits::PRODUCTION,
+        ))
         // Outside the source share, so a request with no forwarded address gets the
         // misconfiguration answer, never a share's `503`.
         .layer(client_ip::layer(log.clone(), gate::misconfigured))

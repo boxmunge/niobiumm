@@ -273,7 +273,7 @@ fn caps_and_counts_follow_the_window() {
 
 #[test]
 fn the_stated_memory_bound_covers_the_key_budget() {
-    let entry = std::mem::size_of::<(BrowserKey, (i64, u32))>() + 1;
+    let entry = std::mem::size_of::<(BrowserKey, (i64, u32, Origin))>() + 1;
     // A hash table holds at most about 2.3 slots per entry (7/8 load, power-of-two sizes).
     let worst = MAX_COUNTED_KEYS * 23 / 10 * entry;
     assert!(u64::try_from(worst).unwrap() <= MAX_COUNTS_BYTES, "{worst}");
@@ -436,7 +436,7 @@ fn one_ipv6_allocation_cannot_lock_new_addresses_out_of_a_writing_limiter() {
 }
 
 #[test]
-fn a_member_key_new_in_the_window_is_let_through_by_a_full_table() {
+fn a_member_key_new_in_the_window_is_counted_by_a_full_table() {
     let budget = KeyBudget::new(Logger::capture().0);
     let volume = VolumeLimiters::new(&budget);
     let a = realm_n(1);
@@ -448,12 +448,22 @@ fn a_member_key_new_in_the_window_is_let_through_by_a_full_table() {
         l.allow_from(&a, &v4(60_000 + net, 1), T0, limit);
     }
     let full = l.keys(&a);
-    for m in 0..200u32 {
-        let id = format!("01jf{m:0>22}");
-        let member = RateKey::User(nbm_types::UserId::parse(&id).unwrap());
-        assert_eq!(l.allow(&a, &member, T0, limit), Decision::Allowed);
+    let members: Vec<_> = (0..200u32)
+        .map(|m| RateKey::User(nbm_types::UserId::parse(&format!("01jf{m:0>22}")).unwrap()))
+        .collect();
+    // Each member is let through up to its limit and refused past it, its key held past the
+    // realm's share.
+    for member in &members {
+        for _ in 0..limit {
+            assert_eq!(l.allow(&a, member, T0, limit), Decision::Allowed);
+        }
+        assert!(matches!(
+            l.allow(&a, member, T0, limit),
+            Decision::Throttled { .. }
+        ));
     }
-    assert_eq!(l.keys(&a), full);
+    assert_eq!(l.keys(&a), full + members.len());
+    assert_eq!(budget.used(), l.keys(&a));
 }
 
 #[test]

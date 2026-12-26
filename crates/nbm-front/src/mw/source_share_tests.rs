@@ -529,6 +529,36 @@ async fn a_request_runs_as_its_store_queue_source() {
     assert_eq!(QueueSource::current(), None);
 }
 
+#[tokio::test]
+async fn an_authenticated_client_is_a_store_queue_source_of_its_own() {
+    let (log, _) = Logger::capture();
+    let who = |Extension(t): Extension<ShareTicket>| async move {
+        let before = QueueSource::current();
+        assert!(t.to_client(realm(), app_client()).await.is_ok());
+        format!("{before:?} {:?}", QueueSource::current())
+    };
+    let app = Router::new()
+        .route("/r/shop/token", post(who))
+        .layer(layer_with(log, LIMITS));
+    let ask = |ip: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = with_ip(HttpRequest::post("/r/shop/token"), ip);
+            let body = app.oneshot(req).await.unwrap().into_body();
+            let body = axum::body::to_bytes(body, 1 << 10).await.unwrap();
+            String::from_utf8(body.to_vec()).unwrap()
+        }
+    };
+    let (a, b) = (ask("192.0.2.1").await, ask("192.0.2.2").await);
+    let ((a_before, a_after), (_, b_after)) =
+        (a.split_once(' ').unwrap(), b.split_once(' ').unwrap());
+    let of = |ip: &str| format!("{:?}", Some(QueueSource::of(ip.parse().unwrap())));
+    assert_eq!(a_before, of("192.0.2.1"));
+    assert_ne!(a_after, a_before);
+    // One source whatever address the client sends from.
+    assert_eq!(a_after, b_after);
+}
+
 /// [`LIMITS`] with room for a whole page as an answer.
 const PAGE_LIMITS: ShareLimits = ShareLimits {
     response_bytes: 1 << 20,

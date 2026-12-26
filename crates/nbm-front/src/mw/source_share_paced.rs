@@ -1,6 +1,6 @@
 //! An answer handed to the connection in pieces, counted for only as long as front holds it.
-use super::{wiring_bug, Held, Shares, CHUNK};
-use crate::log::{Level, Line, Logger};
+use super::{warn_once, wiring_bug, Held, Shares, CHUNK};
+use crate::log::Logger;
 use crate::rate::lock;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::http::request::Parts;
@@ -94,17 +94,9 @@ fn watch(left: Weak<Mutex<Left>>, done: Arc<Notify>, log: Logger) {
             let held = g.held.take();
             drop(g);
             drop(held);
-            log.emit_coalesced(
-                "answer_write_stalled",
-                Line::new(
-                    Level::Warn,
-                    "answer_write_stalled",
-                    format!(
-                        "a connection took no part of its answer for {}s; the answer was let go and the connection ended",
-                        WRITE_IDLE.as_secs()
-                    ),
-                ),
-            );
+            let secs = WRITE_IDLE.as_secs();
+            let what = format!("a connection took no part of its answer for {secs}s; the answer was let go and the connection ended");
+            warn_once(&log, "answer_write_stalled", what);
             return;
         }
     });

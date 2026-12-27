@@ -5,10 +5,11 @@
     clippy::indexing_slicing
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, REALM_A, REALM_B};
 use crate::cache::restore::NotReadyState;
 use nbm_store::witness::{witness_gen_path, write_gen, write_head};
-use nbm_store::{create_store, Head, STORE_SCHEMA};
+use nbm_store::{Head, STORE_SCHEMA};
 use std::fs;
 
 const AWAITING: Opened = Opened::NotReady(NotReadyState::AwaitingFinalise);
@@ -155,7 +156,7 @@ fn missing_head_counts_as_zero() {
 fn schema_too_new_store_too_new() {
     let rt = rt();
     let e = env(true);
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA) + 1],
@@ -170,7 +171,7 @@ fn schema_too_new_store_too_new() {
 fn unmigrated_store_is_not_ready() {
     let rt = rt();
     let e = env(true);
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA) - 1],
@@ -180,7 +181,7 @@ fn unmigrated_store_is_not_ready() {
     assert_eq!(e.state(&rt), AWAITING);
     assert!(e.failures()[0].contains("store_not_migrated"));
     // Admin's migration changes the store, not the witness: the verdict must not stick.
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA)],
@@ -421,7 +422,55 @@ fn unsteady_main_file_beside_frames_is_not_cached() {
     };
     assert_eq!(err.code, nbm_types::ErrorCode::Internal);
     assert!(e.failures().is_empty());
-    fs::remove_file(&wal).unwrap();
+    fs::write(&wal, b"").unwrap();
     fs::write(&path, &whole).unwrap();
     assert!(e.state(&rt).is_ready());
+}
+
+#[test]
+fn a_store_admin_has_not_opened_waits_and_serves_once_admin_has_without_a_restart() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    let side = |s: &str| e.paths.stores_dir().join(format!("{}.sqlite{s}", e.id));
+    for s in ["-wal", "-shm"] {
+        fs::remove_file(side(s)).unwrap();
+    }
+    let Err(err) = rt.block_on(e.stores.get(&e.id)) else {
+        panic!("a store without its side files was opened")
+    };
+    assert_eq!(err.code, nbm_types::ErrorCode::Internal);
+    assert!(
+        err.message.contains("waiting for admin to open the store"),
+        "{}",
+        err.message
+    );
+    let warned = e.cap.lines().into_iter().any(|l| {
+        l["event"] == "store_waiting"
+            && l["level"] == "warn"
+            && l["msg"]
+                .as_str()
+                .unwrap()
+                .contains("check that admin is running")
+    });
+    assert!(warned, "{:?}", e.cap.lines());
+    // Front made neither file, so admin can still open both for writing.
+    assert!(!side("-wal").exists() && !side("-shm").exists());
+    drop(nbm_store::open_store(&path, &e.id, nbm_store::OpenMode::Admin).unwrap());
+    assert!(e.state(&rt).is_ready());
+}
+
+#[test]
+fn a_symlinked_store_beside_frames_is_not_ready_rather_than_unreadable() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    nbm_testkit::raw_store(&path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+    let aside = path.with_extension("orig");
+    fs::rename(&path, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    assert!(!e.state(&rt).is_ready());
 }

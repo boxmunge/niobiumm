@@ -142,9 +142,7 @@ struct Callback<'a> {
     rid: RequestId,
 }
 
-fn internal(message: &str) -> NbmError {
-    NbmError::internal(message, "report this as a bug")
-}
+use crate::bug as internal;
 
 impl Callback<'_> {
     /// The realm's one gate client.

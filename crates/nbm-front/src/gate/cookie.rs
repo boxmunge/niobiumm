@@ -23,9 +23,7 @@ const CLEAR_TXN: HeaderValue = HeaderValue::from_static(
     "__Host-bm-gate-txn=; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
 );
 
-fn internal(message: &str) -> NbmError {
-    NbmError::internal(message, "report this as a bug")
-}
+use crate::bug as internal;
 
 /// The gate cookie's value: sent exactly once by its exact name, and 43 base64url characters.
 #[must_use]

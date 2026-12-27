@@ -338,6 +338,8 @@ jobs:
           name: sbom-amd64
           path: ${{ runner.temp }}/sbom
           if-no-files-found: error
+      # enrol.rs asserts 2 (what boxmunge sets): admin must write a store front has opened.
+      - run: sudo -n sysctl -w fs.protected_regular=2
       # The idle memory budgets and the containment proof run in proofs.yml (nightly, dispatch).
       - run: NBM_IMAGE=niobiumm:ci NBM_SECCOMP_DIR="$GITHUB_WORKSPACE/deploy/seccomp" cargo test -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1 --skip idle_rss_within_budget_64_realms --skip containment_proof_in_containers
   browser-smoke:

@@ -453,6 +453,7 @@ mod tests {
         let path = std::fs::canonicalize(dir.path()).unwrap().join("s.sqlite");
         let realm = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
         create_store(&path, &realm, [7; 32]).unwrap();
+        drop(open_store(&path, &realm, OpenMode::Admin).unwrap());
         let store = open_store(&path, &realm, OpenMode::Front).unwrap();
         let n = query.matches('?').count();
         let args = vec![rusqlite::types::Value::Null; n];

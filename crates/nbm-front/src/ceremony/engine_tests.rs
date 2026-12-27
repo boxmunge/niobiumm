@@ -49,7 +49,7 @@ pub(crate) async fn begin(front: &Front, realm: &RealmCtx, bound: [u8; 32]) -> S
 }
 
 fn audit_events(front: &Front) -> Vec<String> {
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c.prepare("SELECT event FROM audit ORDER BY seq").unwrap();
     s.query_map([], |r| r.get(0))
         .unwrap()
@@ -276,7 +276,7 @@ async fn finish_counter_regression_flags_and_audits() {
         audit_events(&front),
         ["signin.failed", "credential.counter_regression"]
     );
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let (actor, target, details, ip_text): (Option<String>, Option<String>, String, String) = c
         .query_row(
             "SELECT actor_id, target, details, source_ip FROM audit WHERE seq = 1",

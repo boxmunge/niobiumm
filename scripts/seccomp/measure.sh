@@ -146,6 +146,8 @@ canary() {
     "$image" healthcheck front > /dev/null 2>&1 || true
 }
 canary 64198
+# enrol.rs asserts fs.protected_regular=2 (what boxmunge sets).
+sudo -n sysctl -w fs.protected_regular=2 > /dev/null
 NBM_IMAGE=$image NBM_SECCOMP_DIR=$out/logmode \
   cargo test --locked -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1 --skip seccomp:: \
     --skip idle_rss_within_budget_64_realms --skip containment_proof_in_containers

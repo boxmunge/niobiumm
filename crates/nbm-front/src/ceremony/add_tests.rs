@@ -21,7 +21,7 @@ fn count(front: &Front, table: &str) -> i64 {
 }
 
 fn events(front: &Front) -> Vec<String> {
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c
         .prepare("SELECT event_json FROM journal_outbox ORDER BY staging_id")
         .unwrap();

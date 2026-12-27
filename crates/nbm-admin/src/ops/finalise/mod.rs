@@ -17,6 +17,7 @@ pub(crate) use checks::content_detail;
 pub(crate) use members::path as members_path;
 pub(crate) use steps::run_steps;
 
+use super::apply::refuse_state;
 use super::commit_op::{internal, Requester};
 use super::read::{inspect_realm, resolve};
 use super::realm_op::intent_conflict;
@@ -180,7 +181,8 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
         Some(_) => return Err(intent_conflict(&slug)),
         None => {}
     }
-    match inspect_realm(ctx, id, false).await.state {
+    let found = inspect_realm(ctx, id, false).await;
+    match found.state {
         RealmState::AwaitingFinalise => {}
         RealmState::Ready => {
             // Its files read as ready, yet it is still set aside: the release after a
@@ -200,7 +202,7 @@ pub async fn restore_finalise(ctx: &Ctx, req: &Request) -> Result<Value, NbmErro
                 "Nothing to finalise: put a snapshot back first, then run restore.finalise.",
             ));
         }
-        RealmState::Starting => return Err(super::apply::refuse_state(RealmState::Starting)),
+        RealmState::Starting => return Err(refuse_state(found.state, found.unsettled.as_deref())),
         state => return Err(not_ready(&slug, state.as_str())),
     }
     // A snapshot taken by an earlier version is put in WAL mode before any check reads it.

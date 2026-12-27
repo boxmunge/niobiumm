@@ -327,10 +327,13 @@ impl Server {
         let mut background = Vec::new();
         let accept = self.accept_loop();
         tokio::pin!(accept, shutdown);
+        let stop;
         let cut_short = loop {
             tokio::select! {
                 r = &mut accept => return r,
                 () = &mut shutdown => {
+                    // Every stop-time budget counts from here (`shutdown_flush`).
+                    stop = tokio::time::Instant::now();
                     // First of all, so a kill that lands while the work winds down charges
                     // no realm.
                     let on = self.ctx.starting.is_on();
@@ -382,7 +385,7 @@ impl Server {
         eprintln!("admin: shutting down; flushing staged events");
         #[cfg(feature = "test-hooks")]
         crate::startup::test_hold(&self.ctx.paths, "final-flush").await;
-        let flushed = final_flush(&self.ctx).await;
+        let flushed = final_flush(&self.ctx, stop).await;
         if cut_short {
             crate::start_note::clear(&self.ctx.paths);
         }
@@ -402,9 +405,9 @@ impl Server {
     }
 }
 
-async fn final_flush(ctx: &Ctx) -> Result<(), NbmError> {
+async fn final_flush(ctx: &Ctx, stop: tokio::time::Instant) -> Result<(), NbmError> {
     use crate::shutdown_flush::{shutdown_flush, PER_REALM, TOTAL};
-    let missed = shutdown_flush(ctx, PER_REALM, TOTAL).await;
+    let missed = shutdown_flush(ctx, PER_REALM, TOTAL, stop).await;
     if missed.is_empty() {
         return Ok(());
     }

@@ -227,7 +227,7 @@ fn effects_apply_and_report_missing_subjects() {
 
         assert_eq!(restore::credential_count(tx)?, 3);
         let c = cred_of(tx, A);
-        assert!(restore::credential_exists(tx, &c)?);
+        assert!(credential_exists(tx, &c)?);
         assert!(restore::apply(
             tx,
             &Effect::DeleteCredential {
@@ -237,7 +237,7 @@ fn effects_apply_and_report_missing_subjects() {
             1
         )?);
         assert_eq!(restore::credential_count(tx)?, 2);
-        assert!(!restore::credential_exists(tx, &c)?);
+        assert!(!credential_exists(tx, &c)?);
         assert!(restore::apply(
             tx,
             &Effect::DeleteCredentials { user: A },
@@ -370,9 +370,10 @@ fn integrity_check_finds_damaged_page() {
             ),
         );
     }
-    drop(s); // closing the last connection folds the WAL into the main file
-             // The last page of the file may be benign, so damage the last leaf page of `users`
-             // (found through dbstat): its first 64 bytes are the page header and cell pointers.
+    s.checkpoint_truncate().unwrap();
+    drop(s);
+    // The last page of the file may be benign, so damage the last leaf page of `users`
+    // (found through dbstat): its first 64 bytes are the page header and cell pointers.
     let (pageno, page): (i64, i64) = {
         let c = rusqlite::Connection::open_with_flags(
             &path,
@@ -463,4 +464,17 @@ fn purging_a_role_drops_it_from_pending_invites_only() {
         "SELECT count(*) FROM user_roles WHERE role = 'editor'",
     );
     assert_eq!(held, 0);
+}
+
+/// Whether a credential row with this credential id exists.
+fn credential_exists(tx: &rusqlite::Transaction, cred: &[u8]) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    tx.query_row(
+        "SELECT 1 FROM credentials WHERE credential_id = ?1",
+        [cred],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
+    .map_err(|e| StoreError::sqlite(tx, e))
 }

@@ -44,9 +44,7 @@ fn origin_of(uri: &RedirectUri) -> Result<Origin, NbmError> {
     Origin::parse(&format!("https://{host}"))
 }
 
-fn internal(message: String) -> NbmError {
-    NbmError::internal(message, "report this as a bug")
-}
+use crate::bug as internal;
 
 /// The confirmation page. A browser with no session cookie gets its pre cookie (reused or
 /// minted) so the token has something to bind to; nothing is stored.

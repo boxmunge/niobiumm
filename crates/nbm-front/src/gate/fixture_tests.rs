@@ -18,7 +18,6 @@ use axum::http::{HeaderMap, Request, StatusCode};
 use nbm_store::{write_config, ClientKind, GateRouteEntry, RoleEntry, RoleState};
 use nbm_types::{ClientId, Clock, Host, RedirectUri, RoleName, RouteId, Ulid};
 use rusqlite::types::Value as Sql;
-use rusqlite::Connection;
 use tower::ServiceExt;
 
 pub const SITE: &str = "site.example.com";
@@ -199,7 +198,7 @@ pub async fn send(
 
 /// Every row of every table of the store at `path`.
 pub fn snapshot(path: &std::path::Path) -> Vec<String> {
-    let c = Connection::open(path).unwrap();
+    let c = nbm_testkit::raw_store(path).unwrap();
     let mut names = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .unwrap();

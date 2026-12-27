@@ -47,6 +47,7 @@ pub mod restore;
 pub mod role_purge;
 mod schema;
 pub mod sessions;
+pub mod side_files;
 pub mod snapshot;
 pub mod stats;
 pub mod to_wal;
@@ -68,7 +69,7 @@ pub use migrate::migrate_with;
 pub use migrate::{compiled_migrations, migrate, MigrateOutcome, Migration};
 #[cfg(feature = "test-hooks")]
 pub use open::create_store_at;
-pub use open::{create_store, open_store, open_store_keeping_wal, OpenMode, Store};
+pub use open::{create_store, open_store, OpenMode, Store};
 pub use open_conns::{is_busy, read_outside_sqlite};
 pub use pool::Pool;
 pub use registry::{

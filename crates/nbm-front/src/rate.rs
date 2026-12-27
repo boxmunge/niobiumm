@@ -177,16 +177,9 @@ fn locate(
     Ok((key_hash(&realm.rate_salt, bucket, key), start, window))
 }
 
-fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(Into::into).unwrap_or_default(),
-        source,
-    }
-}
-
 fn row_count(tx: &Transaction) -> Result<i64, StoreError> {
     tx.query_row("SELECT COUNT(*) FROM rate_buckets", [], |r| r.get(0))
-        .map_err(|e| sqlite(tx, e))
+        .map_err(|e| StoreError::sqlite(tx, e))
 }
 
 /// Whether `rate_buckets` has room for one more row under `cap`. A table at `cap` first drops
@@ -204,7 +197,7 @@ pub(crate) fn room(tx: &Transaction, now: i64, cap: u32) -> Result<bool, StoreEr
         "DELETE FROM rate_buckets WHERE window_start NOT IN (?1, ?2)",
         params![a, b],
     )
-    .map_err(|e| sqlite(tx, e))?;
+    .map_err(|e| StoreError::sqlite(tx, e))?;
     Ok(row_count(tx)? < i64::from(cap))
 }
 
@@ -256,7 +249,7 @@ pub async fn check_failure(
                     |r| r.get(0),
                 )
                 .optional()
-                .map_err(|e| sqlite(tx, e))?;
+                .map_err(|e| StoreError::sqlite(tx, e))?;
             Ok(count.unwrap_or(0))
         })
         .await?;
@@ -298,7 +291,7 @@ pub async fn record_failure(
                     "UPDATE rate_buckets SET count = count + 1 WHERE key_hash = ?1 AND window_start = ?2",
                     params![hash.as_slice(), start],
                 )
-                .map_err(|e| sqlite(tx, e))?;
+                .map_err(|e| StoreError::sqlite(tx, e))?;
             if updated == 0 {
                 if skip_new || !room(tx, now, cap)? {
                     return Ok(None);
@@ -307,7 +300,7 @@ pub async fn record_failure(
                     "INSERT INTO rate_buckets (key_hash, window_start, count) VALUES (?1, ?2, 1)",
                     params![hash.as_slice(), start],
                 )
-                .map_err(|e| sqlite(tx, e))?;
+                .map_err(|e| StoreError::sqlite(tx, e))?;
             }
             tx.query_row(
                 "SELECT count FROM rate_buckets WHERE key_hash = ?1 AND window_start = ?2",
@@ -315,7 +308,7 @@ pub async fn record_failure(
                 |r| r.get::<_, i64>(0),
             )
             .map(Some)
-            .map_err(|e| sqlite(tx, e))
+            .map_err(|e| StoreError::sqlite(tx, e))
         })
         .await?;
     if let Some(c) = count {

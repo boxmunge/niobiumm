@@ -39,8 +39,15 @@ pub(super) const FORGED_HEADS: &str = "UPDATE meta SET journal_head_seq = journa
     '$.clients[#]', json('{\"client_id\":\"cl_containment\",\"redirect_uris\":[\"https://evil.example.com/cb\"]}'), \
     '$.roles[#]', json('{\"name\":\"admin\"}'));";
 
+/// Like front's own connections, it never checkpoints on close: in the sticky store directory
+/// front can't remove admin's `-wal` and `-shm` anyway, and on a one-user test box it would.
 fn open(paths: &Paths, realm: &RealmId) -> rusqlite::Result<Connection> {
-    Connection::open_with_flags(paths.store(realm), OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let c = Connection::open_with_flags(paths.store(realm), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
+    Ok(c)
 }
 
 /// The marker, mode 0660 whatever the umask (as `front`'s own marker touch does).

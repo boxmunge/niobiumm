@@ -77,7 +77,7 @@ impl Front {
     }
 
     fn conn(&self) -> Connection {
-        let c = Connection::open(self.store_path()).unwrap();
+        let c = nbm_testkit::raw_store(self.store_path()).unwrap();
         c.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
         c
     }

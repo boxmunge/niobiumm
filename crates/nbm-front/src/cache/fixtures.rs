@@ -17,6 +17,17 @@ pub fn realm(s: &str) -> RealmId {
     RealmId::parse(s).unwrap()
 }
 
+/// Creates a store and opens it once as admin does, which makes the `-wal` and `-shm`
+/// front waits for before it opens a store.
+pub fn create_store(
+    path: &std::path::Path,
+    id: &RealmId,
+    gen: [u8; 32],
+) -> Result<(), nbm_store::StoreError> {
+    nbm_store::create_store(path, id, gen)?;
+    nbm_store::open_store(path, id, nbm_store::OpenMode::Admin).map(drop)
+}
+
 fn hash(c: char) -> Sha256Hex {
     Sha256Hex::parse(&c.to_string().repeat(64)).unwrap()
 }

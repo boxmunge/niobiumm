@@ -132,13 +132,6 @@ fn admin_busy(realm: &RealmCtx, witness_dir: &Path) -> Result<bool, StoreError> 
     }
 }
 
-fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(Into::into).unwrap_or_default(),
-        source,
-    }
-}
-
 /// An action's result: what it did, or why it refused.
 pub type Outcome<T> = Result<Effect<T>, Deny>;
 
@@ -170,17 +163,17 @@ fn in_tx<T>(
         return Ok((Err(Deny::AdminBusy), Vec::new()));
     }
     tx.execute_batch("SAVEPOINT admin_write")
-        .map_err(|e| sqlite(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     let effect = match f(tx, &actor, now)? {
         Ok(e) => e,
         Err(d) => {
             tx.execute_batch("ROLLBACK TO admin_write; RELEASE admin_write")
-                .map_err(|e| sqlite(tx, e))?;
+                .map_err(|e| StoreError::sqlite(tx, e))?;
             return Ok((Err(d), Vec::new()));
         }
     };
     tx.execute_batch("RELEASE admin_write")
-        .map_err(|e| sqlite(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     let origin = Origin {
         at: now,
         ..req.origin

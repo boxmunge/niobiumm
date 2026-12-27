@@ -299,3 +299,27 @@ async fn derive_state_matches_what_the_ops_report() {
         nbm_admin::RealmState::Ready
     );
 }
+
+/// A store swapped for a symbolic link beside a `-wal` with frames fails its checks
+/// (`awaiting_finalise`, `store_schema_tampered`), never `starting`.
+#[tokio::test]
+async fn a_store_swapped_for_a_link_beside_frames_fails_its_checks() {
+    let (env, _s) = two_realms().await;
+    nbm_testkit::raw_store(env.store_path(SHOP))
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+    let path = env.store_path(SHOP);
+    let aside = path.with_extension("orig");
+    std::fs::rename(&path, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    let admin = env.start_admin(LONG).await;
+    let h = ok("health", &admin.call("health", json!({})).await);
+    assert_eq!(
+        health_realm(&h, "shop")["state"],
+        "awaiting_finalise",
+        "{h}"
+    );
+    let warnings = health_realm(&h, "shop")["warnings"].to_string();
+    assert!(warnings.contains("store_schema_tampered"), "{h}");
+}

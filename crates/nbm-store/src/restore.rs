@@ -226,18 +226,6 @@ pub fn user_exists(tx: &Transaction, user: &str) -> Result<bool, StoreError> {
         .map_err(|e| StoreError::sqlite(tx, e))
 }
 
-/// Whether a credential row with this credential id exists.
-pub fn credential_exists(tx: &Transaction, cred: &[u8]) -> Result<bool, StoreError> {
-    tx.query_row(
-        "SELECT 1 FROM credentials WHERE credential_id = ?1",
-        [cred],
-        |_| Ok(()),
-    )
-    .optional()
-    .map(|r| r.is_some())
-    .map_err(|e| StoreError::sqlite(tx, e))
-}
-
 /// Marks the active users before a replay, in a TEMP table: no ids are held in a Rust
 /// collection. The store keeps temp tables in SQLite's memory (`temp_store=MEMORY`, as the
 /// containers have no writable temp directory), about one small row per active user.

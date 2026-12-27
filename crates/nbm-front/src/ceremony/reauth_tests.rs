@@ -85,7 +85,7 @@ async fn reauth_bumps_auth_time_and_audits_without_events() {
         front.query_i64("SELECT COUNT(*) FROM journal_outbox"),
         events_before
     );
-    let details: String = rusqlite::Connection::open(front.store_path())
+    let details: String = nbm_testkit::raw_store(front.store_path())
         .unwrap()
         .query_row(
             "SELECT details FROM audit WHERE event = 'signin.succeeded' ORDER BY seq DESC LIMIT 1",
@@ -126,7 +126,7 @@ async fn reauth_restricted_to_own_credentials() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     failed(&body);
     assert_eq!(auth_times(&front), before);
-    let reason: String = rusqlite::Connection::open(front.store_path())
+    let reason: String = nbm_testkit::raw_store(front.store_path())
         .unwrap()
         .query_row(
             "SELECT details FROM audit WHERE event = 'signin.failed' ORDER BY seq DESC LIMIT 1",

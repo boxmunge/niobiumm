@@ -65,7 +65,7 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     // An op journals the rows staged ahead of it only while free space stays at or above the
     // reserve's size: past one batch, it is refused and the rows stay staged.
     let member = "01jf0000000000000000000020";
-    rusqlite::Connection::open(env.store_path(SHOP))
+    nbm_testkit::raw_store(env.store_path(SHOP))
         .unwrap()
         .execute_batch(&format!(
             "INSERT INTO users VALUES ('{member}', randomblob(16), 'm', 'active', 0, 1, 1);"

@@ -44,8 +44,9 @@ fn main() -> ExitCode {
         Ok(rt) => {
             let code = rt.block_on(start(cli));
             // Store work still running (a long finalise step) is abandoned, not waited for:
-            // what it did is kept and the next call goes on from it.
-            rt.shutdown_timeout(std::time::Duration::from_secs(5));
+            // what it did is kept and the next call goes on from it. Admin's stop budgets
+            // (`shutdown_flush`) leave this 4 s inside docker's 30 s.
+            rt.shutdown_timeout(std::time::Duration::from_secs(4));
             code
         }
         Err(e) => fail(cli.role.name(), e),

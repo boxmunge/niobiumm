@@ -36,6 +36,13 @@ pub fn admin(path: &std::path::Path) -> Store {
     nbm_store::open_store(path, &realm(), OpenMode::Admin).unwrap()
 }
 
+/// A front connection, after an admin open (whatever its outcome) has made the `-wal` and
+/// `-shm` front needs.
+pub fn front(path: &std::path::Path) -> Store {
+    drop(nbm_store::open_store(path, &realm(), OpenMode::Admin));
+    nbm_store::open_store(path, &realm(), OpenMode::Front).unwrap()
+}
+
 /// Minimal self-cleaning temp dir (no extra dependency).
 pub mod tempfile_dir {
     use std::path::{Path, PathBuf};

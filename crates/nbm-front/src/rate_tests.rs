@@ -5,6 +5,7 @@
     clippy::indexing_slicing
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, sample_config, REALM_A, REALM_B};
 use crate::cache::restore::Opened;
 use crate::cache::store::RealmStores;
@@ -12,7 +13,7 @@ use crate::log::Logger;
 use crate::rate_browser::{BrowserFailures, BrowserKey};
 use crate::rate_table::KeyBudget;
 use nbm_store::witness::write_gen;
-use nbm_store::{create_store, Pool};
+use nbm_store::Pool;
 use nbm_testkit::snapshot::StoreSnapshot;
 use nbm_types::paths::Paths;
 use nbm_types::Clock;

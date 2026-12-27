@@ -32,7 +32,7 @@ pub const FLUSH_STOP_BYTES: u64 = RESERVE_BYTES.saturating_mul(2);
 
 /// Free bytes an op that removes access leaves when it journals the rows staged ahead of
 /// it: room for its own intent and lines, so its drain never runs the filesystem full.
-pub const REVOKE_MARGIN_BYTES: u64 = RESERVE_BYTES / 16;
+pub const REVOKE_MARGIN_BYTES: u64 = RESERVE_BYTES / 4;
 
 /// Free bytes under which the reserve is written.
 pub const ARM_BELOW_BYTES: u64 = 4 << 30;

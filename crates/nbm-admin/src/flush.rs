@@ -257,28 +257,32 @@ impl<'a> Gate<'a> {
 /// Journals every staged row of the realm, in bounded commits, and returns the new head.
 /// Blocking; the caller holds the realm lock and has checked the realm is ready. A key
 /// change's drain before its intent: like a plain flush it journals nothing while free space
-/// is under the flush stop, and it stops for time ([`FLUSH_BUDGET`]); either way it refuses,
-/// to be retried (the tick retries a due key change every tick).
+/// is under the flush stop, and it stops for time ([`FLUSH_BUDGET`]). Stopped for time, it
+/// refuses, to be retried. Stopped for space, it refuses (a scheduled rotation, which the
+/// tick retries every tick) unless the caller may `leave` the rest staged: its commit then
+/// takes at most one more batch ahead of its line (`commit_op::run_key_change`).
 ///
 /// # Errors
-/// As [`flush_realm`]; `conflict` when staged rows were still waiting for space or time.
+/// As [`flush_realm`]; `conflict` when staged rows were still waiting for time, or for space
+/// and the caller may not leave them.
 pub(crate) fn drain_blocking(
     paths: &Paths,
     id: RealmId,
     clock: &dyn Clock,
+    leave: bool,
 ) -> Result<Head, NbmError> {
     nbm_store::within(FLUSH_HARD_BUDGET, || {
         let mut store = crate::wal_verdict::open_checked(paths, &id)?;
         let mut gate = Gate::new(paths, id, crate::space::before_flush);
         let head = drain_into(paths, id, clock, &mut store, Pace::AtOnce, &mut gate)?;
-        if let Some(stop) = gate.stop {
+        if let Some(stop) = gate.stop.filter(|s| !(leave && *s == Stop::Space)) {
             let why = match stop {
-                Stop::Space => "free space for the journal is under the flush stop (health: journal_space_low), so they and this key change wait",
+                Stop::Space => "free space for the journal is under the flush stop (health: journal_space_low), so they and this scheduled key change wait; the tick retries it by itself",
                 Stop::Budget => "they were still being journaled when the time budget ran out",
             };
             return Err(NbmError::conflict(
                 format!("Staged events of {id} wait to be journaled: {why}."),
-                "Free space on the journal volume if it is low, then retry; the tick retries a due key change by itself.",
+                "Free space on the journal volume if it is low, then retry.",
             ));
         }
         Ok(head)

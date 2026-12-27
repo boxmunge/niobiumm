@@ -288,7 +288,7 @@ fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> 
     let message = match free {
         Ok(free) if free >= floor => return None,
         Ok(free) => format!(
-            "{free} bytes are free for the journal, under the {floor}-byte floor: changes that grant access are paused in every realm; changes that remove access still work{}; under {} bytes, staged events and scheduled key changes wait. {REMEDY}",
+            "{free} bytes are free for the journal, under the {floor}-byte floor: changes that grant access are paused in every realm; changes that remove access still work{}; under {} bytes, staged events and scheduled key rotations wait. {REMEDY}",
             if reserve_held { "" } else { " (the space reserve has been released for them)" },
             crate::space::FLUSH_STOP_BYTES
         ),
@@ -402,7 +402,7 @@ mod tests {
         assert!(low["message"]
             .as_str()
             .unwrap()
-            .contains("scheduled key changes wait"));
+            .contains("scheduled key rotations wait"));
         let unknown = space_warning(Err(std::io::Error::other("x")), true, 100).unwrap();
         assert_eq!(unknown["code"], "journal_space_low");
     }

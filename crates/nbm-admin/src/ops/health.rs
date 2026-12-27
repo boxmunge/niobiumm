@@ -108,7 +108,7 @@ fn realm_warnings(
     if f.tampered {
         w.push(warning(
             "store_schema_tampered",
-            "The realm's store failed its integrity check, so the realm is awaiting finalise.",
+            "The realm's store failed its checks (a damaged store, or a -wal that doesn't belong to it; restore.finalise names which), so the realm is awaiting finalise.",
         ));
     }
     match (&f.unsettled, f.unreadable) {

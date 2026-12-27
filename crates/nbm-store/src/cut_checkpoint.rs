@@ -107,6 +107,9 @@ pub fn finish_cut_checkpoint(
         return Ok(false);
     }
     let store = open_store(path, realm_id, OpenMode::Admin)?;
+    // PASSIVE never empties the `-wal`, so the caller's re-check still sees the frames. Were
+    // this ever a TRUNCATE, that caller's re-read of the main file, whatever the `-wal` holds
+    // (`wal_verdict::finish_cut_checkpoint`), would be the only check left.
     if let Err(moved) = crate::wal_guard::run_checkpoint(store.conn(), "PASSIVE")? {
         let why = format!("{moved}; it is tried again on the next check");
         return Err(StoreError::io(path, std::io::Error::other(why)));

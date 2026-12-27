@@ -23,15 +23,22 @@ pub const PER_REALM: Duration = Duration::from_secs(3);
 /// with time left to close the socket and exit.
 pub const TOTAL: Duration = Duration::from_secs(20);
 
-/// When the folds must be done, from the start of the final flush: the flush ends by 20 s,
-/// and 5 s of the 30 s stay to close the socket and exit.
-pub const FOLDS_BY: Duration = Duration::from_secs(25);
+/// When the flush must be done, from the stop signal (`T0`); an export the stop waited for
+/// comes out of it. `docker stop --time 30` kills admin at 30 s.
+pub const FLUSH_BY: Duration = Duration::from_secs(20);
+
+/// When the folds must be done, from the stop signal. With the runtime's 4 s for blocking
+/// work still running at exit (`niobiumm` main), admin exits by 26 s in the worst case.
+pub const FOLDS_BY: Duration = Duration::from_secs(22);
 
 /// A fold starts only with this much time left before [`FOLDS_BY`], and only beside a
-/// `-wal` of at most `WAL_KEPT_BYTES` (64 MiB, the length SQLite holds a `-wal` to): SQLite
-/// can't stop a checkpoint part-way, and moving 64 MiB and syncing both files takes a slow
-/// disk (50 MB/s) under 2 s.
-pub const FOLD_LEFT: Duration = Duration::from_secs(3);
+/// `-wal` of at most [`FOLD_MAX_WAL`]: SQLite can't stop a checkpoint part-way. The open
+/// reads every frame to rebuild the `-wal` index and may check the main file (at most 2 s);
+/// moving 16 MiB and syncing both files takes a slow disk (50 MB/s) well under 2 s more.
+pub const FOLD_LEFT: Duration = Duration::from_secs(5);
+
+/// The largest `-wal` folded at stop; a larger one is logged and read by the next start.
+pub const FOLD_MAX_WAL: u64 = 16 << 20;
 
 /// Flushes every `ready` realm, each within `per_realm` and all within `total`. Returns the
 /// realms whose staged events may not be journaled because their flush failed, timed out or
@@ -41,9 +48,12 @@ pub async fn shutdown_flush(
     ctx: &Ctx,
     per_realm: Duration,
     total: Duration,
+    stop: Instant,
 ) -> Vec<(RealmId, String)> {
     let (realms, instance_too_new) = ctx.realms.all();
     let started = Instant::now();
+    let after = |by: Duration| stop.checked_add(by).unwrap_or(stop);
+    let total = total.min(after(FLUSH_BY).saturating_duration_since(started));
     let (mut missed, mut done) = (Vec::new(), Vec::new());
     for id in realms.into_keys() {
         if instance_too_new {
@@ -79,8 +89,7 @@ pub async fn shutdown_flush(
         eprintln!("admin: the final flush of {id} did not complete: {why}");
         missed.push((id, why));
     }
-    let by = started.checked_add(FOLDS_BY).unwrap_or(started);
-    fold_flushed(ctx, &done, by).await;
+    fold_flushed(ctx, &done, after(FOLDS_BY)).await;
     missed
 }
 
@@ -96,8 +105,7 @@ pub async fn fold_flushed(ctx: &Ctx, ids: &[RealmId], by: Instant) -> Vec<RealmI
         let left = by.saturating_duration_since(Instant::now());
         let wal = ctx.paths.stores_dir().join(format!("{id}.sqlite-wal"));
         let len = std::fs::symlink_metadata(&wal).map_or(0, |m| m.len());
-        let why = if left < FOLD_LEFT || len > nbm_store::side_files::WAL_KEPT_BYTES.unsigned_abs()
-        {
+        let why = if left < FOLD_LEFT || len > FOLD_MAX_WAL {
             format!(
                 "not folded ({len}-byte -wal, {} ms left before admin exits)",
                 left.as_millis()

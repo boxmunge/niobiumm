@@ -185,9 +185,9 @@ pub fn refuse_foreign_wal(
         Ok(m) if m.file_type().is_file() && m.len() == 0 => return Ok(()),
         Ok(_) => {}
     }
-    // No main file: nothing to keep the frames from; the open reports the store missing.
-    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(());
+    // No main file: the store is missing, and nothing may open the name after this answer.
+    if let Err(e) = path.symlink_metadata() {
+        return Err(StoreError::io(path, e));
     }
     match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),

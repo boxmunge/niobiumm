@@ -3,12 +3,14 @@
 //! doesn't open the store: the realm is `starting` with `store_unsettled`, then
 //! `store_unreadable` once that has lasted, and every report names the file, its owner and
 //! the `chown` that fixes it. Alone in its binary: the owner is set through a process-wide
-//! test hook.
+//! test hook (an atomic, read by admin's threads).
 mod common;
 use common::views::*;
 use common::*;
 use nbm_admin::wal_verdict::{quiet_failures, UNSETTLED_LIMIT};
+use nbm_store::side_files::SIDE_FILE_OWNER;
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -35,7 +37,7 @@ async fn a_side_file_another_user_owns_reads_as_unsettled_then_unreadable_naming
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
     let me = std::fs::metadata(env.store_path(SHOP)).unwrap();
     let other = std::os::unix::fs::MetadataExt::uid(&me) + 1;
-    std::env::set_var("NBM_TEST_SIDE_FILE_OWNER", other.to_string());
+    SIDE_FILE_OWNER.store(other, Ordering::Relaxed);
 
     let s = status_of(&admin, "shop").await;
     assert_eq!(
@@ -60,6 +62,6 @@ async fn a_side_file_another_user_owns_reads_as_unsettled_then_unreadable_naming
     let s = status_of(&admin, "shop").await;
     assert_eq!(s["state"], "starting", "{s}");
 
-    std::env::remove_var("NBM_TEST_SIDE_FILE_OWNER");
+    SIDE_FILE_OWNER.store(0, Ordering::Relaxed);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
 }

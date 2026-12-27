@@ -140,3 +140,41 @@ fn a_side_file_with_another_name_is_refused_by_both_roles() {
     std::fs::remove_file(&other).unwrap();
     drop(open_store(&path, &realm(), OpenMode::Front).unwrap());
 }
+
+#[test]
+fn a_wal_grown_past_the_kept_length_is_cut_back_in_place_after_a_checkpoint() {
+    use std::os::unix::fs::MetadataExt;
+    let (_d, path) = fresh();
+    let mut a = admin(&path);
+    let wal = side(&path, "-wal");
+    let (ino, uid) = {
+        let m = wal.symlink_metadata().unwrap();
+        (m.ino(), m.uid())
+    };
+    // A reader holds the -wal while one transaction writes more than the kept length.
+    let reader = nbm_testkit::raw_store(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(rowid) FROM meta;")
+        .unwrap();
+    let row = vec![b'x'; 256 << 10];
+    a.write_tx(|tx| {
+        for _ in 0..300 {
+            outbox::stage(tx, &row)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    drop(reader);
+    let kept = u64::try_from(nbm_store::side_files::WAL_KEPT_BYTES).unwrap();
+    assert!(wal.metadata().unwrap().len() > kept);
+    // Every frame moved; the next writer starts the -wal again and cuts it back.
+    a.write_tx(|tx| outbox::read(tx, 1).map(drop)).unwrap();
+    let raw = nbm_testkit::raw_store(&path).unwrap();
+    raw.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+        .unwrap();
+    drop(raw);
+    a.write_tx(|tx| outbox::stage(tx, b"{}").map(drop)).unwrap();
+    let m = wal.symlink_metadata().unwrap();
+    assert!(m.len() <= kept, "{}", m.len());
+    assert_eq!((m.ino(), m.uid()), (ino, uid));
+}

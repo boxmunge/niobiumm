@@ -321,3 +321,26 @@ async fn frames_of_another_generation_are_refused_after_a_finished_cut_checkpoin
     assert_eq!(s["state"], "awaiting_finalise", "{s}");
     assert!(s["users"].is_null(), "the store was opened: {s}");
 }
+
+/// A `-wal` with frames whose main file is gone: the store is missing (`awaiting_finalise`),
+/// never `starting`, and nothing opens the name.
+#[tokio::test]
+async fn a_wal_left_without_its_main_file_reads_as_a_missing_store() {
+    let (env, _s) = two_realms().await;
+    nbm_testkit::raw_store(env.store_path(SHOP))
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+    std::fs::remove_file(env.store_path(SHOP)).unwrap();
+    assert!(
+        env.lib(&format!("data/realms/{SHOP}.sqlite-wal"))
+            .metadata()
+            .unwrap()
+            .len()
+            > 0
+    );
+    let admin = env.start_admin(LONG).await;
+    let s = status_of(&admin, "shop").await;
+    assert_eq!(s["state"], "awaiting_finalise", "{s}");
+    assert!(!env.store_path(SHOP).exists());
+}

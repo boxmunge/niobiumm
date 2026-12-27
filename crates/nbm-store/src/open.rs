@@ -412,6 +412,21 @@ impl Store {
         &self.conn
     }
 
+    /// One attempt to move every frame into the main file and empty the `-wal` that never
+    /// waits: no busy handler, a `PASSIVE` pass (which takes no write lock) and then a
+    /// `TRUNCATE` with little left to move.
+    ///
+    /// # Errors
+    /// `Busy` as `Sqlite` when a reader or writer kept it from finishing.
+    pub fn fold_without_waiting(&mut self) -> Result<(), StoreError> {
+        let none = None::<fn(i32) -> bool>;
+        self.conn
+            .busy_handler(none)
+            .map_err(|e| StoreError::sqlite(&self.conn, e))?;
+        let _ = crate::wal_guard::run_checkpoint(&self.conn, "PASSIVE")?;
+        crate::wal_guard::checkpoint(&self.conn)
+    }
+
     pub(crate) fn realm_id(&self) -> &str {
         &self.realm_id
     }

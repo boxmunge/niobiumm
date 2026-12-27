@@ -5,6 +5,9 @@
 //! that is slow, not ready or failing never keeps the others from being flushed. A realm
 //! whose flush doesn't finish keeps its `witness/<realm_id>.unflushed` record: only a flush
 //! that empties the outbox clears it. A realm with an open `restore.finalise` is left alone.
+//!
+//! Then, in a second pass, each realm whose final flush finished gets one attempt to fold
+//! its `-wal` into its main file ([`fold_flushed`]), by [`FOLDS_BY`].
 use crate::ctx::Ctx;
 use crate::flush::{finalise_open, flush_realm, log_flush, Flush};
 use crate::state::RealmState;
@@ -20,6 +23,16 @@ pub const PER_REALM: Duration = Duration::from_secs(3);
 /// with time left to close the socket and exit.
 pub const TOTAL: Duration = Duration::from_secs(20);
 
+/// When the folds must be done, from the start of the final flush: the flush ends by 20 s,
+/// and 5 s of the 30 s stay to close the socket and exit.
+pub const FOLDS_BY: Duration = Duration::from_secs(25);
+
+/// A fold starts only with this much time left before [`FOLDS_BY`], and only beside a
+/// `-wal` of at most `WAL_KEPT_BYTES` (64 MiB, the length SQLite holds a `-wal` to): SQLite
+/// can't stop a checkpoint part-way, and moving 64 MiB and syncing both files takes a slow
+/// disk (50 MB/s) under 2 s.
+pub const FOLD_LEFT: Duration = Duration::from_secs(3);
+
 /// Flushes every `ready` realm, each within `per_realm` and all within `total`. Returns the
 /// realms whose staged events may not be journaled because their flush failed, timed out or
 /// was not reached, each with the reason; every one is also logged by name. A realm that
@@ -31,7 +44,7 @@ pub async fn shutdown_flush(
 ) -> Vec<(RealmId, String)> {
     let (realms, instance_too_new) = ctx.realms.all();
     let started = Instant::now();
-    let mut missed = Vec::new();
+    let (mut missed, mut done) = (Vec::new(), Vec::new());
     for id in realms.into_keys() {
         if instance_too_new {
             // Every realm is `journal_too_new` (contract §9.1): none is ready to flush.
@@ -51,11 +64,12 @@ pub async fn shutdown_flush(
         let why = if budget.is_zero() {
             format!("not reached within {total:?}")
         } else {
-            let realm_started = Instant::now();
             match tokio::time::timeout(budget, flush_realm(ctx, id)).await {
-                Ok(Ok(done)) => {
-                    log_flush(id, Ok(done));
-                    fold(ctx, id, budget.saturating_sub(realm_started.elapsed())).await;
+                Ok(Ok(out)) => {
+                    if matches!(out, Flush::Done) {
+                        done.push(id);
+                    }
+                    log_flush(id, Ok(out));
                     continue;
                 }
                 Ok(Err(e)) => e.message,
@@ -65,28 +79,48 @@ pub async fn shutdown_flush(
         eprintln!("admin: the final flush of {id} did not complete: {why}");
         missed.push((id, why));
     }
+    let by = started.checked_add(FOLDS_BY).unwrap_or(started);
+    fold_flushed(ctx, &done, by).await;
     missed
 }
 
-/// Moves every frame of a flushed realm into its main file and empties its `-wal`, now that
-/// front has stopped, so the stopped store's main file stands alone. No connection folds on
-/// close (`nbm_store::side_files`). Checked: a fold that doesn't finish in `budget` is
-/// logged, and the frames stay in the `-wal`, where the next start reads them.
-async fn fold(ctx: &Ctx, id: RealmId, budget: Duration) {
-    let paths = ctx.paths.clone();
-    let run = move || {
-        nbm_store::within(budget, || {
-            crate::wal_verdict::open_checked(&paths, &id)?.checkpoint_truncate()
-        })
-    };
-    let folded = tokio::time::timeout(budget, async {
-        let _realm = ctx.locks.lock(&id).await;
-        ctx.pool.run(run).await.map_err(|e| e.to_string())
-    });
-    if let Err(why) = folded
-        .await
-        .unwrap_or_else(|_| Err(format!("not done within {budget:?}")))
-    {
-        eprintln!("admin: the store of {id} keeps its last changes in its -wal, which the next start reads: {why}");
+/// Gives each realm in `ids` (its final flush finished, and front has stopped) one attempt to
+/// move every frame into its main file and empty its `-wal`, so the stopped store's main file
+/// stands alone; no connection folds on close (`nbm_store::side_files`). The attempt never
+/// waits for front or anyone else, and none starts later than [`FOLD_LEFT`] before `by`.
+/// Every realm not folded is logged by name, and returned: its frames stay in the `-wal`,
+/// where the next start reads them.
+pub async fn fold_flushed(ctx: &Ctx, ids: &[RealmId], by: Instant) -> Vec<RealmId> {
+    let mut kept = Vec::new();
+    for &id in ids {
+        let left = by.saturating_duration_since(Instant::now());
+        let wal = ctx.paths.stores_dir().join(format!("{id}.sqlite-wal"));
+        let len = std::fs::symlink_metadata(&wal).map_or(0, |m| m.len());
+        let why = if left < FOLD_LEFT || len > nbm_store::side_files::WAL_KEPT_BYTES.unsigned_abs()
+        {
+            format!(
+                "not folded ({len}-byte -wal, {} ms left before admin exits)",
+                left.as_millis()
+            )
+        } else {
+            let paths = ctx.paths.clone();
+            let fold = move || {
+                nbm_store::within(left, || {
+                    crate::wal_verdict::open_checked(&paths, &id)?.fold_without_waiting()
+                })
+            };
+            let tried = tokio::time::timeout(left, async {
+                let _realm = ctx.locks.lock(&id).await;
+                ctx.pool.run(fold).await
+            });
+            match tried.await {
+                Ok(Ok(())) => continue,
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "not done in the time left".to_owned(),
+            }
+        };
+        eprintln!("admin: warning: the store of {id} keeps its last changes in its -wal, which the next start reads: {why}");
+        kept.push(id);
     }
+    kept
 }

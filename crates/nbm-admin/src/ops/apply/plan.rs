@@ -186,20 +186,8 @@ fn clients_part(
             Some(e) => e.client_id,
             None => {
                 let id = new_client_id()?;
-                t.clients.push(ClientEntry {
-                    client_id: id,
-                    label: Some(c.label.clone()),
-                    kind: ClientKind::App,
-                    secret_hash: None,
-                    prev_secret_hash: None,
-                    prev_valid_until: None,
-                    secret_rotated_at: None,
-                    secrets_invalidated: false,
-                    redirect_uris: Vec::new(),
-                    post_logout_redirect_uris: Vec::new(),
-                    allowed_roles: Vec::new(),
-                    enrolment: None,
-                });
+                t.clients
+                    .push(new_client(id, Some(c.label.clone()), ClientKind::App));
                 diff.clients_created.push((c.label.clone(), id));
                 id
             }
@@ -394,21 +382,26 @@ pub(crate) fn skeleton_for(
             limits: None,
         },
         roles: Vec::new(),
-        clients: vec![ClientEntry {
-            client_id: new_client_id()?,
-            label: None,
-            kind: ClientKind::Gate,
-            secret_hash: None,
-            prev_secret_hash: None,
-            prev_valid_until: None,
-            secret_rotated_at: None,
-            secrets_invalidated: false,
-            redirect_uris: Vec::new(),
-            post_logout_redirect_uris: Vec::new(),
-            allowed_roles: Vec::new(),
-            enrolment: None,
-        }],
+        clients: vec![new_client(new_client_id()?, None, ClientKind::Gate)],
         gate_routes: Vec::new(),
         keys: Vec::new(),
     })
+}
+
+/// A client with no secret, URIs or roles yet.
+fn new_client(client_id: ClientId, label: Option<Label>, kind: ClientKind) -> ClientEntry {
+    ClientEntry {
+        client_id,
+        label,
+        kind,
+        secret_hash: None,
+        prev_secret_hash: None,
+        prev_valid_until: None,
+        secret_rotated_at: None,
+        secrets_invalidated: false,
+        redirect_uris: Vec::new(),
+        post_logout_redirect_uris: Vec::new(),
+        allowed_roles: Vec::new(),
+        enrolment: None,
+    }
 }

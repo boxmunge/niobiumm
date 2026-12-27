@@ -174,3 +174,46 @@ async fn committed_frames_left_by_a_killed_admin_are_served_by_the_next_start() 
     assert_eq!(s["state"], "ready", "{s}");
     assert_eq!(s["users"]["invited"].as_i64().unwrap(), before + 1, "{s}");
 }
+
+/// Frames a raw writer leaves in `id`'s `-wal`, as front does while it runs.
+fn leave_frames(env: &Env, id: &str) {
+    nbm_testkit::raw_store(env.store_path(id))
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_set_aside_realms_store_is_not_opened_at_stop() {
+    let (env, _s) = two_realms().await;
+    std::fs::create_dir_all(common::run_dir::admin_dir(&env)).unwrap();
+    std::fs::write(
+        common::run_dir::aside_file(&env),
+        format!("aside migration {SHOP}\n"),
+    )
+    .unwrap();
+    let admin = env.start_admin(LONG).await;
+    leave_frames(&env, SHOP);
+    leave_frames(&env, BLOG);
+    let shop = std::fs::read(env.lib(&format!("data/realms/{SHOP}.sqlite-wal"))).unwrap();
+    let missed = shutdown_flush(&admin.ctx, LONG, LONG).await;
+    assert!(missed.is_empty(), "{missed:?}");
+    // The ready realm is folded; the set-aside one is left exactly as it was.
+    assert_eq!(wal_len(&env, BLOG), 0);
+    let after = std::fs::read(env.lib(&format!("data/realms/{SHOP}.sqlite-wal"))).unwrap();
+    assert!(after == shop, "the set-aside realm's -wal changed");
+}
+
+#[tokio::test]
+async fn folds_past_their_deadline_are_skipped_by_name_and_return_at_once() {
+    let (env, _s) = two_realms().await;
+    leave_frames(&env, SHOP);
+    leave_frames(&env, BLOG);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let by = tokio::time::Instant::now() + Duration::from_secs(1);
+    let started = Instant::now();
+    let kept = nbm_admin::shutdown_flush::fold_flushed(&ctx, &[rid(SHOP), rid(BLOG)], by).await;
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_eq!(kept, vec![rid(SHOP), rid(BLOG)]);
+    assert!(wal_len(&env, SHOP) > 0 && wal_len(&env, BLOG) > 0);
+}

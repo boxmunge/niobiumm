@@ -475,21 +475,24 @@ fn a_symlinked_store_beside_frames_is_not_ready_rather_than_unreadable() {
     assert!(!e.state(&rt).is_ready());
 }
 
-/// How long each read of the slowed store takes: long enough that the store queue's short
-/// wait runs out before eight reads have gone ahead.
-const SLOW_READ: Duration = Duration::from_millis(8);
+/// How long the first read holds the realm's connection: longer than the store queue's
+/// short wait, so every request then waiting for a place outlasts it.
+const STALL: Duration = Duration::from_millis(120);
 
 /// Gate checks as front serves them: through the source shares, each reading the realm's
-/// store, which takes [`SLOW_READ`].
+/// store, whose first read stalls for [`STALL`] while the rest of the burst arrives.
 fn gate_checks(store: &RealmStore) -> axum::Router {
     use crate::mw::source_share::{layer_with, ShareLimits};
-    let store = store.clone();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, stalled) = (store.clone(), Arc::new(AtomicBool::new(false)));
     let check = move || {
-        let store = store.clone();
+        let (store, stalled) = (store.clone(), Arc::clone(&stalled));
         async move {
             let read = store
-                .read(|_| {
-                    std::thread::sleep(SLOW_READ);
+                .read(move |_| {
+                    if !stalled.swap(true, Ordering::Relaxed) {
+                        std::thread::sleep(STALL);
+                    }
                     Ok(())
                 })
                 .await;
@@ -502,7 +505,6 @@ fn gate_checks(store: &RealmStore) -> axum::Router {
         .route("/gate/check", axum::routing::get(check))
         .layer(layer_with(Logger::capture().0, ShareLimits::PRODUCTION))
 }
-
 /// `n` gate checks from `ip` at once; the statuses that were not `200`.
 async fn check_at_once(app: &axum::Router, ip: &str, n: usize) -> Vec<u16> {
     use tower::ServiceExt;
@@ -526,7 +528,7 @@ async fn check_at_once(app: &axum::Router, ip: &str, n: usize) -> Vec<u16> {
     refused
 }
 
-fn slow_gate() -> (tokio::runtime::Runtime, Env, axum::Router) {
+fn stalling_gate() -> (tokio::runtime::Runtime, Env, axum::Router) {
     let rt = rt();
     let e = env(true);
     let (store, _) = rt.block_on(e.stores.get(&e.id)).unwrap();
@@ -535,8 +537,8 @@ fn slow_gate() -> (tokio::runtime::Runtime, Env, axum::Router) {
 }
 
 #[test]
-fn a_page_of_a_hundred_gated_assets_is_served_by_a_slow_store() {
-    let (rt, _e, app) = slow_gate();
+fn a_page_of_a_hundred_gated_assets_is_served_while_its_store_stalls() {
+    let (rt, _e, app) = stalling_gate();
     assert_eq!(
         rt.block_on(check_at_once(&app, "192.0.2.1", 100)),
         Vec::<u16>::new()
@@ -544,13 +546,10 @@ fn a_page_of_a_hundred_gated_assets_is_served_by_a_slow_store() {
 }
 
 #[test]
-fn a_page_of_gated_assets_from_one_ipv6_address_is_served_by_a_slow_store() {
-    use crate::mw::source_share::{WIDE_LIGHT_QUEUE, WIDE_LIGHT_SHARE};
-    let (rt, _e, app) = slow_gate();
-    // Every check its `/48` may have in front or waiting at once.
-    let n = WIDE_LIGHT_SHARE + WIDE_LIGHT_QUEUE;
+fn a_page_of_a_hundred_gated_assets_from_one_ipv6_address_is_served_while_its_store_stalls() {
+    let (rt, _e, app) = stalling_gate();
     assert_eq!(
-        rt.block_on(check_at_once(&app, "2001:db8:5::1", n)),
+        rt.block_on(check_at_once(&app, "2001:db8:5::1", 100)),
         Vec::<u16>::new()
     );
 }
@@ -558,7 +557,7 @@ fn a_page_of_gated_assets_from_one_ipv6_address_is_served_by_a_slow_store() {
 #[test]
 fn a_page_of_gated_assets_beside_another_busy_source_is_served_and_leaves_newcomers_a_place() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let (rt, _e, app) = slow_gate();
+    let (rt, _e, app) = stalling_gate();
     let done = Arc::new(AtomicBool::new(false));
     rt.block_on(async {
         // Another address keeps its own few checks going all the while.
@@ -578,7 +577,7 @@ fn a_page_of_gated_assets_beside_another_busy_source_is_served_and_leaves_newcom
             let app = app.clone();
             async move { check_at_once(&app, "192.0.2.1", 100).await }
         });
-        tokio::time::sleep(SLOW_READ * 4).await;
+        tokio::time::sleep(STALL / 4).await;
         // A newcomer finds a place while both are busy.
         assert_eq!(check_at_once(&app, "192.0.2.3", 1).await, Vec::<u16>::new());
         assert_eq!(page.await.unwrap(), Vec::<u16>::new());

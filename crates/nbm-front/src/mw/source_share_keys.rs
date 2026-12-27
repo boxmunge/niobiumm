@@ -33,13 +33,13 @@ pub const WIDE_BODY_QUEUE: usize = 16;
 /// The most ordinary requests one IPv6 `/48` has in front at once.
 pub const WIDE_SOURCE_SHARE: usize = 32;
 /// The most ordinary requests of one IPv6 `/48` waiting, at either of their shares.
-pub const WIDE_SOURCE_QUEUE: usize = 32;
+pub const WIDE_SOURCE_QUEUE: usize = 28;
 /// The most light requests one IPv6 `/48` has in front at once: one store queue source, so
 /// one source's [`LIGHT_SHARE`].
 pub const WIDE_LIGHT_SHARE: usize = LIGHT_SHARE;
 /// The most light requests of one IPv6 `/48` waiting, at either of their shares: with
-/// [`WIDE_LIGHT_SHARE`], 96.
-pub const WIDE_LIGHT_QUEUE: usize = 84;
+/// [`WIDE_LIGHT_SHARE`], 100: a page of 100 gated assets.
+pub const WIDE_LIGHT_QUEUE: usize = 88;
 /// The most authenticated back-channel requests one app client has in front at once.
 pub const CLIENT_SHARE: usize = 32;
 /// The most authenticated back-channel requests of one app client waiting for its share.

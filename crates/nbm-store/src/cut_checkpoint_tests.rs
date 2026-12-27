@@ -25,16 +25,15 @@ fn migrated_then_cut(dir: &Path) -> PathBuf {
         .conn()
         .execute_batch("PRAGMA wal_autocheckpoint = 0;")
         .unwrap();
-    migrate(&mut store).unwrap();
-    // As a crash leaves it: the connection closes without a checkpoint.
-    store
-        .conn()
-        .set_db_config(
-            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
-            true,
-        )
+    // As a crash leaves it: a reader from before the migration keeps the store's fold on drop
+    // from moving any frame.
+    let reader = nbm_testkit::raw_store(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(rowid) FROM meta;")
         .unwrap();
+    migrate(&mut store).unwrap();
     drop(store);
+    drop(reader);
     let pages = committed_pages(&path);
     assert!(
         pages.contains_key(&1) && pages.contains_key(&2),

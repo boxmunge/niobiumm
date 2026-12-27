@@ -5,10 +5,10 @@
     clippy::indexing_slicing
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, REALM_A, REALM_B};
 use crate::cache::restore::NotReadyState;
 use nbm_store::witness::{witness_gen_path, write_gen, write_head};
-use crate::cache::fixtures::create_store;
 use nbm_store::{Head, STORE_SCHEMA};
 use std::fs;
 
@@ -440,7 +440,11 @@ fn a_store_admin_has_not_opened_waits_and_serves_once_admin_has_without_a_restar
         panic!("a store without its side files was opened")
     };
     assert_eq!(err.code, nbm_types::ErrorCode::Internal);
-    assert!(err.message.contains("admin has not opened"), "{}", err.message);
+    assert!(
+        err.message.contains("admin has not opened"),
+        "{}",
+        err.message
+    );
     // Front made neither file, so admin can still open both for writing.
     assert!(!side("-wal").exists() && !side("-shm").exists());
     drop(nbm_store::open_store(&path, &e.id, nbm_store::OpenMode::Admin).unwrap());

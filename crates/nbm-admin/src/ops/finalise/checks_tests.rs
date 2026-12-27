@@ -83,6 +83,8 @@ fn root(attest: bool) -> Root {
     store
         .write_tx(|tx| set_snapshot_identity(tx, identity.0, identity.1))
         .unwrap();
+    // As a put-back snapshot: the main file alone holds it.
+    store.checkpoint_truncate().unwrap();
     Root {
         _dir: dir,
         paths,
@@ -294,6 +296,7 @@ fn append(r: &Root, lines: Vec<(Event, Value)>) {
         lines_from_effects: None,
     };
     commit(&mut c, &mut store, Some(op)).unwrap();
+    store.checkpoint_truncate().unwrap();
 }
 
 fn with_cut(r: &Root, until: u64) -> Result<Coverage, NbmError> {

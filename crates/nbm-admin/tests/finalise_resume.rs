@@ -30,7 +30,7 @@ const U: &str = "01jf1000000000000000000001";
 async fn setup() -> (Live, Restored, String, PathBuf) {
     let l = live().await;
     let id = shop(&l).await;
-    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
     c.execute_batch(&member_sql(U, "Una", false, 1, 1)).unwrap();
     let snap = snapshot(&l, "shop").await;
     let a = json!({"realm": "shop", "user_id": U});
@@ -88,7 +88,7 @@ async fn ended(copy: Env, id: &str, args: Value) -> (Restarted, Value) {
 
 /// The `restore.finalised` audit record: `(actor_kind, details)`.
 fn audit(env: &Env, id: &str) -> (String, Value) {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     let sql = "SELECT actor_kind, details FROM audit WHERE event = 'restore.finalised'";
     let (k, d): (String, String) = c
         .query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))

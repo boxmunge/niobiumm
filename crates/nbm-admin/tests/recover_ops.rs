@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 const USER: &str = "01jf0000000000000000000005";
 
 fn sql(env: &Env, id: &str, sql: &str) {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
@@ -127,7 +127,7 @@ async fn apply_recovered_before_its_commit_starts_created_roles_empty() {
         let (reply, b) = crash_during(&l, point, "realm.apply", args("shop", 1, spec, None)).await;
         ok("realm.apply", &reply);
         recovered(&b, &id, "realm.apply", "rolled_forward");
-        let c = rusqlite::Connection::open(b.env.store_path(&id)).unwrap();
+        let c = nbm_testkit::raw_store(b.env.store_path(&id)).unwrap();
         let held: String = c
             .query_row("SELECT group_concat(role) FROM user_roles", [], |r| {
                 r.get(0)

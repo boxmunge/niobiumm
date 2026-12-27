@@ -16,12 +16,12 @@ const U: &str = "01jf1000000000000000000001";
 async fn a_put_back_store_with_other_member_rows_is_not_placed() {
     let l = live().await;
     let id = shop(&l).await;
-    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
     c.execute_batch(&member_sql(U, "Una", false, 1, 1)).unwrap();
     drop(c);
     let snap = snapshot(&l, "shop").await;
     let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
-        let c = rusqlite::Connection::open(e.store_path(&id)).unwrap();
+        let c = nbm_testkit::raw_store(e.store_path(&id)).unwrap();
         c.execute_batch(&format!("INSERT INTO user_roles VALUES ('{U}', 'admin');"))
             .unwrap();
     })

@@ -373,7 +373,7 @@ fn integrity_check_finds_damaged_page() {
     s.checkpoint_truncate().unwrap();
     drop(s);
     // The last page of the file may be benign, so damage the last leaf page of `users`
-             // (found through dbstat): its first 64 bytes are the page header and cell pointers.
+    // (found through dbstat): its first 64 bytes are the page header and cell pointers.
     let (pageno, page): (i64, i64) = {
         let c = rusqlite::Connection::open_with_flags(
             &path,

@@ -17,7 +17,7 @@ const LONG: Duration = Duration::from_secs(30);
 
 /// A connection that keeps frames in the store's `-wal`, as a running `front` does.
 fn front_with_frames(env: &Env, id: &str) -> rusqlite::Connection {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.execute_batch(
         "PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);",
     )
@@ -178,7 +178,7 @@ async fn a_store_locked_by_another_connection_reads_as_starting() {
     let (env, _s) = two_realms().await;
     let admin = env.start_admin(LONG).await;
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
-    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let lock = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
         .unwrap();
     let h = ok("health", &admin.call("health", json!({})).await);
@@ -197,7 +197,7 @@ async fn failed_reads_far_apart_with_none_finishing_read_as_unreadable() {
     let (env, _s) = two_realms().await;
     let admin = env.start_admin(LONG).await;
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
-    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let lock = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
         .unwrap();
     assert_eq!(status_of(&admin, "shop").await["state"], "starting");
@@ -210,7 +210,7 @@ async fn failed_reads_far_apart_with_none_finishing_read_as_unreadable() {
     drop(lock);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
     // A read that finished ends the run: the next failure starts a new one.
-    let lock = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let lock = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     lock.execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
         .unwrap();
     let h = ok("health", &admin.call("health", json!({})).await);

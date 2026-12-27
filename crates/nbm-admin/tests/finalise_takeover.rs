@@ -13,7 +13,7 @@ const U: &str = "01jf1000000000000000000001";
 const V: &str = "01jf1000000000000000000002";
 
 fn count(env: &Env, id: &str, q: &str) -> i64 {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.query_row(q, [], |r| r.get(0)).unwrap()
 }
 
@@ -41,7 +41,7 @@ async fn finalise_takes_over_an_interrupted_op_and_replays_its_lines() {
         member_sql(V, "Vic", false, 1, 2),
     ]
     .concat();
-    rusqlite::Connection::open(l.env.store_path(&id))
+    nbm_testkit::raw_store(l.env.store_path(&id))
         .unwrap()
         .execute_batch(&seed)
         .unwrap();

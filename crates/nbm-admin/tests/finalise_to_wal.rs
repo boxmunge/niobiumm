@@ -559,7 +559,7 @@ async fn timed_finalise_of_large_old_snapshots() {
             ));
         }
         sql.push_str("COMMIT;");
-        rusqlite::Connection::open(l.env.store_path(&id))
+        nbm_testkit::raw_store(l.env.store_path(&id))
             .unwrap()
             .execute_batch(&sql)
             .unwrap();

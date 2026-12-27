@@ -27,7 +27,7 @@ fn write_free(file: &std::path::Path, bytes: u64) {
 async fn rows_staged_during_the_copy_are_drained_only_while_there_is_room() {
     let (env, _signer) = two_realms().await;
     {
-        let c = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+        let c = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
         let tx = c.unchecked_transaction().unwrap();
         for n in 0..2500u32 {
             tx.execute(

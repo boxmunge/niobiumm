@@ -43,7 +43,10 @@ pub(super) const FORGED_HEADS: &str = "UPDATE meta SET journal_head_seq = journa
 /// front can't remove admin's `-wal` and `-shm` anyway, and on a one-user test box it would.
 fn open(paths: &Paths, realm: &RealmId) -> rusqlite::Result<Connection> {
     let c = Connection::open_with_flags(paths.store(realm), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     Ok(c)
 }
 

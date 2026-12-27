@@ -20,7 +20,7 @@ fn unflushed(env: &Env, id: &str) -> bool {
 async fn shutdown_flush_journals_a_ready_realm_beside_a_store_too_new_one() {
     let (env, _s) = two_realms().await;
     stage_user_created(&env, BLOG);
-    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     raw.pragma_update(None, "user_version", 99).unwrap();
     drop(raw);
     let ctx = ctx_for(&env, Moving::at(NOW)).await;

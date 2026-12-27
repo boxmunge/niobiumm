@@ -44,24 +44,29 @@ fn front_refuses_a_side_file_that_is_not_a_regular_file() {
     std::fs::remove_file(&wal).unwrap();
     std::os::unix::fs::symlink("elsewhere", &wal).unwrap();
     let r = open_store(&path, &realm(), OpenMode::Front);
-    assert!(matches!(&r, Err(StoreError::Tampered(m)) if m.contains("-wal")), "{r:?}");
+    assert!(
+        matches!(&r, Err(StoreError::Tampered(m)) if m.contains("-wal")),
+        "{r:?}"
+    );
 }
 
 #[test]
 fn no_close_removes_the_side_files_and_committed_frames_survive() {
     let (_d, path) = fresh();
     let mut a = admin(&path);
-    a.write_tx(|tx| outbox::stage(tx, br#"{"event":"a"}"#)).unwrap();
+    a.write_tx(|tx| outbox::stage(tx, br#"{"event":"a"}"#))
+        .unwrap();
     let wal = side(&path, "-wal");
     let ino = |p: &Path| std::os::unix::fs::MetadataExt::ino(&p.symlink_metadata().unwrap());
     let (wal_ino, shm_ino) = (ino(&wal), ino(&side(&path, "-shm")));
-    // Admin closes last: no checkpoint, no unlink; the frame stays in the -wal.
+    // Admin closes last: the frame is folded and the -wal emptied, never unlinked.
     drop(a);
     assert_eq!(sides_exist(&path), [true, true]);
-    assert!(wal.metadata().unwrap().len() > 0);
+    assert_eq!(wal.metadata().unwrap().len(), 0);
     // Front writes and closes last: the same files are still there.
     let mut f = open_store(&path, &realm(), OpenMode::Front).unwrap();
-    f.write_tx(|tx| outbox::stage(tx, br#"{"event":"f"}"#)).unwrap();
+    f.write_tx(|tx| outbox::stage(tx, br#"{"event":"f"}"#))
+        .unwrap();
     drop(f);
     assert_eq!((ino(&wal), ino(&side(&path, "-shm"))), (wal_ino, shm_ino));
     // A failed admin open (a schema admin refuses) leaves them too.
@@ -73,7 +78,10 @@ fn no_close_removes_the_side_files_and_committed_frames_survive() {
     .unwrap();
     raw.execute_batch("CREATE TABLE extra(x)").unwrap();
     drop(raw);
+    assert!(wal.metadata().unwrap().len() > 0);
     assert!(open_store(&path, &realm(), OpenMode::Admin).is_err());
+    // The failed open kept the frames for the caller to look at.
+    assert!(wal.metadata().unwrap().len() > 0);
     assert_eq!((ino(&wal), ino(&side(&path, "-shm"))), (wal_ino, shm_ino));
     raw_drop_extra(&path);
     let a = admin(&path);
@@ -95,7 +103,8 @@ fn raw_drop_extra(path: &Path) {
 fn an_explicit_truncate_leaves_the_main_file_standing_alone() {
     let (_d, path) = fresh();
     let mut a = admin(&path);
-    a.write_tx(|tx| outbox::stage(tx, br#"{"event":"a"}"#)).unwrap();
+    a.write_tx(|tx| outbox::stage(tx, br#"{"event":"a"}"#))
+        .unwrap();
     a.checkpoint_truncate().unwrap();
     drop(a);
     assert_eq!(side(&path, "-wal").metadata().unwrap().len(), 0);
@@ -105,9 +114,19 @@ fn an_explicit_truncate_leaves_the_main_file_standing_alone() {
     let reading = f.read_tx(|tx| {
         // The read starts the snapshot, which predates admin's frame below.
         outbox::read(tx, 10)?;
-        a.write_tx(|w| outbox::stage(w, br#"{"event":"b"}"#)).unwrap();
+        a.write_tx(|w| outbox::stage(w, br#"{"event":"b"}"#))
+            .unwrap();
         let budget = std::time::Duration::from_millis(300);
         Ok(nbm_store::within(budget, || a.checkpoint_truncate()))
     });
     assert!(reading.unwrap().is_err());
+    // Dropping admin's store while that reader is there returns at once and keeps the frames.
+    let took = f.read_tx(|tx| {
+        outbox::read(tx, 10)?;
+        let t = std::time::Instant::now();
+        drop(a);
+        Ok(t.elapsed())
+    });
+    assert!(took.unwrap() < std::time::Duration::from_secs(1));
+    assert!(side(&path, "-wal").metadata().unwrap().len() > 0);
 }

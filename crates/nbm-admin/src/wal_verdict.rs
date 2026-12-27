@@ -296,8 +296,9 @@ pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreEr
 /// store's generation, and check 2 refused any `-wal` with frames, so frames beside that main
 /// file come from the finalise's own steps. The row is read without the schema check, since a
 /// checkpoint cut short can leave the main file failing it alone; the open then checks the
-/// store with its frames. Closing the store, or an open that fails its checks, leaves the
-/// `-wal` as it is. `None` for any other main file, whose `-wal` stays untouched.
+/// store with its frames. An open that fails its checks leaves the `-wal` as it is; a store
+/// that opened folds those frames (the finalise's own) when dropped, best effort, as any
+/// later open's close would. `None` for any other main file, whose `-wal` stays untouched.
 ///
 /// # Errors
 /// `Io` when the main file's `meta` row can't be read for now; then as `open_store` in Admin
@@ -317,8 +318,12 @@ pub(crate) fn open_resuming_finalise(
         return Ok(None);
     }
     // No checkpoint on close is set before anything is read, so an open whose checks fail
-    // leaves the frames where they are too.
-    Ok(Some(nbm_store::open_store(&path, id, nbm_store::OpenMode::Admin)?))
+    // leaves the frames where they are.
+    Ok(Some(nbm_store::open_store(
+        &path,
+        id,
+        nbm_store::OpenMode::Admin,
+    )?))
 }
 
 #[cfg(test)]

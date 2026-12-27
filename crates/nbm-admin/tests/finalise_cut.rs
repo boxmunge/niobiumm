@@ -11,7 +11,7 @@ use serde_json::json;
 const U: &str = "01jf1000000000000000000001";
 
 fn sql(env: &Env, id: &str, q: &str) {
-    rusqlite::Connection::open(env.store_path(id))
+    nbm_testkit::raw_store(env.store_path(id))
         .unwrap()
         .execute_batch(q)
         .unwrap();
@@ -54,7 +54,7 @@ async fn snapshots_taken_after_a_cut_are_refused() {
     assert!(attested_seq(&during) > cut);
     let admin_flag = format!("SELECT realm_admin FROM users WHERE user_id = '{U}'");
     let flag = |env: &Env| -> i64 {
-        let c = rusqlite::Connection::open(env.store_path(&id)).unwrap();
+        let c = nbm_testkit::raw_store(env.store_path(&id)).unwrap();
         c.query_row(&admin_flag, [], |r| r.get(0)).unwrap()
     };
     // The snapshot from after the cut, against the cut: refused.

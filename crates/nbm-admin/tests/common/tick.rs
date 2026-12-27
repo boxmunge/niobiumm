@@ -82,7 +82,7 @@ pub fn stage_user_created(env: &Env, id: &str) {
 }
 
 pub fn pending(env: &Env, id: &str) -> i64 {
-    rusqlite::Connection::open(env.store_path(id))
+    nbm_testkit::raw_store(env.store_path(id))
         .unwrap()
         .query_row("SELECT COUNT(*) FROM journal_outbox", [], |r| r.get(0))
         .unwrap()

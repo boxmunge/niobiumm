@@ -125,7 +125,7 @@ async fn a_missing_store_or_config_is_awaiting_finalise_with_nulls() {
 #[tokio::test]
 async fn a_tampered_store_is_awaiting_finalise_with_a_health_warning() {
     let (env, _s) = two_realms().await;
-    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     raw.execute_batch("CREATE TRIGGER evil AFTER INSERT ON users BEGIN SELECT 1; END;")
         .unwrap();
     drop(raw);
@@ -143,7 +143,7 @@ async fn a_tampered_store_is_awaiting_finalise_with_a_health_warning() {
 #[tokio::test]
 async fn a_newer_store_schema_is_store_too_new() {
     let (env, _s) = two_realms().await;
-    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     raw.pragma_update(None, "user_version", 99).unwrap();
     drop(raw);
     let admin = env.start_admin(LONG).await;
@@ -160,7 +160,7 @@ async fn a_newer_store_schema_is_store_too_new() {
 async fn a_store_one_schema_ahead_is_store_too_new_untouched_and_others_ready() {
     let (env, _s) = two_realms().await;
     let ahead = i64::from(nbm_store::STORE_SCHEMA) + 1;
-    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
+    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
     raw.pragma_update(None, "user_version", ahead).unwrap();
     raw.execute("UPDATE meta SET store_schema = ?1", [ahead])
         .unwrap();

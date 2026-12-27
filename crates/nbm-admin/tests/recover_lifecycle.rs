@@ -357,7 +357,7 @@ async fn tombstone_stops_serving_before_the_signer_step_and_the_tick_finishes_it
         .as_str()
         .unwrap()
         .to_owned();
-    let c = rusqlite::Connection::open(env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(&id)).unwrap();
     c.execute_batch(
         "INSERT INTO users VALUES ('01jf0000000000000000000005', x'00112233445566778899aabbccddeeff', 'u', 'active', 0, 1, 1);
          INSERT INTO sessions (session_hash, public_sid, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, auth_time, amr)
@@ -371,7 +371,7 @@ async fn tombstone_stops_serving_before_the_signer_step_and_the_tick_finishes_it
     let reg = std::fs::read_to_string(env.lib("config/registry.json")).unwrap();
     assert!(!reg.contains(&id), "{reg}");
     assert!(!env.lib(&format!("config/{id}.json")).exists());
-    let c = rusqlite::Connection::open(env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(&id)).unwrap();
     let open: i64 = c
         .query_row(
             "SELECT COUNT(*) FROM sessions WHERE ended_at IS NULL",

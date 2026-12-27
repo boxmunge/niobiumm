@@ -26,7 +26,7 @@ async fn audit_record_commits_with_the_change() {
     assert_eq!(revs, [json!(1), json!(2)]);
     // A last audit row that can't be chained on makes the whole apply refuse: the record is
     // in the commit's transaction, so nothing else moved either.
-    let c = rusqlite::Connection::open(l.env.store_path(&realm_id)).unwrap();
+    let c = nbm_testkit::raw_store(l.env.store_path(&realm_id)).unwrap();
     c.execute(
         &format!(
             "UPDATE audit SET seq = {} WHERE seq = (SELECT MAX(seq) FROM audit)",

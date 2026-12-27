@@ -29,7 +29,7 @@ fn add_member_at(point: &'static str, store: PathBuf) -> Arc<AtomicBool> {
 }
 
 fn has_member(r: &Restored, id: &str) -> bool {
-    let c = rusqlite::Connection::open(r.env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(r.env.store_path(id)).unwrap();
     c.query_row(
         "SELECT COUNT(*) FROM users WHERE user_id = ?1",
         [U],

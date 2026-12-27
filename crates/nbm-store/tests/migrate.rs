@@ -17,8 +17,7 @@ fn v2_hash() -> [u8; 32] {
 
 fn admin_hash_raw(path: &std::path::Path) -> [u8; 32] {
     // Front mode applies no tamper policy, so it can hash a schema we haven't blessed.
-    front(path).schema_hash()
-        .unwrap()
+    front(path).schema_hash().unwrap()
 }
 
 fn v3_hash() -> [u8; 32] {

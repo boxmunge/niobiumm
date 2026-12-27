@@ -26,7 +26,10 @@ pub use harness::{Harness, Role};
 /// As `rusqlite::Connection::open` and `set_db_config`.
 pub fn raw_store(path: impl AsRef<Path>) -> rusqlite::Result<rusqlite::Connection> {
     let c = rusqlite::Connection::open(path)?;
-    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    c.set_db_config(
+        rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+        true,
+    )?;
     Ok(c)
 }
 

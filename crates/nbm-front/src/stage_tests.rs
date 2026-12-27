@@ -6,13 +6,13 @@
     clippy::arithmetic_side_effects
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, sample_config, REALM_A};
 use crate::cache::restore::Opened;
 use crate::cache::store::RealmStores;
 use crate::log::{Captured, Logger};
 use nbm_journal::staged::{StagedEvent, MAX_STAGED_BYTES};
 use nbm_store::witness::write_gen;
-use crate::cache::fixtures::create_store;
 use nbm_store::{outbox, Pool};
 use nbm_types::paths::Paths;
 use nbm_types::{InviteId, RoleName, SystemClock};

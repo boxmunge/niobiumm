@@ -314,7 +314,8 @@ fn dir_bytes(dir: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
             let e = e.as_ref().unwrap();
             let name = e.file_name().to_string_lossy().into_owned();
             let empty = e.metadata().unwrap().len() == 0;
-            !(name.ends_with("-shm") || (empty && (name.ends_with("-journal") || name.ends_with("-wal"))))
+            !(name.ends_with("-shm")
+                || (empty && (name.ends_with("-journal") || name.ends_with("-wal"))))
         })
         .map(|e| {
             let e = e.unwrap();

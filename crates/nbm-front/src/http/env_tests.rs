@@ -1,6 +1,7 @@
 //! A temp root with one ready realm (`shop` on `auth.example.com`, gate host
 //! `app.example.com`) and an `AppState` over it.
 #![allow(clippy::unwrap_used)]
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, sample_config, REALM_A};
 use crate::http::state::AppState;
 use crate::log::{Captured, Logger};
@@ -8,7 +9,6 @@ use crate::FrontConfig;
 use axum::body::Body;
 use axum::http::Request;
 use nbm_store::witness::write_gen;
-use crate::cache::fixtures::create_store;
 use nbm_store::{write_config, write_registry, RealmConfig, Registry};
 use nbm_types::paths::Paths;
 use nbm_types::{Host, RealmId, SystemClock};

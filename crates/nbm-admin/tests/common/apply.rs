@@ -149,7 +149,7 @@ impl Live {
 
     /// `(event, details)` of every audit row in the realm's store, in order.
     pub fn audit(&self, realm_id: &str) -> Vec<(String, Value)> {
-        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
+        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
         let mut s = c
             .prepare("SELECT event, details FROM audit ORDER BY seq")
             .unwrap();

@@ -8,12 +8,12 @@ use common::Env;
 use serde_json::{json, Value};
 
 fn exec(env: &Env, id: &str, sql: &str) {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
 fn live_enrolments(env: &Env, id: &str) -> i64 {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.query_row(
         "SELECT COUNT(*) FROM invites WHERE client_id IS NOT NULL AND consumed_at IS NULL \
          AND voided_at IS NULL",

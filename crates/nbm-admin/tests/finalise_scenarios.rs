@@ -26,12 +26,12 @@ const CALLBACK_A: &str = "https://shop.example.com/auth/callback";
 const CALLBACK_B: &str = "https://shop.example.com/auth/other";
 
 fn sql(env: &Env, id: &str, sql: &str) {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
 fn int(env: &Env, id: &str, sql: &str) -> i64 {
-    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
+    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
@@ -329,7 +329,7 @@ async fn replay_until_seq_rejects_front_grants_and_sticks() {
     // The cut is the snapshot's own `snapshot.taken` line, right after the head it attests.
     let h = attested_seq(&snap) + 1;
     // After the snapshot: a front grant, an admin disable and a front passkey removal.
-    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
     let q = format!("SELECT credential_id FROM credentials WHERE user_id = '{W}'");
     let cred: Vec<u8> = c.query_row(&q, [], |r| r.get(0)).unwrap();
     drop(c);
@@ -473,7 +473,7 @@ async fn forged_config_copy_ignored() {
     extra["client_id"] = json!("nbmc_forged");
     extra["label"] = json!("evil");
     forged["clients"].as_array_mut().unwrap().push(extra);
-    let c = rusqlite::Connection::open(r.env.store_path(&id)).unwrap();
+    let c = nbm_testkit::raw_store(r.env.store_path(&id)).unwrap();
     c.execute(
         "UPDATE config_copy SET json = ?1, revision = 99",
         [forged.to_string()],

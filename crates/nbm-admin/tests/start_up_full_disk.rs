@@ -32,7 +32,7 @@ async fn start_up_finishes_and_access_can_be_removed_when_nothing_can_be_written
     let mut signer = env.start_signer().await;
     env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
         .await;
-    rusqlite::Connection::open(env.store_path(SHOP))
+    nbm_testkit::raw_store(env.store_path(SHOP))
         .unwrap()
         .execute_batch(&member_sql(U, "Una", false, 1, 1))
         .unwrap();

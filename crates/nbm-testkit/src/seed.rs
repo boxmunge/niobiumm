@@ -198,7 +198,7 @@ pub fn staged_sql(event: &str, subject: &serde_json::Value, claimed_at: i64) -> 
 
 /// Undoes migration v4 on a store file, leaving exactly the v3 schema.
 pub fn downgrade_to_v3(path: &std::path::Path) {
-    let raw = crate::raw_store(path).expect("open the store to downgrade");
+    let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
     raw.execute_batch(
         "CREATE TABLE credentials_v4 AS SELECT * FROM credentials;
          DROP TABLE credentials;
@@ -228,7 +228,7 @@ pub fn downgrade_to_v3(path: &std::path::Path) {
 /// m4 binary wrote).
 pub fn downgrade_to_v2(path: &std::path::Path) {
     downgrade_to_v3(path);
-    let raw = crate::raw_store(path).expect("open the store to downgrade");
+    let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
     raw.execute_batch(
         "DROP INDEX ceremonies_by_ip;
          DROP INDEX ceremonies_by_cookie;
@@ -245,7 +245,7 @@ pub fn to_delete_mode(path: &std::path::Path) {
     let mut journal = path.as_os_str().to_owned();
     journal.push("-journal");
     let _ = std::fs::remove_file(journal);
-    let raw = crate::raw_store(path).expect("open the store");
+    let raw = rusqlite::Connection::open(path).expect("open the store");
     let mode: String = raw
         .pragma_update_and_check(None, "journal_mode", "DELETE", |r| r.get(0))
         .expect("switch to DELETE mode");
@@ -284,7 +284,7 @@ pub fn place_hot_journal(path: &std::path::Path, super_journal: &std::path::Path
 /// Undoes migrations v4, v3 and v2 on a store file, leaving exactly the v1 schema.
 pub fn downgrade_to_v1(path: &std::path::Path) {
     downgrade_to_v2(path);
-    let raw = crate::raw_store(path).expect("open the store to downgrade");
+    let raw = rusqlite::Connection::open(path).expect("open the store to downgrade");
     raw.execute_batch(
         "DROP INDEX invites_by_client;
          ALTER TABLE invites DROP COLUMN client_id;

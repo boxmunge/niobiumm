@@ -397,9 +397,10 @@ thread_local! {
 /// (reported as `SymlinkedPath`). Callers canonicalise `--root` once at start-up;
 /// `open_store` deliberately does not canonicalise.
 ///
-/// Closing the store never checkpoints ([`keep_side_files`]): the `-wal` stays as it is,
-/// so an admin caller can read what its frames hold before it decides to checkpoint them,
-/// and wherever the main file must stand alone admin checkpoints (`TRUNCATE`) explicitly.
+/// No connection checkpoints on close ([`keep_side_files`]): an open that fails, however it
+/// ends, leaves the `-wal` as it is, so an admin caller can read what its frames hold before
+/// it decides to checkpoint them. A [`Store`] that opened folds its frames when dropped, best
+/// effort (see its `Drop`).
 ///
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
@@ -638,6 +639,20 @@ fn late() -> StoreError {
         "the request ran out of time waiting for the realm's store; nothing was written",
         "Retry the request.",
     ))
+}
+
+impl Drop for Store {
+    /// What SQLite's own close did, short of removing the side files: fold every frame into
+    /// the main file and empty the `-wal`, so a stopped store's main file stands alone as it
+    /// used to. Best effort and never waits (a reader keeps it from finishing, as it kept
+    /// SQLite's); nothing relies on it, and wherever the main file must stand alone admin
+    /// checkpoints explicitly and checks the result.
+    fn drop(&mut self) {
+        let _ = self.conn.busy_handler(None::<fn(i32) -> bool>);
+        let _ = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
 }
 
 impl std::fmt::Debug for Store {

@@ -20,7 +20,7 @@ const V: &str = "01jf1000000000000000000002";
 const FRONT_NOW: i64 = 5_000;
 
 fn db(env: &Env, id: &str) -> rusqlite::Connection {
-    rusqlite::Connection::open(env.store_path(id)).unwrap()
+    nbm_testkit::raw_store(env.store_path(id)).unwrap()
 }
 
 fn column(env: &Env, id: &str, q: &str) -> Vec<Value> {

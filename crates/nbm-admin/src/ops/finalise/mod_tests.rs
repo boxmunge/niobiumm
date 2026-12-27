@@ -123,7 +123,7 @@ fn a_put_back_check_while_admin_has_the_store_open_is_refused_for_a_retry() {
     };
     // Unheld, the row is read: a store made with another generation was put back again.
     assert!(put_back_again(&paths, &id, &rec, false).unwrap());
-    let open = nbm_store::open_store(&store, &id, nbm_store::OpenMode::Front).unwrap();
+    let open = nbm_store::open_store(&store, &id, nbm_store::OpenMode::Admin).unwrap();
     let refused = put_back_again(&paths, &id, &rec, false).unwrap_err();
     assert_eq!(refused.code, ErrorCode::RealmNotReady);
     drop(open);

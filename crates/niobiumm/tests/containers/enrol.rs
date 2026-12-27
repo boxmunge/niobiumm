@@ -147,8 +147,14 @@ fn passkey_enrolment_through_read_only_front() {
     );
     let realms = s.root().join("var/lib/niobiumm/data/realms");
     let mut stat = std::process::Command::new("sudo");
-    stat.args(["-n", "sh", "-c", r#"stat -c '%u' "$1"/*.sqlite-wal "$1"/*.sqlite-shm"#, "sh"])
-        .arg(&realms);
+    stat.args([
+        "-n",
+        "sh",
+        "-c",
+        r#"stat -c '%u' "$1"/*.sqlite-wal "$1"/*.sqlite-shm"#,
+        "sh",
+    ])
+    .arg(&realms);
     let out = stat.output().expect("run sudo stat");
     let owners = String::from_utf8_lossy(&out.stdout).into_owned();
     assert!(out.status.success(), "stat the store's side files: {out:?}");

@@ -3,6 +3,10 @@
 //! 64 KiB in-memory sub-journal limit inside its `effects` savepoint; with nowhere to spill, that
 //! once failed with an I/O error and answered `503` (`no such savepoint: effects`). The process
 //! harness runs with a writable `/tmp`, so only a container can catch it.
+//!
+//! It also has admin write the store after `front` has opened it under its own user: in the
+//! sticky store directory, with `fs.protected_regular=2`, admin could not open for writing a
+//! `-wal` or `-shm` that `front` had made, and SQLite fell back to read-only.
 use crate::containment_flow::AUTH;
 use crate::stack::Stack;
 use crate::wire::Conn;
@@ -78,6 +82,13 @@ fn admin(s: &Stack, op: &str, args: Value) -> Value {
 #[test]
 #[ignore = "container test: needs Docker, the built image and passwordless sudo; run by the CI image job"]
 fn passkey_enrolment_through_read_only_front() {
+    let regular = std::fs::read_to_string("/proc/sys/fs/protected_regular")
+        .expect("read fs.protected_regular");
+    assert_eq!(
+        regular.trim(),
+        "2",
+        "fs.protected_regular must be 2 here, or the admin write below proves nothing"
+    );
     let s = Stack::prepare("enrol");
     s.up_wait();
     let spec = json!({"auth_host": AUTH, "display_name": SLUG, "roles": ["member"],
@@ -127,5 +138,23 @@ fn passkey_enrolment_through_read_only_front() {
         members["members"].as_array().map(Vec::len),
         Some(1),
         "the enrolled member is not listed: {members}"
+    );
+    // Front still holds the store open from the finish; admin writes it again.
+    admin(
+        &s,
+        "invite.create",
+        json!({"realm": SLUG, "roles": ["member"], "name_hint": "Bob"}),
+    );
+    let realms = s.root().join("var/lib/niobiumm/data/realms");
+    let mut stat = std::process::Command::new("sudo");
+    stat.args(["-n", "sh", "-c", r#"stat -c '%u' "$1"/*.sqlite-wal "$1"/*.sqlite-shm"#, "sh"])
+        .arg(&realms);
+    let out = stat.output().expect("run sudo stat");
+    let owners = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "stat the store's side files: {out:?}");
+    assert_eq!(
+        owners.lines().collect::<Vec<_>>(),
+        ["64103", "64103"],
+        "the store's -wal and -shm are admin's"
     );
 }

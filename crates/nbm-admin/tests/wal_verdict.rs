@@ -272,7 +272,7 @@ async fn a_checkpoint_cut_short_after_a_migration_is_finished_and_the_realm_is_r
     let path = env.store_path(SHOP);
     nbm_testkit::seed::downgrade_to_v3(&path);
     // Closing this connection leaves the migration's frames in the -wal, as a crash does.
-    let mut store = nbm_store::open_store_keeping_wal(&path, &rid(SHOP)).unwrap();
+    let mut store = nbm_store::open_store(&path, &rid(SHOP), nbm_store::OpenMode::Admin).unwrap();
     nbm_store::migrate(&mut store).unwrap();
     drop(store);
     nbm_testkit::wal::cut_checkpoint_after(&path, 1);

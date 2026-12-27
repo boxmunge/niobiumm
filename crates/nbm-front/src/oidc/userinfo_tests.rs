@@ -16,7 +16,6 @@ use nbm_store::sessions::{self, EndReason, EndScope};
 use nbm_store::{deny, members, write_config, KeyState, RoleState};
 use nbm_types::{Clock, RoleName, Ulid, UserId};
 use rusqlite::types::Value as Sql;
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -89,7 +88,7 @@ fn session_hash(s: &Shop) -> [u8; 32] {
 
 /// Every row of every table, as text.
 fn snapshot(s: &Shop) -> Vec<String> {
-    let c = Connection::open(s.front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(s.front.store_path()).unwrap();
     let mut names = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .unwrap();

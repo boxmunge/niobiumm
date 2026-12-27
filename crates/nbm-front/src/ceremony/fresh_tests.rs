@@ -40,14 +40,14 @@ async fn sign_in(front: &Front, auth: &mut TestAuthenticator) {
 }
 
 fn exec(front: &Front, sql: &str) {
-    rusqlite::Connection::open(front.store_path())
+    nbm_testkit::raw_store(front.store_path())
         .unwrap()
         .execute_batch(sql)
         .expect("seed");
 }
 
 fn text(front: &Front, sql: &str) -> String {
-    rusqlite::Connection::open(front.store_path())
+    nbm_testkit::raw_store(front.store_path())
         .unwrap()
         .query_row(sql, [], |r| r.get(0))
         .unwrap()

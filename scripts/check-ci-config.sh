@@ -26,6 +26,7 @@ for cmd in 'sh scripts/check-fuzz-inventory.sh' 'sh scripts/check-old-names.sh' 
   'sudo -n sh deploy/prepare-mounts.sh' \
   'sh scripts/tests/test-image-default-user.sh niobiumm:ci' \
   'sh scripts/tests/test-image-license.sh niobiumm:ci' \
+  'sudo -n sysctl -w fs.protected_regular=2' \
   'cargo test -p niobiumm --features test-hooks --test containers -- --ignored --test-threads=1' \
   'npx playwright install --with-deps chromium' 'npx playwright test'; do
   grep -Fq "$cmd" "$wf" || fail "ci.yml does not run '$cmd'"

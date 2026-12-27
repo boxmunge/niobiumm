@@ -8,7 +8,7 @@
 use crate::admin_conn::{explain_interrupt, within};
 use crate::error::StoreError;
 use crate::meta_page::on_page_two;
-use crate::open::open_store_keeping_wal;
+use crate::open::{open_store, OpenMode};
 use crate::wal_guard::{open_main_file, MAIN_FILE_LIMIT};
 use nbm_types::RealmId;
 use std::path::Path;
@@ -96,7 +96,7 @@ fn schema_roots_meta_at_two(path: &Path) -> Result<(), StoreError> {
 /// Returns whether it was; `false` leaves both files untouched.
 ///
 /// # Errors
-/// As [`main_file_meta`]; as `open_store_keeping_wal` and the checkpoint otherwise.
+/// As [`main_file_meta`]; as `open_store` and the checkpoint otherwise.
 pub fn finish_cut_checkpoint(
     path: &Path,
     realm_id: &RealmId,
@@ -106,7 +106,7 @@ pub fn finish_cut_checkpoint(
     if !trusted.contains(&m.generation) {
         return Ok(false);
     }
-    let store = open_store_keeping_wal(path, realm_id)?;
+    let store = open_store(path, realm_id, OpenMode::Admin)?;
     let conn = store.conn();
     let (busy, log, done): (i64, i64, i64) = conn
         .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {

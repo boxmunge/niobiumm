@@ -6,7 +6,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 use common::*;
-use nbm_store::{cap_heap, open_store, OpenMode, StoreError};
+use nbm_store::{cap_heap, StoreError};
 use nbm_types::{ErrorCode, NbmError};
 
 const TINY: u64 = 4 * 1024 * 1024;
@@ -17,7 +17,7 @@ const SORT: &str =
 #[test]
 fn a_sort_past_the_heap_limit_fails_with_a_clean_error() {
     let (_d, path) = fresh();
-    let s = open_store(&path, &realm(), OpenMode::Front).unwrap();
+    let s = front(&path);
     cap_heap(TINY).unwrap();
     let err = s
         .read_tx(|tx| {

@@ -40,7 +40,7 @@ fn journal_present(j: &Path) -> StoreError {
 /// `front`'s hot-journal test can read it), writable by nobody.
 pub(crate) const PLACEHOLDER_MODE: u32 = 0o440;
 
-fn owner_of_dir(path: &Path) -> Result<u32, StoreError> {
+pub(crate) fn owner_of_dir(path: &Path) -> Result<u32, StoreError> {
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -302,6 +302,7 @@ impl ReadGuard {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let counted = crate::open_conns::Held::new(path)?;
         let conn = Connection::open_with_flags(path, flags).map_err(sq(path))?;
+        crate::open::keep_side_files(&conn).map_err(sq(path))?;
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
         match first_byte_read(&conn) {

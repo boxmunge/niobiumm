@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use nbm_store::{open_store, outbox, OpenMode};
+use nbm_store::outbox;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +15,7 @@ fn admin_write_gets_the_lock_between_back_to_back_front_writes() {
     let writer = {
         let (path, stop) = (path.clone(), Arc::clone(&stop));
         std::thread::spawn(move || {
-            let mut front = open_store(&path, &realm(), OpenMode::Front).unwrap();
+            let mut front = front(&path);
             let mut held = 0_u64;
             while !stop.load(Ordering::Relaxed) {
                 front

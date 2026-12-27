@@ -8,7 +8,8 @@ use crate::FrontConfig;
 use axum::body::Body;
 use axum::http::Request;
 use nbm_store::witness::write_gen;
-use nbm_store::{create_store, write_config, write_registry, RealmConfig, Registry};
+use crate::cache::fixtures::create_store;
+use nbm_store::{write_config, write_registry, RealmConfig, Registry};
 use nbm_types::paths::Paths;
 use nbm_types::{Host, RealmId, SystemClock};
 use std::fs;
@@ -93,7 +94,7 @@ impl Env {
 /// A proxied request: token, one `X-Forwarded-For`, `https`, and `host`.
 /// Sets the store's `config_copy` revision to `cfg`'s, as admin's commit of `cfg` would.
 pub fn sync_config_copy(store: &std::path::Path, cfg: &RealmConfig) {
-    let c = rusqlite::Connection::open(store).unwrap();
+    let c = nbm_testkit::raw_store(store).unwrap();
     c.execute(
         "UPDATE config_copy SET revision = ?1",
         [i64::try_from(cfg.realm.revision).unwrap()],

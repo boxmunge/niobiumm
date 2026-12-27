@@ -228,7 +228,7 @@ fn an_open_keeping_the_wal_that_fails_its_checks_leaves_both_files_as_they_were(
         fs::read(sidecar(&path, "-wal")).unwrap(),
     );
     assert!(!wal.is_empty());
-    let e = crate::open_store_keeping_wal(&path, &id()).err().unwrap();
+    let e = crate::open_store(&path, &id(), crate::OpenMode::Admin).err().unwrap();
     assert!(matches!(e, StoreError::Tampered(_)), "{e}");
     assert!(fs::read(&path).unwrap() == main, "main file unchanged");
     assert!(

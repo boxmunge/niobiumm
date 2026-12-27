@@ -10,7 +10,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,26 +99,49 @@ pub(crate) fn refuse_leftover_sidecars(path: &Path, what: &str) -> Result<(), St
     Ok(())
 }
 
-/// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present, are regular files.
-pub(crate) fn check_regular(path: &Path) -> Result<(), StoreError> {
-    for (p, required) in [
-        (path.to_path_buf(), true),
-        (sidecar(path, "-wal"), false),
-        (sidecar(path, "-shm"), false),
+/// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present (`sides`: required),
+/// are regular files, and the `-wal` and `-shm` are the store directory's owner's.
+///
+/// SQLite opens a `-wal` and `-shm` with `O_CREAT`, which the kernel refuses
+/// (`fs.protected_regular=2`) in the sticky store directory for a file owned by neither the
+/// caller nor the directory's owner, and SQLite then quietly falls back to read-only. So only
+/// `admin` (the directory's owner) makes them, on its first read of a WAL-mode store; no
+/// connection ever removes them ([`keep_side_files`]); and `front` opens a store only once
+/// both are there (`sides`). A missing one is `Io` `NotFound` (checked again on the next
+/// open); one owned by anyone else is `Tampered`, naming the fix.
+pub(crate) fn check_regular(path: &Path, sides: bool) -> Result<(), StoreError> {
+    let owner = crate::hot_journal::owner_of_dir(path)?;
+    for (p, side) in [
+        (path.to_path_buf(), false),
+        (sidecar(path, "-wal"), true),
+        (sidecar(path, "-shm"), true),
     ] {
+        let not = |what: String| Err(StoreError::Tampered(format!("{} {what}", p.display())));
         match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(StoreError::Tampered(format!(
-                    "{} is not a regular file",
-                    p.display()
-                )));
+            Ok(m) if !m.file_type().is_file() => return not("is not a regular file".into()),
+            Ok(m) if side && m.uid() != owner => {
+                return not(format!(
+                    "is owned by uid {}, not by the store directory's owner (uid {owner}), so SQLite can only read it; with the containers stopped, chown it to uid {owner}",
+                    m.uid()
+                ));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {}
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && side && !sides => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && side => {
+                let why = "admin has not opened the store since it was put in place; checked again on the next open";
+                return Err(StoreError::io(&p, std::io::Error::new(e.kind(), why)));
+            }
             Err(e) => return Err(StoreError::io(&p, e)),
         }
     }
     Ok(())
+}
+
+/// Closing `conn` never checkpoints, so it never removes the store's `-wal` and `-shm`
+/// ([`check_regular`]). Set on every connection to a store in place right after it opens,
+/// before anything can fail; a copy that must end as one file keeps SQLite's default.
+pub(crate) fn keep_side_files(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
 }
 
 /// Maps "this is not a usable database" to `Tampered`; other SQLite errors pass through.
@@ -346,12 +369,12 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
     };
     if f.extended_code == CANTOPEN_SYMLINK {
         // A symlinked -wal/-shm gives the same code; prefer the specific finding.
-        return check_regular(path)
+        return check_regular(path, false)
             .err()
             .unwrap_or(StoreError::SymlinkedPath(path.to_path_buf()));
     }
     if f.code == CannotOpen {
-        if let Err(t) = check_regular(path) {
+        if let Err(t) = check_regular(path, false) {
             return t;
         }
     }
@@ -374,36 +397,21 @@ thread_local! {
 /// (reported as `SymlinkedPath`). Callers canonicalise `--root` once at start-up;
 /// `open_store` deliberately does not canonicalise.
 ///
+/// Closing the store never checkpoints ([`keep_side_files`]): the `-wal` stays as it is,
+/// so an admin caller can read what its frames hold before it decides to checkpoint them,
+/// and wherever the main file must stand alone admin checkpoints (`TRUNCATE`) explicitly.
+///
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
 pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
-    open_store_with(path, realm_id, mode, false)
-}
-
-/// [`open_store`] in Admin mode, with no checkpoint when the connection closes, set before
-/// the first read: however the open ends (a failed check included), closing the connection
-/// leaves the `-wal` as it is, so the caller can read what its frames hold before it decides
-/// to checkpoint them.
-///
-/// # Errors
-/// As [`open_store`]; `Sqlite` when the setting can't be made.
-pub fn open_store_keeping_wal(path: &Path, realm_id: &RealmId) -> Result<Store, StoreError> {
-    open_store_with(path, realm_id, OpenMode::Admin, true)
-}
-
-fn open_store_with(
-    path: &Path,
-    realm_id: &RealmId,
-    mode: OpenMode,
-    keep_wal: bool,
-) -> Result<Store, StoreError> {
     let admin = mode == OpenMode::Admin;
     if admin {
         check_store_place(path)?;
         ensure_placeholder(path)?;
-        check_regular(path)?;
+        check_regular(path, false)?;
     } else {
         refuse_journal(path)?;
+        check_regular(path, true)?;
     }
     let sqlite = sq(path);
     #[cfg(test)]
@@ -413,10 +421,7 @@ fn open_store_with(
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
-    if keep_wal {
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(sqlite)?;
-    }
+    keep_side_files(&conn).map_err(sqlite)?;
     if admin {
         // Opening reads nothing. Whatever file the connection landed on, the name still holds
         // admin's store and the placeholder before anything is read (see `hot_journal`). The
@@ -424,7 +429,7 @@ fn open_store_with(
         // SQLite's read-only retry of a FIFO nobody writes would wait for a writer.
         check_store_place(path)?;
         require_placeholder(path)?;
-        check_regular(path)?;
+        check_regular(path, false)?;
         first_read(&conn, path)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;

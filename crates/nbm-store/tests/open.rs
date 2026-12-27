@@ -305,15 +305,16 @@ fn oversized_outbox_row_errors_for_admin() {
     assert!(matches!(r, Err(StoreError::Sqlite { .. })), "{r:?}");
 }
 
-/// Every file in the store's directory, with its bytes, but admin's empty placeholder
-/// journal (which an Admin open makes beside the store).
+/// Every file in the store's directory, with its bytes, but what an Admin open makes beside
+/// the store: admin's empty placeholder journal, an empty `-wal` and the `-shm` index.
 fn dir_bytes(dir: &std::path::Path) -> Vec<(std::ffi::OsString, Vec<u8>)> {
     let mut v: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter(|e| {
             let e = e.as_ref().unwrap();
-            !(e.file_name().to_string_lossy().ends_with("-journal")
-                && e.metadata().unwrap().len() == 0)
+            let name = e.file_name().to_string_lossy().into_owned();
+            let empty = e.metadata().unwrap().len() == 0;
+            !(name.ends_with("-shm") || (empty && (name.ends_with("-journal") || name.ends_with("-wal"))))
         })
         .map(|e| {
             let e = e.unwrap();

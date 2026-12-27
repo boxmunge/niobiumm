@@ -318,7 +318,7 @@ pub(crate) fn open_resuming_finalise(
     }
     // No checkpoint on close is set before anything is read, so an open whose checks fail
     // leaves the frames where they are too.
-    Ok(Some(nbm_store::open_store_keeping_wal(&path, id)?))
+    Ok(Some(nbm_store::open_store(&path, id, nbm_store::OpenMode::Admin)?))
 }
 
 #[cfg(test)]

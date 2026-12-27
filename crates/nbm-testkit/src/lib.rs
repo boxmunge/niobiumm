@@ -18,6 +18,18 @@ pub mod wal;
 
 pub use harness::{Harness, Role};
 
+/// A plain connection to a store in place for a test to read or write it, which, like every
+/// connection the roles open, never checkpoints on close: SQLite's default close would remove
+/// the store's `-wal` and `-shm`, and `front` opens a store only once admin has made them.
+///
+/// # Errors
+/// As `rusqlite::Connection::open` and `set_db_config`.
+pub fn raw_store(path: impl AsRef<Path>) -> rusqlite::Result<rusqlite::Connection> {
+    let c = rusqlite::Connection::open(path)?;
+    c.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    Ok(c)
+}
+
 use jsonschema::{Draft, Resource, Validator};
 use serde_json::Value;
 use std::path::{Path, PathBuf};

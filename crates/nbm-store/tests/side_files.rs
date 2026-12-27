@@ -178,3 +178,22 @@ fn a_wal_grown_past_the_kept_length_is_cut_back_in_place_after_a_checkpoint() {
     assert!(m.len() <= kept, "{}", m.len());
     assert_eq!((m.ino(), m.uid()), (ino, uid));
 }
+
+#[test]
+fn a_symlinked_main_file_beside_frames_reads_tampered() {
+    let (_d, path) = fresh();
+    let mut a = admin(&path);
+    a.write_tx(|tx| outbox::stage(tx, b"{}").map(drop)).unwrap();
+    drop(a);
+    assert!(side(&path, "-wal").metadata().unwrap().len() > 0);
+    let aside = path.with_extension("orig");
+    std::fs::rename(&path, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    let r = nbm_store::wal_guard::refuse_foreign_wal(&path, &realm(), Some([7; 32]));
+    assert!(
+        matches!(&r, Err(StoreError::Tampered(m)) if m.contains("not a regular file")),
+        "{r:?}"
+    );
+    let r = nbm_store::cut_checkpoint::main_file_meta(&path, &realm());
+    assert!(matches!(&r, Err(StoreError::Tampered(_))), "{r:?}");
+}

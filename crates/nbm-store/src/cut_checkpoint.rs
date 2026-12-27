@@ -33,6 +33,7 @@ pub struct MainMeta {
 /// neither read finds it, or a connection on the store is open in this process (read again on
 /// the next check).
 pub fn main_file_meta(path: &Path, realm_id: &RealmId) -> Result<MainMeta, StoreError> {
+    crate::wal_guard::regular_main_file(path)?;
     let schema = within(MAIN_FILE_LIMIT, || schema_roots_meta_at_two(path));
     if let Err(e @ StoreError::Tampered(_)) = schema {
         return Err(e);

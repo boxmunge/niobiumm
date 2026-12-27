@@ -419,9 +419,8 @@ impl Store {
     /// # Errors
     /// `Busy` as `Sqlite` when a reader or writer kept it from finishing.
     pub fn fold_without_waiting(&mut self) -> Result<(), StoreError> {
-        let none = None::<fn(i32) -> bool>;
         self.conn
-            .busy_handler(none)
+            .busy_handler(None::<fn(i32) -> bool>)
             .map_err(|e| StoreError::sqlite(&self.conn, e))?;
         let _ = crate::wal_guard::run_checkpoint(&self.conn, "PASSIVE")?;
         crate::wal_guard::checkpoint(&self.conn)

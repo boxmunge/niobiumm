@@ -167,6 +167,21 @@ fn read_main_generation(
     })
 }
 
+/// The main file beside a `-wal` with frames is there as a regular file. Nothing may open the
+/// name after any other answer: `Io` for a missing store, `Tampered` for anything else at the
+/// name (a symbolic link, say), which no read of it settles.
+///
+/// # Errors
+/// As above.
+pub fn regular_main_file(path: &Path) -> Result<(), StoreError> {
+    let not = || StoreError::Tampered(format!("{} is not a regular file", path.display()));
+    match path.symlink_metadata() {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        Ok(_) => Err(not()),
+        Err(e) => Err(StoreError::io(path, e)),
+    }
+}
+
 /// Refuses a `-wal` with frames beside a store whose main file doesn't carry `witness_gen`
 /// (`None`: there is no witness generation). An absent or empty `-wal` holds nothing.
 ///
@@ -185,10 +200,7 @@ pub fn refuse_foreign_wal(
         Ok(m) if m.file_type().is_file() && m.len() == 0 => return Ok(()),
         Ok(_) => {}
     }
-    // No main file: the store is missing, and nothing may open the name after this answer.
-    if let Err(e) = path.symlink_metadata() {
-        return Err(StoreError::io(path, e));
-    }
+    regular_main_file(path)?;
     match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),
         Ok(_) => Err(StoreError::Tampered(format!(

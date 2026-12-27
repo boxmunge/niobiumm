@@ -79,29 +79,13 @@ fn admin(s: &Stack, op: &str, args: Value) -> Value {
     reply["result"].clone()
 }
 
-#[test]
-#[ignore = "container test: needs Docker, the built image and passwordless sudo; run by the CI image job"]
-fn passkey_enrolment_through_read_only_front() {
-    let regular = std::fs::read_to_string("/proc/sys/fs/protected_regular")
-        .expect("read fs.protected_regular");
-    assert_eq!(
-        regular.trim(),
-        "2",
-        "fs.protected_regular must be 2 here, or the admin write below proves nothing"
-    );
-    let s = Stack::prepare("enrol");
-    s.up_wait();
-    let spec = json!({"auth_host": AUTH, "display_name": SLUG, "roles": ["member"],
-        "clients": []});
-    admin(
-        &s,
-        "realm.apply",
-        json!({"realm": SLUG, "expected_revision": 0, "spec": spec}),
-    );
+/// Invites `name` and enrols them through `front` with a passkey, in a browser of their own;
+/// returns the finish reply.
+fn enrol(s: &Stack, name: &str, realm_admin: bool) -> Value {
     let invite = admin(
-        &s,
+        s,
         "invite.create",
-        json!({"realm": SLUG, "roles": ["member"], "name_hint": "Ann", "realm_admin": true}),
+        json!({"realm": SLUG, "roles": ["member"], "name_hint": name, "realm_admin": realm_admin}),
     );
     let url = invite["url"].as_str().expect("invite url");
     let (head, token) = url.split_once('#').expect("invite url has a fragment");
@@ -123,7 +107,7 @@ fn passkey_enrolment_through_read_only_front() {
     let credential =
         TestAuthenticator::new().register(&started["options"], ORIGIN, &Knobs::default());
     let finish = json!({"form_token": attr(&page, "data-finish-token"),
-        "ceremony": started["ceremony"], "credential": credential, "display_name": "Ann"});
+        "ceremony": started["ceremony"], "credential": credential, "display_name": name});
     let (status, text) = c.send("POST", &format!("{path}/finish"), Some(&finish));
     assert_eq!(
         status,
@@ -132,6 +116,29 @@ fn passkey_enrolment_through_read_only_front() {
         s.logs("front")
     );
     let done: Value = serde_json::from_str(&text).expect("finish reply is JSON");
+    done
+}
+
+#[test]
+#[ignore = "container test: needs Docker, the built image and passwordless sudo; run by the CI image job"]
+fn passkey_enrolment_through_read_only_front() {
+    let regular = std::fs::read_to_string("/proc/sys/fs/protected_regular")
+        .expect("read fs.protected_regular");
+    assert_eq!(
+        regular.trim(),
+        "2",
+        "fs.protected_regular must be 2 here, or the admin write below proves nothing"
+    );
+    let s = Stack::prepare("enrol");
+    s.up_wait();
+    let spec = json!({"auth_host": AUTH, "display_name": SLUG, "roles": ["member"],
+        "clients": []});
+    admin(
+        &s,
+        "realm.apply",
+        json!({"realm": SLUG, "expected_revision": 0, "spec": spec}),
+    );
+    let done = enrol(&s, "Ann", true);
     assert_eq!(done["next"], format!("/r/{SLUG}/account"));
     let members = admin(&s, "member.list", json!({"realm": SLUG}));
     assert_eq!(
@@ -141,12 +148,13 @@ fn passkey_enrolment_through_read_only_front() {
     );
     // Front still holds the store open from the finish; admin writes it again: an invite, a
     // member change, the flush of what the finish staged, and a snapshot.
-    admin(
-        &s,
-        "invite.create",
-        json!({"realm": SLUG, "roles": ["member"], "name_hint": "Bob"}),
-    );
-    let user = members["members"][0]["user_id"].clone();
+    // (an invite and an enrolment of an ordinary member Bob)
+    enrol(&s, "Bob", false);
+    let members = admin(&s, "member.list", json!({"realm": SLUG}));
+    let bob = members["members"]
+        .as_array()
+        .and_then(|m| m.iter().find(|m| m["realm_admin"] == false));
+    let user = bob.map(|m| m["user_id"].clone()).expect("Bob is listed");
     admin(
         &s,
         "member.disable",

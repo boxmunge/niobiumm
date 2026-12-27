@@ -189,13 +189,7 @@ pub(crate) fn own_wal(paths: &Paths, id: &RealmId, fresh: bool) -> Result<(), St
     if !has_frames(&store) {
         return Ok(());
     }
-    // No main file: the store is missing, and nothing may open the name after this answer.
-    if let Err(source) = store.symlink_metadata() {
-        return Err(StoreError::Io {
-            path: store,
-            source,
-        });
-    }
+    nbm_store::wal_guard::regular_main_file(&store)?;
     refuse_oversized_wal(&store)?;
     let gen = read_gen(&paths.witness_dir(), id).ok().flatten();
     // Stamped before the read: a file changed after the stamp has another change time, so

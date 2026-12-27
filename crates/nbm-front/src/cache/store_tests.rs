@@ -459,3 +459,18 @@ fn a_store_admin_has_not_opened_waits_and_serves_once_admin_has_without_a_restar
     drop(nbm_store::open_store(&path, &e.id, nbm_store::OpenMode::Admin).unwrap());
     assert!(e.state(&rt).is_ready());
 }
+
+#[test]
+fn a_symlinked_store_beside_frames_is_not_ready_rather_than_unreadable() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    nbm_testkit::raw_store(&path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+    let aside = path.with_extension("orig");
+    fs::rename(&path, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    assert!(!e.state(&rt).is_ready());
+}

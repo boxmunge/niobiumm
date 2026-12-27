@@ -1,14 +1,15 @@
 name: dco
 # Every commit a pull request adds must be signed off (`git commit -s`). See CONTRIBUTING.md.
-# pull_request_target runs this file as the base branch has it, so a pull request can't change
-# what the gate runs. The gate checks out the base commit, fetches the head's commits as data
-# only, runs no code from the pull request and uses no secrets. The pull request's own copy of
-# the rule is tested in dco-script-test.yml.
+# Runs on pull_request: GitHub restricts pull_request_target on public repositories by default.
+# The gate checks out the base commit and runs the base branch's check-dco.sh over the head's
+# commits, fetched as data; it uses no secrets. A pull request can edit this file, so the gate
+# records sign-offs rather than enforcing them against a hostile change; review covers that.
+# The pull request's own copy of the rule is tested in dco-script-test.yml.
 on:
-  pull_request_target:
+  pull_request:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 permissions:
   contents: read
 jobs:

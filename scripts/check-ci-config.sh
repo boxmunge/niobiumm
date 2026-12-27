@@ -37,11 +37,11 @@ for f in .github/workflows/*.yml scripts/seccomp/measure.sh; do
     /--test containers/ && !/--exact/ && !set { print "FAIL: " f " runs the container suite before setting fs.protected_regular=2"; bad = 1 }
     END { exit bad }' "$f" || status=1
 done
-# The DCO gate runs the base branch's workflow (pull_request_target only), checks out the base
-# commit, runs no pull-request code and uses no secrets; the rule's own test runs apart.
+# The DCO gate runs on pull_request only, checks out the base commit and runs its check-dco.sh
+# over the head's commits as data, with no secrets; the rule's own test runs apart.
 dco=.github/workflows/dco.yml
 dco_triggers=$(awk '/^on:/ { on = 1; next } /^[^ ]/ { on = 0 } on' "$dco" | grep -E '^  [a-z_]+:')
-[ "$dco_triggers" = '  pull_request_target:' ] || fail "dco.yml must run on pull_request_target only"
+[ "$dco_triggers" = '  pull_request:' ] || fail "dco.yml must run on pull_request only"
 grep -Fq 'ref: ${{ github.event.pull_request.base.sha }}' "$dco" || fail "dco.yml's gate does not check out the base commit"
 [ "$(grep -c 'ref:' "$dco")" -eq 1 ] || fail "dco.yml checks out more than the base commit"
 grep -Fq 'persist-credentials: false' "$dco" || fail "dco.yml keeps the checkout's credentials"

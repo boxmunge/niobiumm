@@ -62,8 +62,26 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
     assert!(recover_realm(&ctx, id).await.is_some());
     assert!(!reserve.exists(), "recovery may use the reserve");
 
+    // A key change journals the rows staged ahead of it only as a plain flush would: under
+    // the flush stop it journals none, writes no intent and is refused, to be retried.
+    stage_user_created(&env, SHOP);
+    let lines = events(&env, SHOP).len();
+    std::fs::write(&free, (stop - 1).to_string()).unwrap();
+    let rotate = serde_json::json!({"realm": "shop"});
+    let r = call(&ctx, "keys.rotate", rotate.clone()).await;
+    assert_eq!(r["error"]["code"], "conflict", "{r}");
+    assert_eq!(pending(&env, SHOP), 1);
+    assert_eq!(events(&env, SHOP).len(), lines);
+    assert!(!nbm_journal::witness_intent_path(&env.lib("witness"), &id).exists());
+    std::fs::write(&free, stop.to_string()).unwrap();
+    let r = call(&ctx, "keys.rotate", rotate).await;
+    assert!(r["error"].is_null(), "{r}");
+    assert_eq!(pending(&env, SHOP), 0);
+    assert_eq!(events(&env, SHOP).last().unwrap(), "keys.rotated");
+
     // An op journals the rows staged ahead of it only while free space stays at or above the
-    // reserve's size: past one batch, it is refused and the rows stay staged.
+    // reserve's size: past one batch, it is refused and the rows stay staged. An op that
+    // removes access may use the reserve's room, down to its margin.
     let member = "01jf0000000000000000000020";
     rusqlite::Connection::open(env.store_path(SHOP))
         .unwrap()
@@ -79,17 +97,29 @@ async fn plain_flushes_stop_under_the_flush_stop_and_recovery_may_use_the_reserv
         stage_raw(&env, SHOP, row.to_string().as_bytes());
     }
     let lines = events(&env, SHOP).len();
-    let disable = serde_json::json!({"realm": "shop", "user_id": member});
+    let member_args = serde_json::json!({"realm": "shop", "user_id": member});
+    let margin = nbm_admin::space::REVOKE_MARGIN_BYTES;
+    std::fs::write(&reserve, b"reserved").unwrap();
     std::fs::write(&free, (nbm_admin::space::RESERVE_BYTES - 1).to_string()).unwrap();
-    let r = call(&ctx, "member.disable", disable.clone()).await;
+    let r = call(&ctx, "member.enable", member_args.clone()).await;
     assert_eq!(r["error"]["code"], "conflict", "{r}");
     assert_eq!(pending(&env, SHOP), staged);
     assert_eq!(events(&env, SHOP).len(), lines);
-    std::fs::write(&free, stop.to_string()).unwrap();
-    let r = call(&ctx, "member.disable", disable).await;
+    std::fs::write(&free, (margin - 1).to_string()).unwrap();
+    let r = call(&ctx, "member.disable", member_args.clone()).await;
+    assert_eq!(r["error"]["code"], "conflict", "{r}");
+    assert_eq!(pending(&env, SHOP), staged);
+    assert_eq!(events(&env, SHOP).len(), lines);
+    std::fs::write(&reserve, b"reserved").unwrap();
+    std::fs::write(&free, margin.to_string()).unwrap();
+    let r = call(&ctx, "member.disable", member_args).await;
     assert!(r["error"].is_null(), "{r}");
     assert_eq!(pending(&env, SHOP), 0);
     assert_eq!(events(&env, SHOP).last().unwrap(), "user.disabled");
+    assert!(
+        !reserve.exists(),
+        "a change that removes access uses the reserve"
+    );
 
     // export.snapshot journals the rows staged ahead of its copy as a plain flush does: under
     // the flush stop they stay staged, the reserve is kept, and nothing is exported.

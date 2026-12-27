@@ -68,6 +68,7 @@ mod lifecycle;
 mod sweep;
 
 use crate::ctx::Ctx;
+pub(crate) use crate::ops::commit_op::internal;
 use crate::paths::Paths;
 use crate::timefmt::rfc3339;
 use nbm_journal::{read_intent, witness_gen_path, witness_intent_path, IntentRecord};
@@ -161,10 +162,6 @@ impl From<nbm_store::StoreError> for Fail {
     fn from(e: nbm_store::StoreError) -> Self {
         Fail::Retry(e.into())
     }
-}
-
-pub(crate) fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::internal(message, fix)
 }
 
 /// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is

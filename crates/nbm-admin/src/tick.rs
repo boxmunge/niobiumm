@@ -241,16 +241,23 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     report
 }
 
+/// An interval ticking every `every`, the first time one interval from now; a tick missed
+/// while the work ran is delayed rather than run in a burst.
+fn ticker(every: Duration) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now()
+            .checked_add(every)
+            .unwrap_or_else(tokio::time::Instant::now),
+        every,
+    );
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker
+}
+
 /// Runs the tick every `every`, the first time one interval from now.
 pub fn spawn_tick(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now()
-                .checked_add(every)
-                .unwrap_or_else(tokio::time::Instant::now),
-            every,
-        );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticker = ticker(every);
         let mut memory = TickMemory::default();
         loop {
             ticker.tick().await;
@@ -319,13 +326,7 @@ impl RetryBackoff {
 /// [`recover_realm`] takes the realm's lock, so it never races an op that is running.
 pub fn spawn_recovery_retry(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval_at(
-            tokio::time::Instant::now()
-                .checked_add(every)
-                .unwrap_or_else(tokio::time::Instant::now),
-            every,
-        );
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut ticker = ticker(every);
         let mut backoff = RetryBackoff::default();
         loop {
             ticker.tick().await;

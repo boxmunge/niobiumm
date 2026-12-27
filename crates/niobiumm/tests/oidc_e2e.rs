@@ -265,7 +265,7 @@ fn two_realms<'h>(h: &'h Harness, auth: &mut TestAuthenticator) -> (App, App, Br
             .to_owned();
         h.lib(&format!("data/realms/{id}.sqlite"))
     };
-    let conn = rusqlite::Connection::open(store(&b)).unwrap();
+    let conn = nbm_testkit::raw_store(store(&b)).unwrap();
     conn.execute("ATTACH DATABASE ?1 AS a", [store(&a).to_str().unwrap()])
         .unwrap();
     conn.execute_batch(

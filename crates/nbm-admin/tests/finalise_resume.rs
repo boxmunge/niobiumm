@@ -399,6 +399,31 @@ async fn call_with_other_args_conflicts() {
     assert!(copy.lib(&format!("witness/{id}.intent")).exists());
 }
 
+/// A sealing commit that resumes beside a `-wal` whose frames carry another generation
+/// leaves both files exactly as they were and keeps the finalise open for a retry: the
+/// frames are neither folded into the put-back store nor taken for its own.
+#[tokio::test]
+async fn a_seal_resume_beside_a_foreign_wal_is_retried_and_leaves_both_files_untouched() {
+    let _g = SERIAL.lock().await;
+    let (_l, r, id, _) = setup().await;
+    let copy = crash_at(&r, COMMIT_POINTS[0]).await;
+    let store = copy.store_path(&id);
+    let wal = store.with_extension("sqlite-wal");
+    nbm_testkit::raw_store(&store)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET data_generation = randomblob(32);",
+        )
+        .unwrap();
+    let before = (std::fs::read(&store).unwrap(), std::fs::read(&wal).unwrap());
+    assert!(!before.1.is_empty());
+    let (rs, v) = resumed_with(copy, &id, json!({"realm": "shop"})).await;
+    assert!(v["error"].is_object(), "{v}");
+    assert!(rs.env.lib(&format!("witness/{id}.intent")).exists(), "{v}");
+    let after = (std::fs::read(&store).unwrap(), std::fs::read(&wal).unwrap());
+    assert!(after == before, "the store or its -wal changed: {v}");
+}
+
 /// New arguments after the snapshot was put back again under an open finalise: the old
 /// finalise ends and the call runs with the new arguments.
 #[tokio::test]

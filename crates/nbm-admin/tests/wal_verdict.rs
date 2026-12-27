@@ -287,3 +287,37 @@ async fn a_checkpoint_cut_short_after_a_migration_is_finished_and_the_realm_is_r
     // The main file alone now carries the whole store.
     assert!(nbm_store::wal_guard::main_file_generation(&path, &rid(SHOP)).is_ok());
 }
+
+/// A checkpoint cut short whose frames carry another generation than the witness's: once the
+/// checkpoint is finished, the main file is read again (whatever the `-wal` still holds), so
+/// the store is refused and never opened, though its main file's `meta` page carried the
+/// witness generation before.
+#[tokio::test]
+async fn frames_of_another_generation_are_refused_after_a_finished_cut_checkpoint() {
+    let env = Env::new();
+    let mut signer = env.start_signer().await;
+    env.make_realm(&mut signer, SHOP, "shop", RealmOpts::default())
+        .await;
+    let path = env.store_path(SHOP);
+    nbm_testkit::seed::downgrade_to_v3(&path);
+    // A reader from before the migration keeps every frame in the -wal, as a crash does.
+    let reader = nbm_testkit::raw_store(&path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT count(rowid) FROM meta;")
+        .unwrap();
+    let mut store = nbm_store::open_store(&path, &rid(SHOP), nbm_store::OpenMode::Admin).unwrap();
+    nbm_store::migrate(&mut store).unwrap();
+    drop(store);
+    drop(reader);
+    nbm_testkit::raw_store(&path)
+        .unwrap()
+        .execute_batch(
+            "PRAGMA wal_autocheckpoint = 0; UPDATE meta SET data_generation = randomblob(32);",
+        )
+        .unwrap();
+    nbm_testkit::wal::cut_checkpoint_after(&path, 1);
+    let admin = env.start_admin(LONG).await;
+    let s = status_of(&admin, "shop").await;
+    assert_eq!(s["state"], "awaiting_finalise", "{s}");
+    assert!(s["users"].is_null(), "the store was opened: {s}");
+}

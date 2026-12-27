@@ -409,7 +409,7 @@ async fn remove_clients_revokes_and_removes_routes() {
     let realm_id = r["realm_id"].as_str().unwrap().to_owned();
     let cid = r["secret"]["client_id"].as_str().unwrap().to_owned();
     // A family for the client, as front would have made it.
-    let c = nbm_testkit::raw_store(l.env.store_path(&realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&realm_id)).unwrap();
     c.execute_batch(&format!(
         "INSERT INTO users VALUES ('01jf0000000000000000000005', x'00112233445566778899aabbccddeeff', 'u', 'active', 0, 1, 1);
          INSERT INTO families (family_id, public_gid, client_id, user_id, session_hash, offline, scope, created_at, idle_expires_at, absolute_expires_at)
@@ -441,7 +441,7 @@ async fn remove_clients_revokes_and_removes_routes() {
     );
     let s = l.status("shop").await;
     assert_eq!(s["clients"], json!([]));
-    let c = nbm_testkit::raw_store(l.env.store_path(&realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&realm_id)).unwrap();
     let mut q = c
         .prepare("SELECT public_gid FROM families WHERE revoked_at IS NOT NULL AND revoke_reason = 'client_removed' ORDER BY public_gid")
         .unwrap();

@@ -195,7 +195,7 @@ async fn refuses_before_writing(forge: &str) {
     .await;
     let before = Env::new();
     copy_root(&copy, &before);
-    let c = nbm_testkit::raw_store(copy.store_path(&id)).unwrap();
+    let c = rusqlite::Connection::open(copy.store_path(&id)).unwrap();
     c.execute(forge, []).unwrap();
     drop(c);
     let b = restart(copy).await;

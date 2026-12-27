@@ -32,13 +32,13 @@ impl Live {
     }
 
     fn sql(&self, realm_id: &str, sql: &str) {
-        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
+        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
         c.execute_batch(sql).unwrap();
     }
 
     /// The invite row as JSON (`token_hash` as hex).
     fn invite_row(&self, realm_id: &str, invite_id: &str) -> Value {
-        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
+        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
         c.query_row(
             "SELECT token_hash, roles, realm_admin, name_hint, for_user_id, created_by, \
              created_at, expires_at FROM invites WHERE invite_id = ?1",
@@ -196,7 +196,7 @@ async fn invite_create_journals_nothing_audits_once() {
     assert_eq!(audit.len(), audits + 1);
     let (event, details) = audit.last().unwrap();
     assert_eq!(event, "invite.created");
-    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
     let who: (String, Option<String>, Option<String>) = c
         .query_row(
             "SELECT actor_kind, actor_id, target FROM audit WHERE event = 'invite.created'",
@@ -270,7 +270,7 @@ async fn invite_create_refused_while_intent_open() {
     let v = l.invite(json!({"realm": "shop"})).await;
     std::fs::remove_file(&intent).unwrap();
     assert_eq!(refused(&v), ("conflict".into(), Some("/args/realm".into())));
-    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
     let n: i64 = c
         .query_row("SELECT COUNT(*) FROM invites", [], |r| r.get(0))
         .unwrap();
@@ -440,7 +440,7 @@ async fn invite_create_refused_when_realm_not_ready() {
     break_realm(&l, &id);
     let v = l.invite(json!({"realm": "shop"})).await;
     assert_eq!(refused(&v).0, "realm_not_ready", "{v}");
-    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
     let n: i64 = c
         .query_row("SELECT COUNT(*) FROM invites", [], |r| r.get(0))
         .unwrap();

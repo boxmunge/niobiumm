@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 const U: &str = "01jf1000000000000000000001";
 
 fn sql(env: &Env, id: &str, q: &str) {
-    nbm_testkit::raw_store(env.store_path(id))
+    rusqlite::Connection::open(env.store_path(id))
         .unwrap()
         .execute_batch(q)
         .unwrap();

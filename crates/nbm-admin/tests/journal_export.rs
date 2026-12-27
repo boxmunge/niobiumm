@@ -266,7 +266,7 @@ async fn journal_export_flushes_a_ready_realm_beside_a_store_too_new_one() {
         .to_owned();
     let blog = l.create_blog().await;
     stage_user_created(&l.env, &blog);
-    let raw = nbm_testkit::raw_store(l.env.store_path(&shop)).unwrap();
+    let raw = rusqlite::Connection::open(l.env.store_path(&shop)).unwrap();
     raw.pragma_update(None, "user_version", 99).unwrap();
     drop(raw);
     let r = ok("journal.export", &l.export_journals().await);
@@ -296,7 +296,7 @@ async fn journal_export_reports_a_damaged_store_and_exports_the_others() {
     stage_user_created(&l.env, &shop);
     stage_user_created(&l.env, &blog);
     // The shop store can no longer give up its staged rows.
-    let raw = nbm_testkit::raw_store(l.env.store_path(&shop)).unwrap();
+    let raw = rusqlite::Connection::open(l.env.store_path(&shop)).unwrap();
     raw.execute_batch(
         "CREATE TRIGGER keep BEFORE DELETE ON journal_outbox BEGIN SELECT RAISE(ABORT, 'damaged'); END;",
     )

@@ -12,12 +12,12 @@ impl Live {
     }
 
     fn exec(&self, realm_id: &str, sql: &str) {
-        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
+        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
         c.execute_batch(sql).unwrap();
     }
 
     fn n(&self, realm_id: &str, sql: &str) -> i64 {
-        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
+        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
         c.query_row(sql, [], |r| r.get(0)).unwrap()
     }
 }

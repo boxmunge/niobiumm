@@ -22,7 +22,7 @@ async fn start_up_migrates_before_anything_uses_it(downgrade: fn(&std::path::Pat
     let schema = nbm_store::STORE_SCHEMA;
     assert_eq!(r["state"], "ready", "{h}");
     assert_eq!(r["store_schema"], schema, "{h}");
-    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
     let v: i64 = raw
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();

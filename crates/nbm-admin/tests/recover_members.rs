@@ -13,12 +13,12 @@ const U: &str = "01jf1000000000000000000001";
 const V: &str = "01jf1000000000000000000002";
 
 fn sql(env: &Env, id: &str, sql: &str) {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
 fn rows(env: &Env, id: &str, q: &str) -> Vec<Vec<Value>> {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     let mut s = c.prepare(q).unwrap();
     let n = s.column_count();
     s.query_map([], |r| {

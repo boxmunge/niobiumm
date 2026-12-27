@@ -351,7 +351,7 @@ async fn audit_tail_forged_refused() {
     let id = shop(&l).await;
     let snap = snapshot(&l, "shop").await;
     let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
-        nbm_testkit::raw_store(e.store_path(&id))
+        rusqlite::Connection::open(e.store_path(&id))
             .unwrap()
             .execute_batch(
                 "UPDATE audit SET details = '{\"forged\":true}' \
@@ -383,7 +383,7 @@ async fn too_new_states_refuse_finalise() {
     let snap = snapshot(&l, "shop").await;
     let args = json!({"realm": "shop", "accept_journal_gap": true});
     let r = restore(&l.env, &id, &snap, Signer::Plain, |e| {
-        nbm_testkit::raw_store(e.store_path(&id))
+        rusqlite::Connection::open(e.store_path(&id))
             .unwrap()
             .pragma_update(None, "user_version", 99)
             .unwrap();

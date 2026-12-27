@@ -34,7 +34,7 @@ impl Live {
     }
 
     fn sql(&self, realm_id: &str, sql: &str) {
-        let c = nbm_testkit::raw_store(self.env.store_path(realm_id)).unwrap();
+        let c = rusqlite::Connection::open(self.env.store_path(realm_id)).unwrap();
         c.execute_batch(sql).unwrap();
     }
 
@@ -196,7 +196,7 @@ async fn audit_export_verifies_front_rows() {
     let l = live().await;
     let (id, n) = l.busy_shop().await;
     {
-        let mut c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
+        let mut c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
         let tx = c.transaction().unwrap();
         for k in 0..3 {
             let e = AuditEntry {

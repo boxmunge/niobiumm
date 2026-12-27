@@ -44,7 +44,7 @@ async fn tombstone_retires_a_realm_set_aside_with_an_unfinished_operation() {
     let _g = SERIAL.lock().await;
     let l = live().await;
     let id = shop(&l).await;
-    nbm_testkit::raw_store(l.env.store_path(&id))
+    rusqlite::Connection::open(l.env.store_path(&id))
         .unwrap()
         .execute_batch(&member_sql(U, "Una", false, 1, 1))
         .unwrap();
@@ -130,7 +130,7 @@ async fn finalise_on_a_realm_set_aside_keeps_a_sealed_finalise_for_retry_start_u
 async fn aside_with_an_unfinished_disable() -> (common::crash::Restarted, String) {
     let l = live().await;
     let id = shop(&l).await;
-    nbm_testkit::raw_store(l.env.store_path(&id))
+    rusqlite::Connection::open(l.env.store_path(&id))
         .unwrap()
         .execute_batch(&member_sql(U, "Una", false, 1, 1))
         .unwrap();
@@ -154,7 +154,7 @@ fn intent_op(env: &Env, id: &str) -> Option<String> {
 }
 
 fn disabled(env: &Env, id: &str) -> bool {
-    nbm_testkit::raw_store(env.store_path(id))
+    rusqlite::Connection::open(env.store_path(id))
         .unwrap()
         .query_row(
             "SELECT state = 'disabled' FROM users WHERE user_id = ?1",

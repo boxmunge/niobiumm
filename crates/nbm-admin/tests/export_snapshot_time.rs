@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 /// Makes the store large enough to be copied in several steps.
 fn fatten(env: &Env, id: &str) {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     let tx = c.unchecked_transaction().unwrap();
     for n in 0..2500u32 {
         tx.execute(
@@ -80,7 +80,7 @@ fn admin_on(env: &Env, ctx: Arc<nbm_admin::Ctx>) -> Admin {
 async fn the_realms_ops_run_while_its_store_is_copied() {
     let (env, _signer) = two_realms().await;
     fatten(&env, SHOP);
-    nbm_testkit::raw_store(env.store_path(SHOP))
+    rusqlite::Connection::open(env.store_path(SHOP))
         .unwrap()
         .execute_batch(&nbm_testkit::seed::member_sql(
             USER, "Member", false, 1, NOW,

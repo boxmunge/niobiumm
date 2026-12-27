@@ -8,7 +8,7 @@ use serde_json::json;
 const USER: &str = "01jf0000000000000000000005";
 
 fn seed_session(l: &Live, realm_id: &str, created: i64, seen: i64) {
-    let c = nbm_testkit::raw_store(l.env.store_path(realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(realm_id)).unwrap();
     c.execute_batch(&format!(
         "INSERT INTO users VALUES ('{USER}', x'00112233445566778899aabbccddeeff', 'u', 'active', 0, 1, 1);
          INSERT INTO sessions (session_hash, public_sid, user_id, created_at, last_seen_at, idle_expires_at, absolute_expires_at, auth_time, amr)
@@ -18,7 +18,7 @@ fn seed_session(l: &Live, realm_id: &str, created: i64, seen: i64) {
 }
 
 fn expiries(l: &Live, realm_id: &str) -> (i64, i64) {
-    let c = nbm_testkit::raw_store(l.env.store_path(realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(realm_id)).unwrap();
     c.query_row(
         "SELECT idle_expires_at, absolute_expires_at FROM sessions",
         [],
@@ -49,7 +49,7 @@ async fn a_created_role_starts_with_no_holders() {
     let l = live().await;
     let r = l.create_shop().await;
     let realm_id = r["realm_id"].as_str().unwrap().to_owned();
-    let c = nbm_testkit::raw_store(l.env.store_path(&realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&realm_id)).unwrap();
     c.execute_batch(&format!(
         "INSERT INTO users VALUES ('{USER}', x'00112233445566778899aabbccddeeff', 'u', 'active', 0, 1, 1);
          INSERT INTO user_roles VALUES ('{USER}', 'editor'), ('{USER}', 'member');"
@@ -59,7 +59,7 @@ async fn a_created_role_starts_with_no_holders() {
     let mut spec = shop_spec();
     spec["roles"] = json!(["admin", "member", "editor"]);
     ok("realm.apply", &l.apply(args("shop", 1, spec, None)).await);
-    let c = nbm_testkit::raw_store(l.env.store_path(&realm_id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&realm_id)).unwrap();
     let held: String = c
         .query_row("SELECT group_concat(role) FROM user_roles", [], |r| {
             r.get(0)

@@ -270,7 +270,7 @@ async fn journal_head_ok_false_after_truncation() {
 #[tokio::test]
 async fn store_tamper_puts_realm_awaiting_finalise_with_warning() {
     let (env, _s, ctx, _c) = shop(NOW).await;
-    let raw = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
+    let raw = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
     raw.execute_batch("CREATE TRIGGER evil AFTER INSERT ON users BEGIN SELECT 1; END;")
         .unwrap();
     drop(raw);
@@ -351,7 +351,7 @@ async fn journaled_ops_refuse_a_truncated_journal_and_write_nothing() {
 async fn tick_purges_expired_rows_in_each_ready_realm() {
     let (env, _s, ctx, _c) = shop(NOW).await;
     {
-        let c = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
+        let c = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
         c.execute(
             "INSERT INTO deny_jti VALUES ('old', ?1), ('live', ?2)",
             [NOW - 1, NOW + 100],
@@ -362,7 +362,7 @@ async fn tick_purges_expired_rows_in_each_ready_realm() {
     assert_eq!(report.purged.len(), 1, "{report:?}");
     assert_eq!(report.purged[0].0, rid(SHOP));
     assert_eq!(report.purged[0].1.deny_jti, 1);
-    let c = nbm_testkit::raw_store(env.store_path(SHOP)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(SHOP)).unwrap();
     let left: Vec<String> = c
         .prepare("SELECT jti FROM deny_jti")
         .unwrap()

@@ -19,7 +19,7 @@ const U: &str = "01jf1000000000000000000001";
 const V: &str = "01jf1000000000000000000002";
 
 fn int(env: &Env, id: &str, sql: &str) -> i64 {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
@@ -72,7 +72,7 @@ async fn store_put_back_under_an_open_finalise_is_never_sealed() {
             ),
         ]
         .concat();
-        nbm_testkit::raw_store(l.env.store_path(&id))
+        rusqlite::Connection::open(l.env.store_path(&id))
             .unwrap()
             .execute_batch(&seed)
             .unwrap();

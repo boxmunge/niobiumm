@@ -23,12 +23,12 @@ const U: &str = "01jf1000000000000000000001";
 const V: &str = "01jf1000000000000000000002";
 
 fn sql(env: &Env, id: &str, sql: &str) {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     c.execute_batch(sql).unwrap();
 }
 
 fn int(env: &Env, id: &str, sql: &str) -> i64 {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     c.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
@@ -152,7 +152,7 @@ async fn removed_passkey_stays_removed() {
     ]
     .concat();
     let (_l, r, id) = restored_after(&seed, async |l, id| {
-        let c = nbm_testkit::raw_store(l.env.store_path(id)).unwrap();
+        let c = rusqlite::Connection::open(l.env.store_path(id)).unwrap();
         let q = format!("SELECT credential_id FROM credentials WHERE user_id = '{U}'");
         let cred: Vec<u8> = c.query_row(&q, [], |r| r.get(0)).unwrap();
         let cred = base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, cred);

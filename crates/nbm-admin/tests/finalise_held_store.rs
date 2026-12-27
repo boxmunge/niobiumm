@@ -19,7 +19,7 @@ const U: &str = "01jf1000000000000000000001";
 async fn crashed_after(disable: bool) -> (Live, Restored, String, Env) {
     let l = live().await;
     let id = shop(&l).await;
-    let c = nbm_testkit::raw_store(l.env.store_path(&id)).unwrap();
+    let c = rusqlite::Connection::open(l.env.store_path(&id)).unwrap();
     c.execute_batch(&member_sql(U, "Una", false, 1, 1)).unwrap();
     let snap = snapshot(&l, "shop").await;
     if disable {
@@ -41,7 +41,7 @@ async fn crashed_after(disable: bool) -> (Live, Restored, String, Env) {
 /// Leaves committed frames in the store's `-wal` and keeps the connection open, so they
 /// stay there while admin starts.
 fn hold_with_frames(env: &Env, id: &str, sql: &str) -> rusqlite::Connection {
-    let c = nbm_testkit::raw_store(env.store_path(id)).unwrap();
+    let c = rusqlite::Connection::open(env.store_path(id)).unwrap();
     c.execute_batch(&format!("PRAGMA wal_autocheckpoint = 0; {sql}"))
         .unwrap();
     let wal = env.store_path(id).with_extension("sqlite-wal");

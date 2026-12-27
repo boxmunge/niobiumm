@@ -47,6 +47,7 @@ pub mod restore;
 pub mod role_purge;
 mod schema;
 pub mod sessions;
+pub mod side_files;
 pub mod snapshot;
 pub mod stats;
 pub mod to_wal;

@@ -5,12 +5,13 @@ use crate::hot_journal::{ensure_placeholder, first_read, refuse_journal, require
 use crate::migrate::compiled_migrations;
 use crate::place::{check_private_parent, check_store_place};
 use crate::schema::{expected_hash, schema_hash, SCHEMA_V1, STORE_SCHEMA};
+use crate::side_files::{check_regular, keep_side_files, refuse_leftover_sidecars};
 use nbm_types::RealmId;
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,66 +83,6 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
-}
-
-/// Refuses a store that still has a `-wal`, `-shm` or `-journal` file beside it after its
-/// connection closed; `what` names the closed file in the message.
-pub(crate) fn refuse_leftover_sidecars(path: &Path, what: &str) -> Result<(), StoreError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(path, suffix);
-        if p.symlink_metadata().is_ok() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the {what} closed",
-                p.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present (`sides`: required),
-/// are regular files, and the `-wal` and `-shm` are the store directory's owner's.
-///
-/// SQLite opens a `-wal` and `-shm` with `O_CREAT`, which the kernel refuses
-/// (`fs.protected_regular=2`) in the sticky store directory for a file owned by neither the
-/// caller nor the directory's owner, and SQLite then quietly falls back to read-only. So only
-/// `admin` (the directory's owner) makes them, on its first read of a WAL-mode store; no
-/// connection ever removes them ([`keep_side_files`]); and `front` opens a store only once
-/// both are there (`sides`). A missing one is `Io` `NotFound` (checked again on the next
-/// open); one owned by anyone else is `Tampered`, naming the fix.
-pub(crate) fn check_regular(path: &Path, sides: bool) -> Result<(), StoreError> {
-    let owner = crate::hot_journal::owner_of_dir(path)?;
-    for (p, side) in [
-        (path.to_path_buf(), false),
-        (sidecar(path, "-wal"), true),
-        (sidecar(path, "-shm"), true),
-    ] {
-        let not = |what: String| Err(StoreError::Tampered(format!("{} {what}", p.display())));
-        match fs::symlink_metadata(&p) {
-            Ok(m) if !m.file_type().is_file() => return not("is not a regular file".into()),
-            Ok(m) if side && m.uid() != owner => {
-                return not(format!(
-                    "is owned by uid {}, not by the store directory's owner (uid {owner}), so SQLite can only read it; with the containers stopped, chown it to uid {owner}",
-                    m.uid()
-                ));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && side && !sides => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && side => {
-                let why = "admin has not opened the store since it was put in place; checked again on the next open";
-                return Err(StoreError::io(&p, std::io::Error::new(e.kind(), why)));
-            }
-            Err(e) => return Err(StoreError::io(&p, e)),
-        }
-    }
-    Ok(())
-}
-
-/// Closing `conn` never checkpoints, so it never removes the store's `-wal` and `-shm`
-/// ([`check_regular`]). Set on every connection to a store in place right after it opens,
-/// before anything can fail; a copy that must end as one file keeps SQLite's default.
-pub(crate) fn keep_side_files(conn: &Connection) -> rusqlite::Result<bool> {
-    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
 }
 
 /// Maps "this is not a usable database" to `Tampered`; other SQLite errors pass through.
@@ -242,12 +183,7 @@ pub fn create_store(
     data_generation: [u8; 32],
 ) -> Result<(), StoreError> {
     check_private_parent(path)?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(STORE_MODE)
-        .open(path)
-        .map_err(|e| StoreError::io(path, e))?;
+    new_file(path)?;
     let built = build(path, realm_id, data_generation, STORE_SCHEMA);
     if built.is_err() {
         for p in [
@@ -273,13 +209,19 @@ pub fn create_store_at(
     data_generation: [u8; 32],
     version: u32,
 ) -> Result<(), StoreError> {
+    new_file(path)?;
+    build(path, realm_id, data_generation, version)
+}
+
+/// Creates the empty file a store is built in; an existing file is refused, never touched.
+fn new_file(path: &Path) -> Result<(), StoreError> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(STORE_MODE)
         .open(path)
-        .map_err(|e| StoreError::io(path, e))?;
-    build(path, realm_id, data_generation, version)
+        .map(drop)
+        .map_err(|e| StoreError::io(path, e))
 }
 
 /// A fresh store runs the v1 schema and then every migration up to `version` in its one
@@ -324,7 +266,12 @@ fn build(
     .map_err(err)?;
     tx.pragma_update(None, "user_version", version)
         .map_err(err)?;
-    tx.commit().map_err(err)
+    tx.commit().map_err(err)?;
+    // The file must stand alone: every frame moved (checked), then a close that is checked
+    // too, which removes the empty `-wal` and the `-shm`.
+    crate::wal_guard::checkpoint(&conn)?;
+    conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
+    refuse_leftover_sidecars(path, "new store")
 }
 
 /// SQLITE_CANTOPEN_SYMLINK: a path component is a symbolic link (NOFOLLOW).
@@ -397,10 +344,9 @@ thread_local! {
 /// (reported as `SymlinkedPath`). Callers canonicalise `--root` once at start-up;
 /// `open_store` deliberately does not canonicalise.
 ///
-/// No connection checkpoints on close ([`keep_side_files`]): an open that fails, however it
-/// ends, leaves the `-wal` as it is, so an admin caller can read what its frames hold before
-/// it decides to checkpoint them. A [`Store`] that opened folds its frames when dropped, best
-/// effort (see its `Drop`).
+/// No connection checkpoints on close (`side_files`): however the open ends, closing leaves
+/// the `-wal` as it is, so an admin caller can read what its frames hold before it decides
+/// to checkpoint them.
 ///
 /// # Errors
 /// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
@@ -639,20 +585,6 @@ fn late() -> StoreError {
         "the request ran out of time waiting for the realm's store; nothing was written",
         "Retry the request.",
     ))
-}
-
-impl Drop for Store {
-    /// What SQLite's own close did, short of removing the side files: fold every frame into
-    /// the main file and empty the `-wal`, so a stopped store's main file stands alone as it
-    /// used to. Best effort and never waits (a reader keeps it from finishing, as it kept
-    /// SQLite's); nothing relies on it, and wherever the main file must stand alone admin
-    /// checkpoints explicitly and checks the result.
-    fn drop(&mut self) {
-        let _ = self.conn.busy_handler(None::<fn(i32) -> bool>);
-        let _ = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
-    }
 }
 
 impl std::fmt::Debug for Store {

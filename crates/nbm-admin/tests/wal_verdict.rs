@@ -58,15 +58,11 @@ async fn routine_ops_on_a_ready_realm_do_not_read_the_main_file_again() {
 #[tokio::test]
 async fn a_store_file_swapped_in_after_the_check_is_read_and_refused() {
     let (env, _s) = two_realms().await;
-    let front = front_with_frames(&env, SHOP);
+    let _front = front_with_frames(&env, SHOP);
     let admin = env.start_admin(LONG).await;
     let path = env.store_path(SHOP);
     assert_eq!(status_of(&admin, "shop").await["state"], "ready");
     let checked = main_file_reads(&path);
-    // Admin's closes fold front's frames while front is idle: front writes again.
-    front
-        .execute_batch("INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
-        .unwrap();
     // Another store of the realm (another generation) is renamed over the live one, with
     // the live store's `-wal` left beside it.
     let other = env.lib("other.sqlite");
@@ -275,16 +271,10 @@ async fn a_checkpoint_cut_short_after_a_migration_is_finished_and_the_realm_is_r
         .await;
     let path = env.store_path(SHOP);
     nbm_testkit::seed::downgrade_to_v3(&path);
-    // A reader from before the migration keeps the store's fold on drop from moving any
-    // frame: the migration's frames stay in the -wal, as a crash leaves them.
+    // Closing this connection leaves the migration's frames in the -wal, as a crash does.
     let mut store = nbm_store::open_store(&path, &rid(SHOP), nbm_store::OpenMode::Admin).unwrap();
-    let reader = nbm_testkit::raw_store(&path).unwrap();
-    reader
-        .execute_batch("BEGIN; SELECT count(rowid) FROM meta;")
-        .unwrap();
     nbm_store::migrate(&mut store).unwrap();
     drop(store);
-    drop(reader);
     nbm_testkit::wal::cut_checkpoint_after(&path, 1);
     let admin = env.start_admin(LONG).await;
     let h = ok("health", &admin.call("health", json!({})).await);

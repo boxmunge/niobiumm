@@ -267,7 +267,11 @@ fn finish_cut_checkpoint(
                 "admin: {}: a checkpoint cut short was finished; the store is checked again",
                 store.display()
             );
-            nbm_store::wal_guard::refuse_foreign_wal(store, id, gen)
+            // The main file itself, whatever the `-wal` still holds.
+            match nbm_store::wal_guard::main_file_generation(store, id)? {
+                g if Some(g) == gen => Ok(()),
+                _ => Err(first),
+            }
         }
         Ok(false) => Err(first),
         Err(e @ StoreError::Tampered(_)) => Err(e),
@@ -296,9 +300,8 @@ pub(crate) fn open_checked(paths: &Paths, id: &RealmId) -> Result<Store, StoreEr
 /// store's generation, and check 2 refused any `-wal` with frames, so frames beside that main
 /// file come from the finalise's own steps. The row is read without the schema check, since a
 /// checkpoint cut short can leave the main file failing it alone; the open then checks the
-/// store with its frames. An open that fails its checks leaves the `-wal` as it is; a store
-/// that opened folds those frames (the finalise's own) when dropped, best effort, as any
-/// later open's close would. `None` for any other main file, whose `-wal` stays untouched.
+/// store with its frames. Closing the store, or an open that fails its checks, leaves the
+/// `-wal` as it is. `None` for any other main file, whose `-wal` stays untouched.
 ///
 /// # Errors
 /// `Io` when the main file's `meta` row can't be read for now; then as `open_store` in Admin

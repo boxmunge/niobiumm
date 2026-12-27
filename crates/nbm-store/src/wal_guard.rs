@@ -185,6 +185,10 @@ pub fn refuse_foreign_wal(
         Ok(m) if m.file_type().is_file() && m.len() == 0 => return Ok(()),
         Ok(_) => {}
     }
+    // No main file: nothing to keep the frames from; the open reports the store missing.
+    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
     match main_file_generation(path, realm_id) {
         Ok(g) if Some(g) == witness_gen => Ok(()),
         Ok(_) => Err(StoreError::Tampered(format!(
@@ -199,24 +203,31 @@ pub fn refuse_foreign_wal(
     }
 }
 
-fn checkpoint(conn: &Connection) -> Result<(), StoreError> {
+/// Runs `PRAGMA wal_checkpoint(<mode>)`; the inner `Err` says how far a checkpoint that
+/// didn't move every frame got.
+pub(crate) fn run_checkpoint(
+    conn: &Connection,
+    mode: &str,
+) -> Result<Result<(), String>, StoreError> {
     let (busy, log, done): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+        .query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .map_err(|e| StoreError::sqlite(conn, e))?;
-    if busy != 0 || log != done {
-        return Err(StoreError::sqlite(
-            conn,
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                Some(format!(
-                    "the checkpoint moved {done} of {log} frames; a reader held the rest"
-                )),
-            ),
-        ));
-    }
-    Ok(())
+    let moved = format!("the checkpoint moved {done} of {log} frames");
+    Ok(if busy != 0 || log != done {
+        Err(moved)
+    } else {
+        Ok(())
+    })
+}
+
+pub(crate) fn checkpoint(conn: &Connection) -> Result<(), StoreError> {
+    run_checkpoint(conn, "TRUNCATE")?.map_err(|moved| {
+        let busy = rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY);
+        let why = format!("{moved}; a reader held the rest");
+        StoreError::sqlite(conn, rusqlite::Error::SqliteFailure(busy, Some(why)))
+    })
 }
 
 impl Store {

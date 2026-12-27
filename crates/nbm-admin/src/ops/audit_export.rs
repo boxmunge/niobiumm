@@ -129,7 +129,9 @@ pub async fn audit_export(ctx: &Ctx, args: &Value) -> Result<Value, NbmError> {
         RealmState::StoreTooNew
         | RealmState::StoreNotMigrated
         | RealmState::JournalTooNew
-        | RealmState::Starting => return Err(refuse_state(found.state)),
+        | RealmState::Starting => {
+            return Err(refuse_state(found.state, found.unsettled.as_deref()))
+        }
         RealmState::Ready | RealmState::AwaitingFinalise => {}
     }
     if found.tampered {

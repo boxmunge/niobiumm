@@ -107,19 +107,9 @@ pub fn finish_cut_checkpoint(
         return Ok(false);
     }
     let store = open_store(path, realm_id, OpenMode::Admin)?;
-    let conn = store.conn();
-    let (busy, log, done): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| StoreError::sqlite(conn, e))?;
-    if busy != 0 || log != done {
-        return Err(StoreError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::other(format!(
-                "the checkpoint moved {done} of {log} frames; it is tried again on the next check"
-            )),
-        });
+    if let Err(moved) = crate::wal_guard::run_checkpoint(store.conn(), "PASSIVE")? {
+        let why = format!("{moved}; it is tried again on the next check");
+        return Err(StoreError::io(path, std::io::Error::other(why)));
     }
     Ok(true)
 }

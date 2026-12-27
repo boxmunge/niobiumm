@@ -62,6 +62,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 
+/// A fault in front's own code, answered as one: the fix is to report it.
+pub(crate) fn bug(message: impl Into<String>) -> NbmError {
+    NbmError::internal(message, "report this as a bug")
+}
+
 /// The port `front` listens on (contract §2.2).
 pub const PORT: u16 = 7441;
 
@@ -114,10 +119,6 @@ pub fn clock_from_env() -> Result<Arc<dyn Clock + Send + Sync>, NbmError> {
     Ok(Arc::new(SystemClock))
 }
 
-fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::internal(message, fix)
-}
-
 /// Front, started: connected to the signer and bound, not yet serving.
 struct Started {
     state: AppState,
@@ -135,13 +136,13 @@ async fn start(cfg: &FrontConfig, logger: Logger) -> Result<Started, NbmError> {
     SignerClient::connect_with_timeouts(&signer.sock, signer.uid, cfg.signer_window, health::CALL)
         .await?;
     let listener = TcpListener::bind(cfg.addr).await.map_err(|e| {
-        internal(
+        NbmError::internal(
             format!("cannot listen on {}: {e}", cfg.addr),
             "check that the port is free",
         )
     })?;
     let local = listener.local_addr().map_err(|e| {
-        internal(
+        NbmError::internal(
             format!("cannot read the listening address: {e}"),
             "report this as a bug",
         )

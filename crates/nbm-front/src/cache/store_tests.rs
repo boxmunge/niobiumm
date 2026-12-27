@@ -441,10 +441,19 @@ fn a_store_admin_has_not_opened_waits_and_serves_once_admin_has_without_a_restar
     };
     assert_eq!(err.code, nbm_types::ErrorCode::Internal);
     assert!(
-        err.message.contains("admin has not opened"),
+        err.message.contains("waiting for admin to open the store"),
         "{}",
         err.message
     );
+    let warned = e.cap.lines().into_iter().any(|l| {
+        l["event"] == "store_waiting"
+            && l["level"] == "warn"
+            && l["msg"]
+                .as_str()
+                .unwrap()
+                .contains("check that admin is running")
+    });
+    assert!(warned, "{:?}", e.cap.lines());
     // Front made neither file, so admin can still open both for writing.
     assert!(!side("-wal").exists() && !side("-shm").exists());
     drop(nbm_store::open_store(&path, &e.id, nbm_store::OpenMode::Admin).unwrap());

@@ -302,7 +302,7 @@ impl ReadGuard {
             | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let counted = crate::open_conns::Held::new(path)?;
         let conn = Connection::open_with_flags(path, flags).map_err(sq(path))?;
-        crate::open::keep_side_files(&conn).map_err(sq(path))?;
+        crate::side_files::keep_side_files(&conn).map_err(sq(path))?;
         conn.busy_timeout(BUSY).map_err(sq(path))?;
         conn.execute_batch("BEGIN").map_err(sq(path))?;
         match first_byte_read(&conn) {

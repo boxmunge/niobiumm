@@ -139,12 +139,37 @@ fn passkey_enrolment_through_read_only_front() {
         Some(1),
         "the enrolled member is not listed: {members}"
     );
-    // Front still holds the store open from the finish; admin writes it again.
+    // Front still holds the store open from the finish; admin writes it again: an invite, a
+    // member change, the flush of what the finish staged, and a snapshot.
     admin(
         &s,
         "invite.create",
         json!({"realm": SLUG, "roles": ["member"], "name_hint": "Bob"}),
     );
+    let user = members["members"][0]["user_id"].clone();
+    admin(
+        &s,
+        "member.disable",
+        json!({"realm": SLUG, "user_id": user}),
+    );
+    let flushed = (0..30).any(|_| {
+        let h = admin(&s, "health", json!({}));
+        let pending = h["realms"]
+            .as_array()
+            .and_then(|r| r.iter().find(|r| r["realm"] == SLUG))
+            .map(|r| r["journal_pending"].clone());
+        if pending == Some(json!(0)) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        false
+    });
+    assert!(
+        flushed,
+        "the staged events were not flushed:\n{}",
+        s.logs("admin")
+    );
+    admin(&s, "export.snapshot", json!({"realm": SLUG}));
     let realms = s.root().join("var/lib/niobiumm/data/realms");
     let mut stat = std::process::Command::new("sudo");
     stat.args([

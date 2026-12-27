@@ -303,6 +303,8 @@ impl Env {
             lines_from_effects: None,
         };
         commit(&mut c, &mut store, Some(op)).unwrap();
+        // As admin leaves a store it stopped with cleanly: the main file alone holds it.
+        store.checkpoint_truncate().unwrap();
         nbm_journal::write_gen(&self.lib("witness"), &realm_id, GEN).unwrap();
     }
 

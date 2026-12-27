@@ -59,10 +59,10 @@ fn no_close_removes_the_side_files_and_committed_frames_survive() {
     let wal = side(&path, "-wal");
     let ino = |p: &Path| std::os::unix::fs::MetadataExt::ino(&p.symlink_metadata().unwrap());
     let (wal_ino, shm_ino) = (ino(&wal), ino(&side(&path, "-shm")));
-    // Admin closes last: the frame is folded and the -wal emptied, never unlinked.
+    // Admin closes last: no checkpoint, no unlink; the frame stays in the -wal.
     drop(a);
     assert_eq!(sides_exist(&path), [true, true]);
-    assert_eq!(wal.metadata().unwrap().len(), 0);
+    assert!(wal.metadata().unwrap().len() > 0);
     // Front writes and closes last: the same files are still there.
     let mut f = open_store(&path, &realm(), OpenMode::Front).unwrap();
     f.write_tx(|tx| outbox::stage(tx, br#"{"event":"f"}"#))
@@ -120,13 +120,23 @@ fn an_explicit_truncate_leaves_the_main_file_standing_alone() {
         Ok(nbm_store::within(budget, || a.checkpoint_truncate()))
     });
     assert!(reading.unwrap().is_err());
-    // Dropping admin's store while that reader is there returns at once and keeps the frames.
-    let took = f.read_tx(|tx| {
-        outbox::read(tx, 10)?;
-        let t = std::time::Instant::now();
-        drop(a);
-        Ok(t.elapsed())
-    });
-    assert!(took.unwrap() < std::time::Duration::from_secs(1));
+    drop(a);
     assert!(side(&path, "-wal").metadata().unwrap().len() > 0);
+}
+
+#[test]
+fn a_side_file_with_another_name_is_refused_by_both_roles() {
+    let (_d, path) = fresh();
+    drop(admin(&path));
+    let other = path.with_file_name("elsewhere");
+    std::fs::hard_link(side(&path, "-shm"), &other).unwrap();
+    for mode in [OpenMode::Admin, OpenMode::Front] {
+        let r = open_store(&path, &realm(), mode);
+        assert!(
+            matches!(&r, Err(StoreError::Tampered(m)) if m.contains("(2 names)")),
+            "{r:?}"
+        );
+    }
+    std::fs::remove_file(&other).unwrap();
+    drop(open_store(&path, &realm(), OpenMode::Front).unwrap());
 }

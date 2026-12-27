@@ -87,6 +87,8 @@ jobs:
             SOURCE_DATE_EPOCH=${{ steps.version.outputs.epoch }}
           cache-from: type=gha,scope=image-${{ matrix.docker }}-seccomp
           cache-to: type=gha,scope=image-${{ matrix.docker }}-seccomp,mode=max
+      # enrol.rs asserts 2 (what boxmunge sets): admin must write a store front has opened.
+      - run: sudo -n sysctl -w fs.protected_regular=2
       - run: sh scripts/seccomp/measure.sh ${{ matrix.arch }} niobiumm:seccomp "$RUNNER_TEMP/measure"
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

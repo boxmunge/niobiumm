@@ -109,7 +109,7 @@ pub(crate) fn ready(
     let found = inspect(paths, id, false, now);
     match (found.state, found.config.clone()) {
         (RealmState::Ready, Some(cfg)) => Ok((cfg, found)),
-        (state, _) => Err(refuse_state(state)),
+        (state, _) => Err(refuse_state(state, found.unsettled.as_deref())),
     }
 }
 

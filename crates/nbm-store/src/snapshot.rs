@@ -2,7 +2,8 @@
 use crate::admin_conn::{call_over, configure_admin_conn};
 use crate::error::StoreError;
 use crate::meta::{self, Head};
-use crate::open::{refuse_leftover_sidecars, sidecar, verify, Store};
+use crate::open::{sidecar, verify, Store};
+use crate::side_files::refuse_leftover_sidecars;
 use crate::wal_guard::open_main_file;
 use nbm_types::{ErrorCode, NbmError};
 use rusqlite::backup::{Backup, StepResult};

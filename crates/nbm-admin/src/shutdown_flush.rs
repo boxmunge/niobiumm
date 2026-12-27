@@ -51,9 +51,11 @@ pub async fn shutdown_flush(
         let why = if budget.is_zero() {
             format!("not reached within {total:?}")
         } else {
+            let realm_started = Instant::now();
             match tokio::time::timeout(budget, flush_realm(ctx, id)).await {
                 Ok(Ok(done)) => {
                     log_flush(id, Ok(done));
+                    fold(ctx, id, budget.saturating_sub(realm_started.elapsed())).await;
                     continue;
                 }
                 Ok(Err(e)) => e.message,
@@ -64,4 +66,27 @@ pub async fn shutdown_flush(
         missed.push((id, why));
     }
     missed
+}
+
+/// Moves every frame of a flushed realm into its main file and empties its `-wal`, now that
+/// front has stopped, so the stopped store's main file stands alone. No connection folds on
+/// close (`nbm_store::side_files`). Checked: a fold that doesn't finish in `budget` is
+/// logged, and the frames stay in the `-wal`, where the next start reads them.
+async fn fold(ctx: &Ctx, id: RealmId, budget: Duration) {
+    let paths = ctx.paths.clone();
+    let run = move || {
+        nbm_store::within(budget, || {
+            crate::wal_verdict::open_checked(&paths, &id)?.checkpoint_truncate()
+        })
+    };
+    let folded = tokio::time::timeout(budget, async {
+        let _realm = ctx.locks.lock(&id).await;
+        ctx.pool.run(run).await.map_err(|e| e.to_string())
+    });
+    if let Err(why) = folded
+        .await
+        .unwrap_or_else(|_| Err(format!("not done within {budget:?}")))
+    {
+        eprintln!("admin: the store of {id} keeps its last changes in its -wal, which the next start reads: {why}");
+    }
 }

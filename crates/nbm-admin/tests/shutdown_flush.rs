@@ -119,3 +119,58 @@ async fn shutdown_flush_leaves_a_running_finalise_alone() {
     let missed = shutdown_flush(&ctx, Duration::from_millis(300), LONG).await;
     assert!(missed.is_empty(), "{missed:?}");
 }
+
+fn wal_len(env: &Env, id: &str) -> u64 {
+    std::fs::metadata(env.lib(&format!("data/realms/{id}.sqlite-wal")))
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn the_final_flush_leaves_the_store_standing_alone_and_fronts_later_frames_are_served() {
+    let (env, _s) = two_realms().await;
+    stage_user_created(&env, BLOG);
+    assert!(wal_len(&env, BLOG) > 0);
+    let ctx = ctx_for(&env, Moving::at(NOW)).await;
+    let missed = shutdown_flush(&ctx, LONG, LONG).await;
+    assert!(missed.is_empty(), "{missed:?}");
+    drop(ctx);
+    // Folded and emptied, never removed.
+    assert_eq!(wal_len(&env, BLOG), 0);
+    // Front writes after admin's last fold: committed frames stay in the -wal.
+    stage_user_created(&env, BLOG);
+    assert!(wal_len(&env, BLOG) > 0);
+    let admin = env.start_admin(LONG).await;
+    let s = common::views::status_of(&admin, "blog").await;
+    assert_eq!(s["state"], "ready", "{s}");
+    assert_eq!(pending(&env, BLOG), 0);
+    let created = events(&env, BLOG)
+        .iter()
+        .filter(|e| *e == "user.created")
+        .count();
+    assert_eq!(created, 2);
+}
+
+#[tokio::test]
+async fn committed_frames_left_by_a_killed_admin_are_served_by_the_next_start() {
+    let (env, _s) = two_realms().await;
+    let (admin, rt) = env.start_killable_admin().await;
+    let before = common::views::status_of(&admin, "shop").await["users"]["invited"]
+        .as_i64()
+        .unwrap();
+    let v = admin
+        .call("invite.create", serde_json::json!({"realm": "shop"}))
+        .await;
+    common::views::ok("invite.create", &v);
+    // Ended as a kill: no final flush, no fold.
+    drop(admin);
+    common::run_dir::kill(rt).await;
+    assert!(
+        wal_len(&env, SHOP) > 0,
+        "the invite's frames are in the -wal"
+    );
+    let admin = env.start_admin(LONG).await;
+    let s = common::views::status_of(&admin, "shop").await;
+    assert_eq!(s["state"], "ready", "{s}");
+    assert_eq!(s["users"]["invited"].as_i64().unwrap(), before + 1, "{s}");
+}

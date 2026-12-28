@@ -289,7 +289,12 @@ fn contract_version_notes() {
         assert!(s210.contains(part), "Changes in 2.10 names {part}");
     }
     let s211 = section("Changes in 2.11");
-    for part in ["116 waiting", "88 waiting", "trusted-proxy setting", "briefly busy"] {
+    for part in [
+        "116 waiting",
+        "88 waiting",
+        "trusted-proxy setting",
+        "briefly busy",
+    ] {
         assert!(s211.contains(part), "Changes in 2.11 names {part}");
     }
     assert!(text.contains("Contract 2.1: an additive erratum to contract 2"));

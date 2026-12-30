@@ -167,6 +167,9 @@ impl From<nbm_store::StoreError> for Fail {
     }
 }
 
+/// Whether the witness directory could not be listed the last time it was tried.
+static UNLISTABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is
 /// logged and left alone: only root can put files in the witness directory. When the
 /// directory can't be listed, each realm of `known` is looked for by name instead (search
@@ -191,13 +194,21 @@ pub(crate) fn open_intents(witness_dir: &Path, known: &[RealmId]) -> Vec<RealmId
         Ok(ids)
     });
     let mut ids = match listed {
-        Ok(ids) => ids,
+        Ok(ids) => {
+            if UNLISTABLE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("admin: {} can be listed again", witness_dir.display());
+            }
+            ids
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            eprintln!(
-                "admin: {} can't be listed ({e}), so each realm's intent record is looked for by name; give admin read permission on it",
-                witness_dir.display()
-            );
+            // Logged when it starts failing, not on every call while it does.
+            if !UNLISTABLE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "admin: {} can't be listed ({e}), so each realm's intent record is looked for by name; give admin read permission on it",
+                    witness_dir.display()
+                );
+            }
             known
                 .iter()
                 .filter(|id| {

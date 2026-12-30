@@ -73,8 +73,11 @@ pub enum Intent {
     None,
     /// An operation is open; its op name.
     Open(String),
-    /// Whether one is open is unknown: why the record can't be read.
-    Unreadable(String),
+    /// Whether one is open is unknown: why the record can't be read, and what fixes it.
+    Unreadable {
+        why: String,
+        fix: &'static str,
+    },
 }
 
 impl Intent {
@@ -91,7 +94,10 @@ pub fn intent(witness_dir: &std::path::Path, id: &RealmId) -> Intent {
     match nbm_store::witness::intent_op(witness_dir, id) {
         Ok(None) => Intent::None,
         Ok(Some(op)) => Intent::Open(op),
-        Err(e) => Intent::Unreadable(e.to_string()),
+        Err(e) => Intent::Unreadable {
+            why: e.to_string(),
+            fix: nbm_store::witness::unreadable_fix(&e),
+        },
     }
 }
 
@@ -342,11 +348,13 @@ impl Inspection {
 
 fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i64) -> Inspection {
     let mut out = Inspection::unread(RealmState::Ready);
+    // First: whatever else can't be read, health never reports "no intent" without looking.
+    let witness_dir = paths.witness_dir();
+    out.intent = intent(&witness_dir, id);
     if instance_too_new {
         out.state = RealmState::JournalTooNew;
         return out;
     }
-    let witness_dir = paths.witness_dir();
     let witness = read_head(&witness_dir, id);
     let w = witness.as_ref().ok().copied().flatten();
     let read = JournalFile::summarise_against(&paths.realm_journal(id), w);
@@ -357,7 +365,6 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
     out.journal_head_ok = witnessed(w, &read);
     out.journal = read.ok().map(|(s, _)| s);
     out.journal_bytes = crate::quota::journal_bytes(paths, id).ok();
-    out.intent = intent(&witness_dir, id);
     out.config = read_config(&paths.config(id), id).ok();
     if let Some(cfg) = &out.config {
         out.missing_assets = cfg

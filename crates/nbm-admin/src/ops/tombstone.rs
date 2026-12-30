@@ -63,20 +63,28 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         write_open_intent(p, &id, intent)
     };
     let w = write.clone();
+    // A realm with no configuration file is not served (an earlier run cut it off): its
+    // intent starts at `cut_off`, so a stop or refusal now leaves it offline and waiting,
+    // never undone into a realm with nothing to serve.
     let intent = ctx
         .pool
-        .run(move || -> Result<(), NbmError> {
+        .run(move || -> Result<bool, NbmError> {
             no_open_intent(&p, &id, &id.to_string())?;
-            w(&p, "intent")
+            let off = p.config(&id).symlink_metadata().is_err();
+            w(&p, if off { "cut_off" } else { "intent" })?;
+            Ok(off)
         })
         .await;
-    if let Err(e) = intent {
-        let p = paths.clone();
-        ctx.pool
-            .run(move || super::retiring::put_back(&p, &id))
-            .await;
-        return Err(e);
-    }
+    let off = match intent {
+        Ok(off) => off,
+        Err(e) => {
+            let p = paths.clone();
+            ctx.pool
+                .run(move || super::retiring::put_back(&p, &id))
+                .await;
+            return Err(e);
+        }
+    };
     fault_point!("tombstone.intent");
     // Unsettled: the append would be refused without writing, so nothing has changed yet.
     let p = paths.clone();
@@ -85,10 +93,15 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             "The instance journal could not sync its last line, so no realm is tombstoned until a start syncs it.",
             "Check the journal volume, then restart admin.",
         ))
+    } else if off {
+        Ok(())
     } else {
         ctx.pool.run(move || write(&p, "cut_off")).await
     };
     if let Err(e) = cut {
+        if off {
+            return Err(park_offline(ctx, id, e));
+        }
         let p = paths.clone();
         ctx.pool
             .run(move || {
@@ -130,14 +143,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                 "Check the journal volume, then restart admin: start-up finishes the tombstone if its line is on disk; if not, the realm stays offline until realm.tombstone runs again.",
             ));
         }
-        Err(e) => {
-            ctx.parked.park(id, offline());
-            return Err(NbmError {
-                message: format!("{} {}", e.message, offline().message),
-                fix: offline().fix,
-                ..e
-            });
-        }
+        Err(e) => return Err(park_offline(ctx, id, e)),
     };
     fault_point!("tombstone.commit");
     ctx.parked.unpark(&id);
@@ -173,6 +179,16 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
     crate::registry::rebuild_logged(&paths, &realms, &ctx.starting.aside());
     Ok(json!({"realm_id": id, "tombstoned_at": rfc3339(now)?,
         "instance_journal_head": head_to_value(instance_head)}))
+}
+
+/// Parks the realm's tombstone, cut off but not recorded, and says so in `e`.
+fn park_offline(ctx: &Ctx, id: RealmId, e: NbmError) -> NbmError {
+    ctx.parked.park(id, offline());
+    NbmError {
+        message: format!("{} {}", e.message, offline().message),
+        fix: offline().fix,
+        ..e
+    }
 }
 
 /// Why a realm whose tombstone was cut short between [`cut_off`] and its commit point waits:

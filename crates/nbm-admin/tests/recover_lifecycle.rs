@@ -232,11 +232,24 @@ async fn tombstone_cut_short_after_cut_off_stays_offline_until_run_again() {
     );
     let r = b.admin.call("realm.apply", shop_args()).await;
     assert_eq!(refused(&r).0, "conflict");
+    // Run again and cut short before its own cut-off: the realm stays offline and waiting,
+    // never undone into a realm with no configuration and no record.
+    let copy = Env::new();
+    let fired = arm("tombstone.intent", &b.env, &copy);
+    let _ = b.admin.call("realm.tombstone", tombstone_args()).await;
+    disarm();
+    assert!(fired.load(Ordering::SeqCst));
+    let c = restart(copy).await;
+    assert_eq!(
+        c.admin.recovery,
+        vec![(id.clone(), "realm.tombstone".into(), "unresolved".into())]
+    );
+    assert_eq!(view(&c.env, &id)["intent"], json!(true));
     ok(
         "realm.tombstone",
-        &b.admin.call("realm.tombstone", tombstone_args()).await,
+        &c.admin.call("realm.tombstone", tombstone_args()).await,
     );
-    assert_tombstoned(&b, &id).await;
+    assert_tombstoned(&c, &id).await;
 }
 
 #[tokio::test]

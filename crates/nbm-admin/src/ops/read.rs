@@ -64,8 +64,10 @@ pub async fn report_realm(
     let left = end.saturating_duration_since(Instant::now());
     match tokio::time::timeout(left, read).await {
         Ok(Some(found)) => found,
+        // The store was not read in time, but the intent record (one small file) still is.
         _ => Inspection {
             late: true,
+            intent: crate::state::intent(&ctx.paths.witness_dir(), &id),
             ..Inspection::unread(RealmState::Starting)
         },
     }

@@ -30,13 +30,23 @@ fn rename(paths: &Paths, from: &Path, to: &Path) -> Result<(), NbmError> {
 }
 
 /// Moves the realm's open intent record aside, if it has one, naming its op in the log.
-pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
-    let op = match nbm_journal::read_intent(&paths.witness_dir(), id) {
-        Ok(None) => return Ok(()),
-        Ok(Some(rec)) => rec.op,
-        Err(e) => format!("operation whose record can't be read ({e})"),
+/// Returns whether the record is an earlier tombstone's that already cut the realm off (step
+/// `cut_off`): that one stays in place, so the realm is never offline without a record, and
+/// the new run writes over it.
+pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<bool, NbmError> {
+    let (op, step) = match nbm_journal::read_intent(&paths.witness_dir(), id) {
+        Ok(None) => return Ok(false),
+        Ok(Some(rec)) => (rec.op, rec.step),
+        Err(e) => (
+            format!("operation whose record can't be read ({e})"),
+            String::new(),
+        ),
     };
     let to = path(paths, id);
+    if op == "realm.tombstone" && step == "cut_off" {
+        eprintln!("admin: realm.tombstone of {id}: an earlier tombstone cut the realm off and is run again from there");
+        return Ok(true);
+    }
     if op == "realm.tombstone" {
         // An earlier tombstone of this live realm never reached its commit point: it is undone
         // as recovery would undo it, and a record it set aside stays aside for this one.
@@ -48,7 +58,7 @@ pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
             )
         })?;
         eprintln!("admin: realm.tombstone of {id}: an earlier tombstone that never committed is undone and run again");
-        return Ok(());
+        return Ok(false);
     }
     if to.symlink_metadata().is_ok() {
         return Err(fail(
@@ -61,7 +71,7 @@ pub(crate) fn move_aside(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     eprintln!(
         "admin: realm.tombstone of {id}: its unfinished {op}, which nothing retries, is set aside until the tombstone commits"
     );
-    Ok(())
+    Ok(false)
 }
 
 /// Puts a record moved aside back as the realm's intent, unless another intent is there.

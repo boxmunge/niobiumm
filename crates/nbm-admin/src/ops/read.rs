@@ -64,14 +64,27 @@ pub async fn report_realm(
     let left = end.saturating_duration_since(Instant::now());
     match tokio::time::timeout(left, read).await {
         Ok(Some(found)) => found,
-        // The store was not read in time, but the intent record (one small file) still is.
-        _ => Inspection {
-            late: true,
-            intent: crate::state::intent(&ctx.paths.witness_dir(), &id),
-            ..Inspection::unread(RealmState::Starting)
-        },
+        // The store was not read in time; the intent record still is, on the pool, within
+        // [`INTENT_GRACE`] past the report's end (shared by every late realm).
+        _ => {
+            let dir = ctx.paths.witness_dir();
+            let read = ctx.pool.run_read(move || crate::state::intent(&dir, &id));
+            let until = end.checked_add(INTENT_GRACE).unwrap_or(end);
+            let grace = until.saturating_duration_since(Instant::now());
+            Inspection {
+                late: true,
+                intent: tokio::time::timeout(grace, read)
+                    .await
+                    .unwrap_or(crate::state::Intent::Unchecked),
+                ..Inspection::unread(RealmState::Starting)
+            }
+        }
     }
 }
+
+/// How long past a report's end the late realms' intent records may still be read, all
+/// together: one stalled volume costs a report at most this.
+const INTENT_GRACE: Duration = Duration::from_millis(500);
 
 /// Why a report shows a realm as `starting`: `admin`'s start-up work runs, its store was not
 /// read within the report's time, or the store could not be read for now.

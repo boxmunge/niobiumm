@@ -127,7 +127,7 @@ fn realm_warnings(
         )),
         (None, _) if f.late => w.push(warning(
             "store_not_read_in_time",
-            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only; this says nothing about the store, and its ops are not affected.", super::read::REPORT_BUDGET.as_secs()),
+            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only; this says nothing about the store, and its ops are not affected.{}", super::read::REPORT_BUDGET.as_secs(), if f.intent == crate::state::Intent::Unchecked { " Its intent record was not read in time either, so this report does not show whether an operation is open." } else { "" }),
         )),
         (None, _) => {}
     }
@@ -136,7 +136,7 @@ fn realm_warnings(
         w.push(migration_failed(id, f));
     }
     match &f.intent {
-        crate::state::Intent::None => {}
+        crate::state::Intent::None | crate::state::Intent::Unchecked => {}
         crate::state::Intent::Open(op) => w.push(warning(
             "intent_open",
             format!("An interrupted {op} is being resumed."),
@@ -384,6 +384,24 @@ pub async fn health(ctx: &Ctx) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_late_realm_whose_record_was_not_read_says_so_and_claims_no_intent() {
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let f = Inspection {
+            late: true,
+            intent: crate::state::Intent::Unchecked,
+            ..Inspection::unread(RealmState::Starting)
+        };
+        let w = realm_warnings(&id, &f, false, 0, false);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0]["code"], "store_not_read_in_time");
+        assert!(w[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("intent record was not read in time"));
+    }
 
     #[test]
     fn a_store_near_the_export_limit_is_warned_of_from_three_quarters() {

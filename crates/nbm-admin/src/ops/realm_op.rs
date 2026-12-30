@@ -18,6 +18,9 @@ pub(crate) struct Held<'a> {
     _realm: OwnedMutexGuard<()>,
     pub id: RealmId,
     pub realms: BTreeMap<RealmId, RealmEntry>,
+    /// For `realm.tombstone` only: an earlier tombstone already cut the realm off, and its
+    /// record (step `cut_off`) stays in place for this run to write over.
+    pub cut_off: bool,
 }
 
 /// Takes the realm's lock only. An op that changes nothing shared between realms (no slug,
@@ -80,20 +83,21 @@ async fn held<'a>(
         ));
     }
     let stuck = ctx.starting.set_aside(&id).is_some() || ctx.parked.is_parked(&id);
-    if retiring && stuck {
-        super::retiring::move_aside(&ctx.paths, &id)?;
-    }
+    let cut_off = retiring && stuck && super::retiring::move_aside(&ctx.paths, &id)?;
     if let Some(why) = ctx.parked.why(&id) {
         if !retiring {
             return Err(parked_conflict(name, &why));
         }
     }
-    no_open_intent(&ctx.paths, &id, name)?;
+    if !cut_off {
+        no_open_intent(&ctx.paths, &id, name)?;
+    }
     Ok(Held {
         _config: config,
         _realm: realm,
         id,
         realms,
+        cut_off,
     })
 }
 

@@ -78,6 +78,8 @@ pub enum Intent {
         why: String,
         fix: &'static str,
     },
+    /// Not looked for: the report ran out of time before the record was read.
+    Unchecked,
 }
 
 impl Intent {

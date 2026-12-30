@@ -41,7 +41,7 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         ));
     }
     let held = hold_config_retiring(ctx, &a.realm).await?;
-    let (id, paths) = (held.id, ctx.paths.clone());
+    let (id, paths, off) = (held.id, ctx.paths.clone(), held.cut_off);
     let who = Requester::of(req);
     let now = ctx.clock.now();
     let (p, args) = (paths.clone(), req.args.clone());
@@ -63,20 +63,21 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         write_open_intent(p, &id, intent)
     };
     let w = write.clone();
-    // A realm with no configuration file is not served (an earlier run cut it off): its
-    // intent starts at `cut_off`, so a stop or refusal now leaves it offline and waiting,
-    // never undone into a realm with nothing to serve.
+    // A realm an earlier run cut off keeps that run's record (step `cut_off`), written over in
+    // place: a stop or refusal now leaves it offline and waiting, never undone into a realm
+    // with nothing to serve, and never without a record.
     let intent = ctx
         .pool
-        .run(move || -> Result<bool, NbmError> {
-            no_open_intent(&p, &id, &id.to_string())?;
-            let off = p.config(&id).symlink_metadata().is_err();
-            w(&p, if off { "cut_off" } else { "intent" })?;
-            Ok(off)
+        .run(move || -> Result<(), NbmError> {
+            if !off {
+                no_open_intent(&p, &id, &id.to_string())?;
+            }
+            w(&p, if off { "cut_off" } else { "intent" })
         })
         .await;
-    let off = match intent {
-        Ok(off) => off,
+    match intent {
+        Ok(()) => {}
+        Err(e) if off => return Err(park_offline(ctx, id, e)),
         Err(e) => {
             let p = paths.clone();
             ctx.pool

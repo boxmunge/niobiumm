@@ -641,3 +641,7 @@ async fn older_stored_display_name_signs_in_and_refreshes() {
 #[cfg(test)]
 #[path = "refresh_family_tests.rs"]
 mod family;
+
+#[cfg(test)]
+#[path = "refresh_removal_tests.rs"]
+mod removal;

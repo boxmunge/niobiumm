@@ -147,6 +147,10 @@ async fn run(
     let code = taken
         .filter(|c| code_matches(c, &client.client_id, redirect_uri, verifier))
         .ok_or_else(invalid_grant)?;
+    let ending = crate::admin_busy::ending(realm).map_err(down)?;
+    if ending.member(&code.user_id, "token grant") || ending.families_of(client.label.as_ref()) {
+        return Err(super::removal_pending());
+    }
     let amr: Vec<String> = serde_json::from_str(&code.amr).map_err(|_| {
         down(broken(
             "a stored code's amr is not a JSON list of strings".into(),
@@ -160,10 +164,16 @@ async fn run(
     let (gid, jti) = (random_ulid().map_err(down)?, random_ulid().map_err(down)?);
     let (allowed, active) = (client.allowed_roles.clone(), claims::active_roles(realm));
     let (client_id, user, session_hash) = (client.client_id, code.user_id, code.session_hash);
+    let label = client.label.clone();
     let scope = code.scope.clone();
     let granted = realm
         .store
         .write(move |tx| {
+            // Read again under the write lock: no removal can open before this commits.
+            let again = ending.reread()?;
+            if again.member(&user, "token grant") || again.families_of(label.as_ref()) {
+                return Ok(None);
+            }
             let live = sessions::live(tx, &session_hash, now, epoch)?;
             let Some((live, credential_row)) = live
                 .filter(|l| l.user_id == user)

@@ -177,6 +177,30 @@ async fn expired_or_ended_session_is_none_and_writes_nothing() {
     before.assert_unchanged_except(&StoreSnapshot::take(&front.store_path()), &[]);
 }
 
+/// While admin's removal of the member is recorded and not finished, their session is not
+/// honoured; another member's removal, or another op, leaves it alone; a record that can't
+/// be read refuses every session with `realm_not_ready`.
+#[tokio::test]
+async fn a_pending_removal_of_the_member_refuses_their_session() {
+    use crate::admin_busy::put_record;
+    let front = Front::new();
+    let realm = front.realm().await;
+    let value = sign_in(&front, &realm).await;
+    let h = with_cookie(&cookie::session_name(&realm.slug), &value);
+    let other = "01jf0000000000000000000099";
+    put_record(&realm, Some(("member.disable", json!({"user_id": other}))));
+    assert!(current(&realm, &h).await.unwrap().is_some());
+    put_record(&realm, Some(("member.enable", json!({"user_id": USER}))));
+    assert!(current(&realm, &h).await.unwrap().is_some());
+    for op in ["member.disable", "member.reinvite"] {
+        put_record(&realm, Some((op, json!({"user_id": USER}))));
+        assert!(current(&realm, &h).await.unwrap().is_none(), "{op}");
+    }
+    put_record(&realm, None);
+    let e = current(&realm, &h).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::RealmNotReady);
+}
+
 async fn me(s: SessionCtx) -> String {
     s.user_id.to_string()
 }

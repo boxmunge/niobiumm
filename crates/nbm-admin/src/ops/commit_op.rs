@@ -54,6 +54,22 @@ pub(crate) fn internal(message: String, fix: &str) -> NbmError {
     NbmError::internal(message, fix)
 }
 
+/// A configuration as an intent records it.
+fn config_value(target: Option<&RealmConfig>) -> Result<Option<Value>, NbmError> {
+    target.map(serde_json::to_value).transpose().map_err(|e| {
+        internal(
+            format!("configuration not serialisable: {e}"),
+            "Report this as a bug.",
+        )
+    })
+}
+
+/// The ops that remove access (member access, or a client's previous secret): under the
+/// space reserve's size they may still journal the rows staged ahead of their own lines,
+/// down to `crate::space::REVOKE_MARGIN_BYTES`, rather than being refused. Only socket
+/// clients reach them; they consume the staged rows and never add to them.
+const REVOKES: [&str; 3] = ["member.disable", "member.reinvite", "client.rotate"];
+
 /// `config_copy` mirrors the configuration for a person inspecting a snapshot (spec §2.2).
 /// The open sessions are brought within the configuration's session lifetime in the same
 /// transaction, so a shortened lifetime applies to sessions that already exist. Every
@@ -175,19 +191,15 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
             ))
         }
     };
-    let target_config = c
-        .target
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|e| {
-            internal(
-                format!("configuration not serialisable: {e}"),
-                "Report this as a bug.",
-            )
-        })?;
+    let target_config = config_value(c.target)?;
     let now = c.clock.now();
     let mut store = crate::wal_verdict::open_checked(c.paths, &c.realm_id)?;
-    let ahead = commuting || drain_ahead(&c, &mut store, journal)?;
+    let revokes = !commuting && REVOKES.contains(&c.op);
+    if revokes {
+        // Released first, so the rows ahead may use the reserve's room too.
+        crate::space::before_commit(c.paths);
+    }
+    let ahead = commuting || drain_ahead(&c, &mut store, journal, revokes)?;
     crate::space::before_commit(c.paths);
     // The audit record commits in the same transaction as the change. A malformed last audit row
     // forged by front makes this append fail (Tampered) and the op refuse: accepted,
@@ -251,7 +263,7 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
     }
     // Asked again before each batch ahead of the op's lines: rows staged since the drain
     // above follow the same space rule.
-    let mut go_on = || ahead && crate::space::op_drain_may_go_on(c.paths);
+    let mut go_on = || ahead && crate::space::op_drain_may_go_on(c.paths, revokes);
     if commit_while(&mut ctx, &mut store, op, &mut go_on)?.stopped {
         return Err(NbmError::conflict(
             format!(
@@ -265,20 +277,21 @@ fn run_ordered(c: Commit<'_>, journal: &mut JournalFile, commuting: bool) -> Res
 }
 
 /// Journals the rows staged ahead of the op while free space stays at or above the space
-/// reserve's size, before the reserve may be released for the op's own commit. `false` when
-/// it stopped for space with rows left, which the op's commit then won't drain past one
-/// batch. An op that wrote its open intent first can't be preceded by a plain flush; its
-/// commit refuses a backlog itself.
+/// reserve's size (an op that `revokes` access: its margin), before the reserve may be
+/// released for the op's own commit. `false` when it stopped for space with rows left, which
+/// the op's commit then won't drain past one batch. An op that wrote its open intent first
+/// can't be preceded by a plain flush; its commit refuses a backlog itself.
 fn drain_ahead(
     c: &Commit<'_>,
     store: &mut nbm_store::Store,
     journal: &mut JournalFile,
+    revokes: bool,
 ) -> Result<bool, NbmError> {
     let witness_dir = c.paths.witness_dir();
     if read_intent(&witness_dir, &c.realm_id)?.is_some() {
         return Ok(true);
     }
-    let mut room = || crate::space::op_drain_may_go_on(c.paths);
+    let mut room = || crate::space::op_drain_may_go_on(c.paths, revokes);
     if !room() {
         return Ok(false);
     }
@@ -312,16 +325,7 @@ pub(crate) fn write_open_intent(
     id: &RealmId,
     i: OpenIntent<'_>,
 ) -> Result<(), NbmError> {
-    let target_config = i
-        .target
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|e| {
-            internal(
-                format!("configuration not serialisable: {e}"),
-                "Report this as a bug.",
-            )
-        })?;
+    let target_config = config_value(i.target)?;
     let rec = IntentRecord {
         op: i.op.into(),
         args_redacted: i.args.clone(),

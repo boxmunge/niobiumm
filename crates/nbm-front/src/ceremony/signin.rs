@@ -224,6 +224,7 @@ pub(crate) struct Plan {
     webauthn: Webauthn,
     credential: PublicKeyCredential,
     fresh: Fresh,
+    ending: crate::admin_busy::Ending,
     origin: engine::Origin,
     logger: Logger,
     slug: RealmSlug,
@@ -243,12 +244,14 @@ impl Plan {
         credential: PublicKeyCredential,
     ) -> Result<(Self, String, i64), NbmError> {
         let webauthn = rp::webauthn_for(&realm.config.realm)?;
+        let ending = crate::admin_busy::ending(realm)?;
         let fresh = Fresh::gather(realm, headers).await?;
         let (cookie_value, absolute) = (fresh.cookie.clone(), fresh.absolute);
         let plan = Self {
             webauthn,
             credential,
             fresh,
+            ending,
             origin: engine::Origin::new(realm, ip, rid),
             logger: realm.logger.clone(),
             slug: realm.slug.clone(),
@@ -294,6 +297,10 @@ pub(crate) fn run(
     // for a disabled one would take measurably longer, and tell the two apart.
     if user_state != UserState::Active {
         return refuse(FailReason::UserInactive, Some(user));
+    }
+    // Read again under the write lock: no removal can open before this commits.
+    if p.ending.reread()?.member(&user, "sign-in") {
+        return refuse(FailReason::RemovalPending, Some(user));
     }
     let Some(stored) = credentials::for_user(tx, &user, cred_id)? else {
         return refuse(unknown, Some(user));

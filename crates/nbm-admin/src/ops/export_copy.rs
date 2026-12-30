@@ -190,11 +190,11 @@ pub(super) fn commit_taken(j: &Job, c: Copied, staged: &Staged) -> Result<Made, 
         finalise: false,
         lines_from_effects: None,
     };
-    let ahead = crate::space::op_drain_may_go_on(&j.paths);
+    let ahead = crate::space::op_drain_may_go_on(&j.paths, false);
     crate::space::before_commit(&j.paths);
     // `snapshot.taken` is the commit's last line.
     let taken = commit_while(&mut cc, &mut store, op, &mut || {
-        ahead && j.may_go_on() && crate::space::op_drain_may_go_on(&j.paths)
+        ahead && j.may_go_on() && crate::space::op_drain_may_go_on(&j.paths, false)
     })?;
     if taken.stopped {
         if !j.may_go_on() {

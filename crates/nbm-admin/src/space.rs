@@ -10,8 +10,10 @@
 //! commit or before recovery finishes an interrupted one: a plain flush of staged rows, or
 //! the poll, never releases it. A plain flush stops, leaving the rows staged, while free space
 //! is under [`FLUSH_STOP_BYTES`], so the room kept for ops (and a released reserve) is never
-//! spent on staged rows. Rows an op must journal ahead of its own lines stop under the
-//! reserve's size ([`op_drain_may_go_on`]); the op is then refused and they stay staged.
+//! spent on staged rows; a key change's drain stops there too, and the key change waits.
+//! Rows an op must journal ahead of its own lines stop under the reserve's size
+//! ([`op_drain_may_go_on`]); the op is then refused and they stay staged. An op that removes
+//! access releases the reserve first and drains down to [`REVOKE_MARGIN_BYTES`] instead.
 use crate::paths::Paths;
 use nbm_store::witness::{self, marker_exists, witness_space_low_path};
 use std::fs::{File, OpenOptions};
@@ -27,6 +29,10 @@ pub const RESERVE_BYTES: u64 = 64 << 20;
 
 /// Free bytes under which a plain flush of staged rows stops: twice the reserve.
 pub const FLUSH_STOP_BYTES: u64 = RESERVE_BYTES.saturating_mul(2);
+
+/// Free bytes an op that removes access leaves when it journals the rows staged ahead of
+/// it: room for its own intent and lines, so its drain never runs the filesystem full.
+pub const REVOKE_MARGIN_BYTES: u64 = RESERVE_BYTES / 4;
 
 /// Free bytes under which the reserve is written.
 pub const ARM_BELOW_BYTES: u64 = 4 << 30;
@@ -223,28 +229,33 @@ pub(crate) fn poll(paths: &Paths) {
     log(&r, LIMITS.floor);
 }
 
-/// Whether a plain flush may journal staged rows with `free` bytes left: not under the stop.
-#[must_use]
-pub fn flush_may_run(free: &io::Result<(Standing, Changed)>, limits: Limits) -> bool {
-    free.as_ref()
-        .is_ok_and(|(s, _)| s.free >= limits.flush_stop)
-}
-
-/// Before a plain flush: never touches the reserve. `false` when the flush must stop and
-/// leave its rows staged: free space under [`FLUSH_STOP_BYTES`], or not measurable.
-pub(crate) fn before_flush(paths: &Paths) -> bool {
+/// Whether at least `min` bytes are free (not when unmeasurable). Never touches the reserve.
+fn room(paths: &Paths, min: u64) -> bool {
     let r = settle(paths, free(paths), LIMITS, Settle::Flush);
     log(&r, LIMITS.floor);
-    flush_may_run(&r, LIMITS)
+    r.as_ref().is_ok_and(|(s, _)| s.free >= min)
+}
+
+/// Before a plain flush, or a key change's drain: never touches the reserve. `false` when
+/// the work must stop and leave its rows staged: free space under [`FLUSH_STOP_BYTES`], or
+/// not measurable.
+pub(crate) fn before_flush(paths: &Paths) -> bool {
+    room(paths, LIMITS.flush_stop)
 }
 
 /// Whether rows staged ahead of an op's own lines may still be journaled: free space at or
 /// above the reserve's size, so they never take the room the reserve keeps for the op itself
-/// (whether its file is still there or was released). Never touches the reserve.
-pub(crate) fn op_drain_may_go_on(paths: &Paths) -> bool {
-    let r = settle(paths, free(paths), LIMITS, Settle::Flush);
-    log(&r, LIMITS.floor);
-    r.as_ref().is_ok_and(|(s, _)| s.free >= LIMITS.reserve)
+/// (whether its file is still there or was released). An op that `revokes` access may use
+/// that room down to [`REVOKE_MARGIN_BYTES`]. Never touches the reserve.
+pub(crate) fn op_drain_may_go_on(paths: &Paths, revokes: bool) -> bool {
+    room(
+        paths,
+        if revokes {
+            REVOKE_MARGIN_BYTES
+        } else {
+            LIMITS.reserve
+        },
+    )
 }
 
 /// Before an op's journal commit, or before recovery finishes an interrupted commit (whose
@@ -339,15 +350,5 @@ mod tests {
         settle(&p, Ok(3000), SMALL, Settle::Poll).unwrap();
         let (s, _) = settle(&p, Ok(9000), SMALL, Settle::Poll).unwrap();
         assert!(s.reserve_held);
-    }
-
-    #[test]
-    fn a_plain_flush_stops_under_twice_the_reserve_and_when_space_is_unknown() {
-        let (_d, p) = root();
-        let at = |free| settle(&p, Ok(free), SMALL, Settle::Flush);
-        assert!(flush_may_run(&at(200), SMALL));
-        assert!(!flush_may_run(&at(199), SMALL));
-        let unknown = settle(&p, Err(io::Error::other("no")), SMALL, Settle::Flush);
-        assert!(!flush_may_run(&unknown, SMALL));
     }
 }

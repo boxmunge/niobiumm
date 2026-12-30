@@ -75,7 +75,7 @@ async fn signer_down_leaves_intent_open_until_a_retry_finishes_it() {
     let (_signer, rt) = copy.start_killable_signer().await;
     let ctx = ctx_for(&copy).await;
     rt.shutdown_background();
-    let report = recover_all(&ctx).await.unwrap();
+    let report = recover_all(&ctx).await;
     let got: Vec<_> = report
         .recovered
         .iter()

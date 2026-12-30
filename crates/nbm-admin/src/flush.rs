@@ -97,7 +97,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     };
     // An open finalise owns the store until it seals (its steps write the put-back store
     // before the witness knows it); recovery's retry goes first.
-    if found.tampered && found.intent_open && finalise_open(&paths, &id) {
+    if found.tampered && found.intent.open() && finalise_open(&paths, &id) {
         return Ok(Some(Flush::IntentOpen));
     }
     if found.tampered {
@@ -112,7 +112,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     // An open intent waits for recovery, except a finalise ended here because the store it
     // replaced is back (`end_if_rolled_back`); a parked finalise then waits no more.
     let end = move || crate::ops::finalise::end_if_rolled_back(&paths, &id, clock);
-    if found.intent_open {
+    if found.intent.open() {
         if found.state != RealmState::Ready || !ctx.pool.run(end).await? {
             return Ok(Some(Flush::IntentOpen));
         }
@@ -164,7 +164,7 @@ pub(crate) async fn flush_locked(ctx: &Ctx, id: RealmId, pace: Pace) -> Result<F
                     return space_low(&paths, &id);
                 }
                 let mut store = crate::wal_verdict::open_checked(&paths, &id)?;
-                let mut gate = Gate::new(&paths, id, Some(crate::space::before_flush));
+                let mut gate = Gate::new(&paths, id, crate::space::before_flush);
                 drain_into(&paths, id, &*clock, &mut store, pace, &mut gate)?;
                 crate::quota::after_flush(&paths, &id);
                 crate::unflushed::settle(&paths, &id, &mut store)?;
@@ -202,7 +202,7 @@ fn space_low(paths: &Paths, id: &RealmId) -> Result<Flush, NbmError> {
 pub const FLUSH_BUDGET: Duration = Duration::from_secs(60);
 /// The most one flush may take in all: a statement still running past it is stopped.
 const FLUSH_HARD_BUDGET: Duration = nbm_store::ADMIN_STATEMENT_LIMIT;
-/// Free space and the realm's quota are checked again after this many commits.
+/// The realm's quota is checked again after this many commits (free space before each).
 const CHECK_EVERY_COMMITS: usize = 16;
 
 /// Why a flush stopped with rows still staged.
@@ -218,14 +218,14 @@ struct Gate<'a> {
     id: RealmId,
     started: Instant,
     commits: usize,
-    /// Whether a plain flush may go on for space (`crate::space::before_flush`); `None` for
-    /// an op's drain, which space never stops.
-    space: Option<fn(&Paths) -> bool>,
+    /// Whether the flush may go on for space (`crate::space::before_flush`), asked before
+    /// every commit.
+    space: fn(&Paths) -> bool,
     stop: Option<Stop>,
 }
 
 impl<'a> Gate<'a> {
-    fn new(paths: &'a Paths, id: RealmId, space: Option<fn(&Paths) -> bool>) -> Self {
+    fn new(paths: &'a Paths, id: RealmId, space: fn(&Paths) -> bool) -> Self {
         Self {
             paths,
             id,
@@ -245,38 +245,44 @@ impl<'a> Gate<'a> {
         if self.commits.is_multiple_of(CHECK_EVERY_COMMITS) {
             // A journal past its quota is held, so the next commits count rows instead.
             crate::quota::after_flush(self.paths, &self.id);
-            if self.space.is_some_and(|may| !may(self.paths)) {
-                self.stop = Some(Stop::Space);
-                return false;
-            }
+        }
+        if !(self.space)(self.paths) {
+            self.stop = Some(Stop::Space);
+            return false;
         }
         true
     }
 }
 
 /// Journals every staged row of the realm, in bounded commits, and returns the new head.
-/// Blocking; the caller holds the realm lock and has checked the realm is ready. An op's
-/// own drain before its commit: it is not stopped for space (see [`Flush::SpaceLow`]), but
-/// it is for time ([`FLUSH_BUDGET`]), and then refuses, to be retried.
+/// Blocking; the caller holds the realm lock and has checked the realm is ready. A key
+/// change's drain before its intent: like a plain flush it journals nothing while free space
+/// is under the flush stop, and it stops for time ([`FLUSH_BUDGET`]). Stopped for time, it
+/// refuses, to be retried. Stopped for space, it refuses (a scheduled rotation, which the
+/// tick retries every tick) unless the caller may `leave` the rest staged: its commit then
+/// takes at most one more batch ahead of its line (`commit_op::run_key_change`).
 ///
 /// # Errors
-/// As [`flush_realm`]; `conflict` when staged rows were still waiting at the budget.
+/// As [`flush_realm`]; `conflict` when staged rows were still waiting for time, or for space
+/// and the caller may not leave them.
 pub(crate) fn drain_blocking(
     paths: &Paths,
     id: RealmId,
     clock: &dyn Clock,
+    leave: bool,
 ) -> Result<Head, NbmError> {
     nbm_store::within(FLUSH_HARD_BUDGET, || {
         let mut store = crate::wal_verdict::open_checked(paths, &id)?;
-        let mut gate = Gate::new(paths, id, None);
+        let mut gate = Gate::new(paths, id, crate::space::before_flush);
         let head = drain_into(paths, id, clock, &mut store, Pace::AtOnce, &mut gate)?;
-        if gate.stop.is_some() {
+        if let Some(stop) = gate.stop.filter(|s| !(leave && *s == Stop::Space)) {
+            let why = match stop {
+                Stop::Space => "free space for the journal is under the flush stop (health: journal_space_low), so they and this scheduled key change wait; the tick retries it by itself",
+                Stop::Budget => "they were still being journaled when the time budget ran out",
+            };
             return Err(NbmError::conflict(
-                format!(
-                    "Staged events of {id} were still being journaled after {} s.",
-                    FLUSH_BUDGET.as_secs()
-                ),
-                "Retry in a minute; check health for the realm if this keeps happening.",
+                format!("Staged events of {id} wait to be journaled: {why}."),
+                "Free space on the journal volume if it is low, then retry.",
             ));
         }
         Ok(head)
@@ -293,6 +299,9 @@ fn drain_into(
     gate: &mut Gate<'_>,
 ) -> Result<Head, NbmError> {
     let mut journal = JournalFile::open(&paths.realm_journal(&id))?;
+    if !gate.go_on() {
+        return Ok(journal.head());
+    }
     let mut c = CommitCtx {
         journal: &mut journal,
         realm_id: &id,
@@ -373,20 +382,16 @@ mod tests {
         RealmId::parse("rlm_01jf0000000000000000000001").unwrap()
     }
 
-    /// A plain flush looks at free space again every few commits and stops when it is low.
+    /// A flush looks at free space before every commit and stops as soon as it is low.
     #[test]
-    fn a_flush_checks_space_every_few_commits() {
+    fn a_flush_checks_space_before_every_commit() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::new(d.path().to_path_buf());
-        let mut gate = Gate::new(&paths, rid(), Some(|_: &Paths| false));
-        for _ in 1..CHECK_EVERY_COMMITS {
-            assert!(gate.go_on());
-        }
+        let mut gate = Gate::new(&paths, rid(), |_: &Paths| false);
         assert!(!gate.go_on());
         assert_eq!(gate.stop, Some(Stop::Space));
-        // An op's drain is never stopped for space.
-        let mut drain = Gate::new(&paths, rid(), None);
-        assert!((0..CHECK_EVERY_COMMITS * 2).all(|_| drain.go_on()));
+        let mut roomy = Gate::new(&paths, rid(), |_: &Paths| true);
+        assert!((0..CHECK_EVERY_COMMITS * 2).all(|_| roomy.go_on()));
     }
 
     /// A flush past its time budget stops between commits.
@@ -394,7 +399,7 @@ mod tests {
     fn a_flush_stops_at_its_budget() {
         let d = tempfile::tempdir().unwrap();
         let paths = Paths::new(d.path().to_path_buf());
-        let mut gate = Gate::new(&paths, rid(), None);
+        let mut gate = Gate::new(&paths, rid(), |_: &Paths| true);
         assert!(gate.go_on());
         gate.started = Instant::now().checked_sub(FLUSH_BUDGET).unwrap();
         assert!(!gate.go_on());

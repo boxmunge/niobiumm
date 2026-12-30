@@ -545,11 +545,11 @@ async fn work_steps(ctx: &Arc<Ctx>) -> Result<RecoveryReport, NbmError> {
     test_hold(&ctx.paths, "between-steps").await;
     #[cfg(feature = "test-hooks")]
     test_fail(&ctx.paths)?;
-    let dir = ctx.paths.witness_dir();
+    let (dir, known) = (ctx.paths.witness_dir(), ctx.realms.known());
     let open = ctx
         .pool
-        .run(move || crate::recover::open_intents(&dir))
-        .await?;
+        .run(move || crate::recover::open_intents(&dir, &known))
+        .await;
     let mut recovery = RecoveryReport::default();
     for id in open {
         let done = realm_step(ctx, "recovery", id, || {

@@ -76,6 +76,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "keys_rotate.signer",
     "keys_rotate.commit",
     "tombstone.intent",
+    "tombstone.cut_off",
     "tombstone.commit",
     "tombstone.config",
     "tombstone.signer",

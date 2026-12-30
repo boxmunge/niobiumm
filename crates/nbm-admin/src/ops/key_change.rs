@@ -84,12 +84,16 @@ pub(crate) async fn run(
     // The op's line follows every row staged before it starts: journal them first, as the
     // intent written next leaves no room for a flush. Rows staged later, while the signer
     // makes the keys, may follow the line instead (`run_key_change`), so they can't make
-    // the commit refuse.
+    // the commit refuse. Under the flush stop, a key change the owner asked for, or one
+    // that makes no keys and so journals no line of its own (the tick's retire and prune),
+    // leaves the rows staged: its line commutes with every staged row, and its commit takes
+    // at most one batch ahead of it. A scheduled rotation waits instead.
+    let leave = !who.system || change.fresh == 0;
     let (p, a2, drain_clock) = (paths.clone(), a.clone(), Arc::clone(&clock));
     let head = ctx
         .pool
         .run(move || -> Result<_, NbmError> {
-            let head = crate::flush::drain_blocking(&p, id, &*drain_clock)?;
+            let head = crate::flush::drain_blocking(&p, id, &*drain_clock, leave)?;
             let intent = OpenIntent {
                 op,
                 args: &a2,

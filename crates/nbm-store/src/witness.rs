@@ -122,7 +122,8 @@ pub fn witness_gen_path(witness_dir: &Path, realm_id: &RealmId) -> PathBuf {
 }
 
 /// `witness/<realm_id>.intent`: present while `admin` has an operation on the realm that
-/// start-up recovery would finish (spec §10). `front` reads only its `op` ([`intent_op`]).
+/// start-up recovery would finish (spec §10). `front` reads only its `op` and whose access
+/// it removes ([`intent_head`]).
 #[must_use]
 pub fn witness_intent_path(witness_dir: &Path, realm_id: &RealmId) -> PathBuf {
     witness_dir.join(format!("{realm_id}.intent"))
@@ -174,25 +175,57 @@ pub fn space_low(witness_dir: &Path) -> Result<bool, WitnessError> {
 /// and deletes staged rows, so it never races a member change.
 pub const FLUSH_INTENT_OP: &str = "flush";
 
-/// The most bytes of an intent record [`intent_op`] reads. A journal commit's record holds at
+/// The most bytes of an intent record [`intent_head`] reads. A journal commit's record holds at
 /// most one bounded batch of lines; a record past this is refused as `Bad`.
 pub const INTENT_READ_MAX: u64 = 16 << 20;
 
-/// The one field of an intent record [`intent_op`] keeps; every other value is skipped
+/// The fields of an intent record [`intent_head`] keeps; every other value is skipped
 /// while it is read, never built.
 #[derive(serde::Deserialize)]
 struct OpOnly {
     op: String,
+    #[serde(default)]
+    args_redacted: Option<ArgsSeen>,
 }
 
-/// The `op` of the realm's open intent; `None` when there is none. The record is read as a
-/// stream of at most [`INTENT_READ_MAX`] bytes and only `op` is kept, so what this costs
-/// in memory does not grow with the record.
+/// The arguments that name whose access an op removes; any other argument is skipped.
+#[derive(serde::Deserialize)]
+struct ArgsSeen {
+    user_id: Option<serde_json::Value>,
+    label: Option<serde_json::Value>,
+    revoke_families: Option<serde_json::Value>,
+}
+
+/// What `front` reads of an open intent record: its `op`, and whose access it removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntentHead {
+    pub op: String,
+    /// The member a `member.disable` or `member.reinvite` removes.
+    pub member: Option<String>,
+    /// The app client (label) whose refresh families a `client.rotate` with
+    /// `revoke_families` revokes.
+    pub families_of: Option<String>,
+}
+
+/// The `op` of the realm's open intent; `None` when there is none ([`intent_head`]).
+///
+/// # Errors
+/// As [`intent_head`].
+pub fn intent_op(witness_dir: &Path, realm_id: &RealmId) -> Result<Option<String>, WitnessError> {
+    Ok(intent_head(witness_dir, realm_id)?.map(|h| h.op))
+}
+
+/// The `op` of the realm's open intent and whose access it removes; `None` when there is
+/// none. The record is read as a stream of at most [`INTENT_READ_MAX`] bytes and only these
+/// are kept, so what this costs in memory does not grow with the record.
 ///
 /// # Errors
 /// `Io` for any read failure but a missing file; `Bad` when the file isn't a JSON object
 /// with a string `op`, or is longer than [`INTENT_READ_MAX`].
-pub fn intent_op(witness_dir: &Path, realm_id: &RealmId) -> Result<Option<String>, WitnessError> {
+pub fn intent_head(
+    witness_dir: &Path,
+    realm_id: &RealmId,
+) -> Result<Option<IntentHead>, WitnessError> {
     use std::io::Read;
     let path = witness_intent_path(witness_dir, realm_id);
     let file = match std::fs::File::open(&path) {
@@ -212,13 +245,57 @@ pub fn intent_op(witness_dir: &Path, realm_id: &RealmId) -> Result<Option<String
     // Records are replaced whole, never grown in place; the cap holds a replacement too.
     let reader = io::BufReader::new(file.take(INTENT_READ_MAX));
     match serde_json::from_reader::<_, OpOnly>(reader) {
-        Ok(o) => Ok(Some(o.op)),
+        Ok(o) => subject(o)
+            .map(Some)
+            .map_err(|why| WitnessError::Bad { path, why }),
         Err(e) if e.is_io() => Err(WitnessError::Io {
             path,
             source: e.into(),
         }),
         Err(_) => Err(bad(path)),
     }
+}
+
+/// What fixes an intent record that can't be read, by why it can't.
+#[must_use]
+pub fn unreadable_fix(e: &WitnessError) -> &'static str {
+    match e {
+        WitnessError::Io { .. } => "With the containers stopped, give the witness directory owner 64103, group 64100 and mode 2750 (chown 64103:64100; chmod 2750), and the record mode 0640.",
+        WitnessError::Bad { .. } => "The record is not a valid intent record: with the containers stopped, put it back from a backup of the witness directory, or remove it (the operation it records is then not finished).",
+    }
+}
+
+/// Whose access `o` removes. A removal that doesn't name its subject plainly is refused, so
+/// `front` never takes it for one that removes nobody's.
+fn subject(o: OpOnly) -> Result<IntentHead, &'static str> {
+    use serde_json::Value::{Bool, String as Text};
+    let (mut member, mut families_of) = (None, None);
+    match (o.op.as_str(), o.args_redacted) {
+        (
+            "member.disable" | "member.reinvite",
+            Some(ArgsSeen {
+                user_id: Some(Text(u)),
+                ..
+            }),
+        ) => {
+            member = Some(u);
+        }
+        ("member.disable" | "member.reinvite", _) => {
+            return Err("a member removal without a string user_id")
+        }
+        ("client.rotate", Some(a)) => match (a.revoke_families, a.label) {
+            (None | Some(Bool(false)), _) => {}
+            (Some(Bool(true)), Some(Text(l))) => families_of = Some(l),
+            _ => return Err("a client.rotate whose revoke_families or label is malformed"),
+        },
+        ("client.rotate", None) => return Err("a client.rotate without its arguments"),
+        _ => {}
+    }
+    Ok(IntentHead {
+        op: o.op,
+        member,
+        families_of,
+    })
 }
 
 #[must_use]
@@ -388,6 +465,49 @@ mod tests {
             intent_op(d.path(), &rid()),
             Err(WitnessError::Io { .. })
         ));
+    }
+
+    #[test]
+    fn intent_head_names_whose_access_an_op_removes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = witness_intent_path(d.path(), &rid());
+        let head = |rec: &str| {
+            std::fs::write(&p, rec).unwrap();
+            let h = intent_head(d.path(), &rid()).unwrap().unwrap();
+            (h.member, h.families_of)
+        };
+        let user = "01jf0000000000000000000000";
+        let disable = format!(
+            r#"{{"args_redacted":{{"realm":"shop","user_id":"{user}"}},"op":"member.disable"}}"#
+        );
+        assert_eq!(head(&disable), (Some(user.to_owned()), None));
+        let enable = disable.replace("member.disable", "member.enable");
+        assert_eq!(head(&enable), (None, None));
+        let rotate =
+            r#"{"args_redacted":{"label":"web","revoke_families":true},"op":"client.rotate"}"#;
+        assert_eq!(head(rotate), (None, Some("web".to_owned())));
+        assert_eq!(head(&rotate.replace("true", "false")), (None, None));
+        for other in [
+            r#"{"args_redacted":null,"op":"flush"}"#,
+            r#"{"op":"flush"}"#,
+        ] {
+            assert_eq!(head(other), (None, None));
+        }
+        // A removal that doesn't name its subject plainly can't be read.
+        for bad in [
+            r#"{"op":"member.disable"}"#.to_owned(),
+            r#"{"args_redacted":null,"op":"member.reinvite"}"#.to_owned(),
+            r#"{"args_redacted":{"user_id":5},"op":"member.disable"}"#.to_owned(),
+            r#"{"op":"client.rotate"}"#.to_owned(),
+            rotate.replace("true", "1"),
+            rotate.replace(r#""label":"web","#, ""),
+        ] {
+            std::fs::write(&p, &bad).unwrap();
+            assert!(
+                matches!(intent_head(d.path(), &rid()), Err(WitnessError::Bad { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

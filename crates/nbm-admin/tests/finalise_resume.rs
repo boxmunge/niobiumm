@@ -336,7 +336,7 @@ async fn unresolved_at_keys_listed() -> (Live, Restored, String, Env, Ctx) {
     let (_signer, rt) = copy.start_killable_signer().await;
     let ctx = ctx_for(&copy).await;
     rt.shutdown_background();
-    let report = recover_all(&ctx).await.unwrap();
+    let report = recover_all(&ctx).await;
     let got: Vec<_> = report
         .recovered
         .iter()

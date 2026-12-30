@@ -101,11 +101,13 @@ pub async fn held_by_inactive(realm: &RealmCtx, headers: &HeaderMap) -> Result<b
         .await
 }
 
-/// The session behind this realm's own cookie, if it is live. Moves the idle expiry at most
-/// once per minute; a request that needs no touch only reads.
+/// The session behind this realm's own cookie, if it is live and its member's access is not
+/// being removed ([`crate::admin_busy::ending`]). Moves the idle expiry at most once per
+/// minute; a request that needs no touch only reads.
 ///
 /// # Errors
-/// The realm is not ready, or the store fails.
+/// The realm is not ready, admin's record of a change in progress can't be read, or the
+/// store fails.
 pub async fn current(
     realm: &RealmCtx,
     headers: &HeaderMap,
@@ -116,10 +118,12 @@ pub async fn current(
     let hash = cookie::hash(value);
     let (now, epoch) = (realm.clock.now(), realm.restore_epoch);
     let idle = idle_seconds(realm)?;
+    let ending = crate::admin_busy::ending(realm)?;
     let Some(seen) = realm
         .store
         .read(move |tx| sessions::live(tx, &hash, now, epoch))
         .await?
+        .filter(|l| !ending.member(&l.user_id, "session use"))
     else {
         return Ok(None);
     };

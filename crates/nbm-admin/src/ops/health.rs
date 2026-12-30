@@ -127,7 +127,7 @@ fn realm_warnings(
         )),
         (None, _) if f.late => w.push(warning(
             "store_not_read_in_time",
-            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only; this says nothing about the store, and its ops are not affected.", super::read::REPORT_BUDGET.as_secs()),
+            format!("The realm's store was not read within the {} s this report spends on stores, so the realm shows as starting in this report only; this says nothing about the store, and its ops are not affected.{}", super::read::REPORT_BUDGET.as_secs(), if f.intent == crate::state::Intent::Unchecked { " Its intent record was not read in time either, so this report does not show whether an operation is open." } else { "" }),
         )),
         (None, _) => {}
     }
@@ -135,11 +135,16 @@ fn realm_warnings(
     if f.state == RealmState::StoreNotMigrated && !starting {
         w.push(migration_failed(id, f));
     }
-    if f.intent_open {
-        w.push(warning(
+    match &f.intent {
+        crate::state::Intent::None | crate::state::Intent::Unchecked => {}
+        crate::state::Intent::Open(op) => w.push(warning(
             "intent_open",
-            "An interrupted operation is being resumed.",
-        ));
+            format!("An interrupted {op} is being resumed."),
+        )),
+        crate::state::Intent::Unreadable { why, fix } => w.push(warning(
+            "intent_unreadable",
+            format!("Admin's record of an operation in progress can't be read, so whether one is open is unknown: front refuses sign-ins, sessions and token grants in this realm, and admin can't finish the operation, until it can be read ({why}). {fix}"),
+        )),
     }
     if throttled {
         w.push(warning(
@@ -288,8 +293,9 @@ fn space_warning(free: std::io::Result<u64>, reserve_held: bool, floor: u64) -> 
     let message = match free {
         Ok(free) if free >= floor => return None,
         Ok(free) => format!(
-            "{free} bytes are free for the journal, under the {floor}-byte floor: changes that grant access are paused in every realm; changes that remove access still work{}. {REMEDY}",
-            if reserve_held { "" } else { " (the space reserve has been released for them)" }
+            "{free} bytes are free for the journal, under the {floor}-byte floor: changes that grant access are paused in every realm; changes that remove access still work{}; under {} bytes, staged events and scheduled key rotations wait. {REMEDY}",
+            if reserve_held { "" } else { " (the space reserve has been released for them)" },
+            crate::space::FLUSH_STOP_BYTES
         ),
         Err(e) => format!(
             "Free space for the journal could not be measured ({e}): changes that grant access are paused in every realm until it can be. Check that the journal and witness directories are mounted and readable by admin."
@@ -380,6 +386,24 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_late_realm_whose_record_was_not_read_says_so_and_claims_no_intent() {
+        let id = RealmId::parse("rlm_01jf0000000000000000000000").unwrap();
+        let f = Inspection {
+            late: true,
+            intent: crate::state::Intent::Unchecked,
+            ..Inspection::unread(RealmState::Starting)
+        };
+        let w = realm_warnings(&id, &f, false, 0, false);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert_eq!(w[0]["code"], "store_not_read_in_time");
+        assert!(w[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("intent record was not read in time"));
+    }
+
+    #[test]
     fn a_store_near_the_export_limit_is_warned_of_from_three_quarters() {
         let cap = nbm_store::snapshot::STORE_CAP_BYTES;
         assert!(export_limit_warning(cap / 4 * 3 - 1).is_none());
@@ -398,6 +422,10 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("reserve has been released"));
+        assert!(low["message"]
+            .as_str()
+            .unwrap()
+            .contains("scheduled key rotations wait"));
         let unknown = space_warning(Err(std::io::Error::other("x")), true, 100).unwrap();
         assert_eq!(unknown["code"], "journal_space_low");
     }

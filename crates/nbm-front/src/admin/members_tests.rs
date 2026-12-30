@@ -218,7 +218,7 @@ async fn member_write_refused_while_member_intent_open() {
     let bob = user(2);
     seed(&front, &bob, "Bob", false, 1);
     let path = witness_intent_path(&front.env.paths.witness_dir(), &front.env.id);
-    std::fs::write(&path, br#"{"op":"member.disable","step":"appended"}"#).unwrap();
+    std::fs::write(&path, br#"{"args_redacted":{"user_id":"01jf0000000000000000000099"},"op":"member.disable","step":"appended"}"#).unwrap();
     let body = json!({"user_id": bob, "state": "disabled"});
     let (status, v, headers) = act(&front, &mut b, STATE, body.clone()).await;
     assert_eq!(

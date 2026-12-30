@@ -26,8 +26,11 @@
 //!   store, so it waits for its next call (`ops::finalise::resume`), which resumes it, and
 //!   the realm stays `awaiting_finalise` meanwhile. It is parked ([`Parked`]) as `Unresolved`.
 //! - `realm.tombstone` is decided by the tombstone in the instance journal. Present: the
-//!   clean-up and `realm.drop` are repeated. Absent: the intent is dropped. The intent goes
-//!   only after `realm.drop` succeeds, so a failed drop is retried at the next start.
+//!   clean-up and `realm.drop` are repeated. Absent: the intent is dropped, unless its step is
+//!   `cut_off` (front may already have stopped serving the realm): then the realm is cut off
+//!   again and the intent parked, so the realm stays offline until `realm.tombstone` runs
+//!   again. The intent goes only after `realm.drop` succeeds, so a failed drop is retried at
+//!   the next start.
 //!
 //! **Store effects.** The intent records no SQL, so recovery derives each op's effects from
 //! the target configuration and the recorded admin lines, in idempotent forms:
@@ -68,6 +71,7 @@ mod lifecycle;
 mod sweep;
 
 use crate::ctx::Ctx;
+pub(crate) use crate::ops::commit_op::internal;
 use crate::paths::Paths;
 use crate::timefmt::rfc3339;
 use nbm_journal::{read_intent, witness_gen_path, witness_intent_path, IntentRecord};
@@ -163,62 +167,73 @@ impl From<nbm_store::StoreError> for Fail {
     }
 }
 
-pub(crate) fn internal(message: String, fix: &str) -> NbmError {
-    NbmError::internal(message, fix)
-}
+/// Whether the witness directory could not be listed the last time it was tried.
+static UNLISTABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The realms with an intent record, in `realm_id` order. A name that isn't a realm id is
-/// logged and left alone: only root can put files in the witness directory.
-pub(crate) fn open_intents(witness_dir: &Path) -> Result<Vec<RealmId>, NbmError> {
-    let entries = match std::fs::read_dir(witness_dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+/// logged and left alone: only root can put files in the witness directory. When the
+/// directory can't be listed, each realm of `known` is looked for by name instead (search
+/// permission is enough), so one unreadable record holds up only its own realm; a realm
+/// whose record can't be looked for is listed too, and its recovery reports why.
+pub(crate) fn open_intents(witness_dir: &Path, known: &[RealmId]) -> Vec<RealmId> {
+    let listed = std::fs::read_dir(witness_dir).and_then(|entries| {
+        let mut ids = Vec::new();
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".intent") else {
+                continue;
+            };
+            match RealmId::parse(stem) {
+                Ok(id) => ids.push(id),
+                Err(_) => eprintln!(
+                    "admin: {}/{name} is not a realm's intent record; ignored",
+                    witness_dir.display()
+                ),
+            }
+        }
+        Ok(ids)
+    });
+    let mut ids = match listed {
+        Ok(ids) => {
+            if UNLISTABLE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!("admin: {} can be listed again", witness_dir.display());
+            }
+            ids
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => {
-            return Err(internal(
-                format!("{}: {e}", witness_dir.display()),
-                "Check the witness directory is mounted and readable by admin.",
-            ))
+            // Logged when it starts failing, not on every call while it does.
+            if !UNLISTABLE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "admin: {} can't be listed ({e}), so each realm's intent record is looked for by name; give admin read permission on it",
+                    witness_dir.display()
+                );
+            }
+            known
+                .iter()
+                .filter(|id| {
+                    let found = std::fs::symlink_metadata(witness_intent_path(witness_dir, id));
+                    !matches!(found, Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+                })
+                .copied()
+                .collect()
         }
     };
-    let mut ids = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| {
-            internal(
-                format!("{}: {e}", witness_dir.display()),
-                "Check the witness directory is mounted and readable by admin.",
-            )
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(stem) = name.strip_suffix(".intent") else {
-            continue;
-        };
-        match RealmId::parse(stem) {
-            Ok(id) => ids.push(id),
-            Err(_) => eprintln!(
-                "admin: {} is not a realm's intent record; ignored",
-                entry.path().display()
-            ),
-        }
-    }
     ids.sort();
-    Ok(ids)
+    ids
 }
 
 /// Finishes every interrupted operation. Runs at start-up, before the socket is served.
-///
-/// # Errors
-/// Only when the witness directory can't be listed; each intent's own failure is reported
-/// in its [`Outcome`].
-pub async fn recover_all(ctx: &Ctx) -> Result<RecoveryReport, NbmError> {
-    let dir = ctx.paths.witness_dir();
-    let ids = ctx.pool.run(move || open_intents(&dir)).await?;
+pub async fn recover_all(ctx: &Ctx) -> RecoveryReport {
+    let (dir, known) = (ctx.paths.witness_dir(), ctx.realms.known());
+    let ids = ctx.pool.run(move || open_intents(&dir, &known)).await;
     let mut report = RecoveryReport::default();
     for id in ids {
         if let Some((op, outcome)) = recover_realm(ctx, id).await {
             report.recovered.push((id, op, outcome));
         }
     }
-    Ok(report)
+    report
 }
 
 /// Finishes the realm's interrupted operation, if it has one, under the configuration lock
@@ -321,7 +336,7 @@ async fn recover_one(ctx: &Ctx, id: RealmId) -> Option<(String, Result<Outcome, 
                 Err(e) => Err(Fail::Retry(e)),
             }
         }
-        ("realm.tombstone", _) => lifecycle::tombstone(ctx, id, tombstoned).await,
+        ("realm.tombstone", _) => lifecycle::tombstone(ctx, id, tombstoned, &rec.step).await,
         ("realm.create", true) => lifecycle::create(ctx, id, rec, live).await,
         (_, false) if live => forward::roll_forward(ctx, id, rec).await,
         (o, true) if live && sweep::is_sweep(o) => sweep::resume(ctx, id, rec)
@@ -384,4 +399,28 @@ pub(crate) fn refuse_gen(paths: &Paths, id: &RealmId, now: i64) -> Result<bool, 
         .and_then(|d| d.sync_all())
         .map_err(|e| io(&dir, e))?;
     Ok(true)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A witness directory admin can search but not list (mode 0300 here): each known realm's
+    /// record is looked for by name, so only the realms with one are listed.
+    #[test]
+    fn a_directory_that_cant_be_listed_is_searched_by_name() {
+        let d = tempfile::tempdir().unwrap();
+        let ids: Vec<RealmId> = ["01jf0000000000000000000001", "01jf0000000000000000000002"]
+            .iter()
+            .map(|s| RealmId::parse(&format!("rlm_{s}")).unwrap())
+            .collect();
+        std::fs::write(witness_intent_path(d.path(), &ids[1]), "{}").unwrap();
+        assert_eq!(open_intents(d.path(), &ids), vec![ids[1]]);
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+        let found = open_intents(d.path(), &ids);
+        std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found, vec![ids[1]]);
+    }
 }

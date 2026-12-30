@@ -146,7 +146,8 @@ pub fn other_claims(
             .extend(p.gate_hosts.into_iter().map(|h| (h, p.slug.clone())));
     }
     let witness = paths.witness_dir();
-    for id in crate::recover::open_intents(&witness)?
+    let ids: Vec<RealmId> = realms.keys().copied().collect();
+    for id in crate::recover::open_intents(&witness, &ids)
         .iter()
         .filter(|id| Some(*id) != except)
     {

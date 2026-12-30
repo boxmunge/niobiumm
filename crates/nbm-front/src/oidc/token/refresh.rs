@@ -38,6 +38,8 @@ const BAD_SCOPE: &str =
 enum Refusal {
     Grant,
     Scope,
+    /// Admin is removing the member's access.
+    Ending,
 }
 
 /// What a committed rotation hands to signing.
@@ -71,6 +73,8 @@ struct Ask {
     epoch: Option<i64>,
     idle: i64,
     origin: Origin,
+    ending: crate::admin_busy::Ending,
+    label: Option<nbm_types::Label>,
 }
 
 /// Runs the grant for the throttled-but-unverified credentials `p`.
@@ -107,6 +111,10 @@ async fn run(
     let Some((presented, secret)) = refresh_token::parse(text) else {
         return Err(invalid_grant());
     };
+    let ending = crate::admin_busy::ending(realm).map_err(down)?;
+    if ending.families_of(client.label.as_ref()) {
+        return Err(super::removal_pending());
+    }
     let salt = refresh_token::new_salt().map_err(down)?;
     // Drawn before the rotation commits: no failure between commit and signing may skip the
     // undo.
@@ -124,6 +132,8 @@ async fn run(
         epoch: realm.restore_epoch,
         idle: idle_seconds(realm).map_err(down)?,
         origin,
+        ending,
+        label: client.label.clone(),
     };
     let (state2, realm2, cid) = (state.clone(), realm.clone(), client.client_id);
     // The rotation and the signing keep the request's deadline in the task; the undo after a
@@ -154,6 +164,7 @@ async fn run(
             }),
         )),
         Err(Refusal::Grant) => Err(invalid_grant()),
+        Err(Refusal::Ending) => Err(super::removal_pending()),
         Err(Refusal::Scope) => Err(oauth_error(
             StatusCode::BAD_REQUEST,
             "invalid_scope",
@@ -348,6 +359,12 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
     let facts = facts.ok_or_else(|| tampered(&row, "its user does not exist"))?;
     if facts.state != UserState::Active {
         return revoke(tx, &row, RevokeReason::UserDisabled, ask);
+    }
+    // Admin's removal revokes the family when it finishes; nothing is written here.
+    // Read again under the write lock: no removal can open before this commits.
+    let ending = ask.ending.reread()?;
+    if ending.member(&row.user_id, "refresh") || ending.families_of(ask.label.as_ref()) {
+        return refuse(Refusal::Ending);
     }
     // A family that names no credential row has none left to check: fail closed.
     let credential = match row.credential_row {

@@ -273,6 +273,10 @@ impl Req<'_> {
         };
         let ch = hash(value);
         let (host, now, epoch) = (self.host.clone(), realm.clock.now(), realm.restore_epoch);
+        // Whose access admin is removing; a record that can't be read refuses everyone.
+        let Ok(ending) = crate::admin_busy::ending(realm) else {
+            return Ok(page::error(StatusCode::SERVICE_UNAVAILABLE, self.nonce));
+        };
         let hit = {
             let host = host.clone();
             realm
@@ -280,7 +284,7 @@ impl Req<'_> {
                 .read(move |tx| store_gate::lookup(tx, &ch, &host, now, epoch))
                 .await?
         };
-        let Some(hit) = hit else {
+        let Some(hit) = hit.filter(|h| !ending.member(&h.user_id, "gate session use")) else {
             return self.sign_in(realm, plan, true);
         };
         if !hit.live {

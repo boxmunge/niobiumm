@@ -1,6 +1,9 @@
 //! `realm.tombstone` (contract §6.9, spec §10 "Tombstoning"). The tombstone in
-//! `instance.jsonl` is the commit point; everything after it is clean-up that start-up
-//! recovery repeats if admin stops part-way. The realm journal is kept.
+//! `instance.jsonl` is the commit point; front stops serving the realm ([`cut_off`]) just
+//! before it, once the intent's step says so (`cut_off`), and everything after it is clean-up
+//! that start-up recovery repeats if admin stops part-way. A stop between the two leaves the
+//! realm offline and not tombstoned: recovery cuts it off again and parks the intent, and
+//! running `realm.tombstone` again finishes it. The realm journal is kept.
 use super::apply::Requester;
 use super::commit_op::{write_open_intent, OpenIntent};
 use super::realm_op::{hold_config_retiring, no_open_intent};
@@ -38,40 +41,87 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         ));
     }
     let held = hold_config_retiring(ctx, &a.realm).await?;
-    let (id, paths) = (held.id, ctx.paths.clone());
+    let (id, paths, off) = (held.id, ctx.paths.clone(), held.cut_off);
     let who = Requester::of(req);
     let now = ctx.clock.now();
     let (p, args) = (paths.clone(), req.args.clone());
+    // Placeholder: a tombstone commits no realm journal lines, so there is no real
+    // `head_before`; recovery must not read this seq-0 head as one.
+    let write = move |p: &Paths, step: &str| {
+        let genesis = Head {
+            seq: 0,
+            hash: ZERO_HASH,
+        };
+        let intent = OpenIntent {
+            op: "realm.tombstone",
+            args: &args,
+            target: None,
+            head_before: genesis,
+            kids: Vec::new(),
+            step,
+        };
+        write_open_intent(p, &id, intent)
+    };
+    let w = write.clone();
+    // A realm an earlier run cut off keeps that run's record (step `cut_off`), written over in
+    // place: a stop or refusal now leaves it offline and waiting, never undone into a realm
+    // with nothing to serve, and never without a record.
     let intent = ctx
         .pool
         .run(move || -> Result<(), NbmError> {
-            no_open_intent(&p, &id, &id.to_string())?;
-            // Placeholder: a tombstone commits no realm journal lines, so there is no
-            // real `head_before`; recovery must not read this seq-0 head as one.
-            let genesis = Head {
-                seq: 0,
-                hash: ZERO_HASH,
-            };
-            let intent = OpenIntent {
-                op: "realm.tombstone",
-                args: &args,
-                target: None,
-                head_before: genesis,
-                kids: Vec::new(),
-                step: "intent",
-            };
-            write_open_intent(&p, &id, intent)
+            if !off {
+                no_open_intent(&p, &id, &id.to_string())?;
+            }
+            w(&p, if off { "cut_off" } else { "intent" })
         })
         .await;
-    if let Err(e) = intent {
+    match intent {
+        Ok(()) => {}
+        Err(e) if off => return Err(park_offline(ctx, id, e)),
+        Err(e) => {
+            let p = paths.clone();
+            ctx.pool
+                .run(move || super::retiring::put_back(&p, &id))
+                .await;
+            return Err(e);
+        }
+    };
+    fault_point!("tombstone.intent");
+    // Unsettled: the append would be refused without writing, so nothing has changed yet.
+    let p = paths.clone();
+    let cut = if ctx.realms.instance_unsettled() {
+        Err(NbmError::internal(
+            "The instance journal could not sync its last line, so no realm is tombstoned until a start syncs it.",
+            "Check the journal volume, then restart admin.",
+        ))
+    } else if off {
+        Ok(())
+    } else {
+        ctx.pool.run(move || write(&p, "cut_off")).await
+    };
+    if let Err(e) = cut {
+        if off {
+            return Err(park_offline(ctx, id, e));
+        }
         let p = paths.clone();
         ctx.pool
-            .run(move || super::retiring::put_back(&p, &id))
+            .run(move || {
+                if let Err(re) = remove_intent(&p.witness_dir(), &id) {
+                    eprintln!(
+                        "admin: the intent of the refused tombstone of {id} was not removed: {re}"
+                    );
+                    return;
+                }
+                super::retiring::put_back(&p, &id);
+            })
             .await;
         return Err(e);
     }
-    fault_point!("tombstone.intent");
-    // Unsettled before the append: it is refused without writing, so the line is not there.
+    let mut realms = held.realms.clone();
+    realms.remove(&id);
+    let (p, r, a) = (paths.clone(), realms.clone(), ctx.starting.aside());
+    ctx.pool.run(move || cut_off(&p, &id, &r, &a, now)).await;
+    fault_point!("tombstone.cut_off");
     let settled = !ctx.realms.instance_unsettled();
     let appended = ctx
         .realms
@@ -91,35 +141,13 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
                     "The tombstone of the realm was written to the instance journal, but the write could not be synced: {}",
                     e.message
                 ),
-                "Check the journal volume, then restart admin: start-up finishes the tombstone if its line is on disk and undoes it if not.",
+                "Check the journal volume, then restart admin: start-up finishes the tombstone if its line is on disk; if not, the realm stays offline until realm.tombstone runs again.",
             ));
         }
-        Err(e) => {
-            let p = paths.clone();
-            let removed = ctx
-                .pool
-                .run(move || {
-                    let removed = remove_intent(&p.witness_dir(), &id);
-                    if removed.is_ok() {
-                        super::retiring::put_back(&p, &id);
-                    }
-                    removed
-                })
-                .await;
-            if let Err(re) = removed {
-                eprintln!(
-                    "admin: the intent of the refused tombstone of {id} was not removed: {re}"
-                );
-            }
-            return Err(e);
-        }
+        Err(e) => return Err(park_offline(ctx, id, e)),
     };
     fault_point!("tombstone.commit");
     ctx.parked.unpark(&id);
-    let mut realms = held.realms.clone();
-    realms.remove(&id);
-    let (p, r, a) = (paths.clone(), realms.clone(), ctx.starting.aside());
-    ctx.pool.run(move || cut_off(&p, &id, &r, &a, now)).await;
     // The keys go next: nothing in the shared data directory can hold them back.
     ctx.signer
         .call(SignerRequest::RealmDrop { realm_id: id })
@@ -154,7 +182,29 @@ pub async fn realm_tombstone(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
         "instance_journal_head": head_to_value(instance_head)}))
 }
 
-/// Stops front serving a tombstoned realm before any step that can fail on something
+/// Parks the realm's tombstone, cut off but not recorded, and says so in `e`.
+fn park_offline(ctx: &Ctx, id: RealmId, e: NbmError) -> NbmError {
+    ctx.parked.park(id, offline());
+    NbmError {
+        message: format!("{} {}", e.message, offline().message),
+        fix: offline().fix,
+        ..e
+    }
+}
+
+/// Why a realm whose tombstone was cut short between [`cut_off`] and its commit point waits:
+/// it is offline, not tombstoned, and its intent is parked until `realm.tombstone` runs again.
+pub(crate) fn offline() -> NbmError {
+    NbmError::new(
+        ErrorCode::Conflict,
+        Some("/args/realm".into()),
+        "Its realm.tombstone stopped after the realm stopped being served and before the tombstone was recorded: the realm is offline and not tombstoned.",
+        "Run realm.tombstone again to finish it.",
+    )
+}
+
+/// Stops front serving a realm being tombstoned, just before its commit point and before any
+/// step that can fail on something
 /// outside admin (the signer): the registry is rebuilt from the live realms `others`, the
 /// configuration file goes (front answers `503` for a realm it still lists without one) and
 /// every session ends. Each step is tried and a failure logged; the clean-up after the

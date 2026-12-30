@@ -33,9 +33,9 @@ pub fn report_end() -> Instant {
     now.checked_add(REPORT_BUDGET).unwrap_or(now)
 }
 
-/// What a report reads of one realm by `end`: nothing while start-up work runs (`starting`,
-/// taken before the read), so that work is the only thing on the stores then, and nothing
-/// of a realm set aside, which admin no longer opens. A realm not read by `end` reads as
+/// What a report reads of one realm by `end`: only its intent record while start-up work
+/// runs (`starting`, taken before the read), so that work is the only thing on the stores
+/// then, and of a realm set aside, which admin no longer opens. A realm not read by `end` reads as
 /// `starting` and `late` (see [`starting_reason`]); the read itself stops then too, and
 /// keeps its read slot until it has.
 pub async fn report_realm(
@@ -46,7 +46,16 @@ pub async fn report_realm(
     end: Instant,
 ) -> Inspection {
     if starting || ctx.starting.set_aside(&id).is_some() {
-        return Inspection::unread(RealmState::Starting);
+        // No store is read, but the intent record is: health names an open operation then too.
+        let dir = ctx.paths.witness_dir();
+        let intent = ctx
+            .pool
+            .run_read(move || crate::state::intent(&dir, &id))
+            .await;
+        return Inspection {
+            intent,
+            ..Inspection::unread(RealmState::Starting)
+        };
     }
     let (paths, now, until) = (ctx.paths.clone(), ctx.clock.now(), end.into_std());
     let read = ctx
@@ -55,12 +64,27 @@ pub async fn report_realm(
     let left = end.saturating_duration_since(Instant::now());
     match tokio::time::timeout(left, read).await {
         Ok(Some(found)) => found,
-        _ => Inspection {
-            late: true,
-            ..Inspection::unread(RealmState::Starting)
-        },
+        // The store was not read in time; the intent record still is, on the pool, within
+        // [`INTENT_GRACE`] past the report's end (shared by every late realm).
+        _ => {
+            let dir = ctx.paths.witness_dir();
+            let read = ctx.pool.run_read(move || crate::state::intent(&dir, &id));
+            let until = end.checked_add(INTENT_GRACE).unwrap_or(end);
+            let grace = until.saturating_duration_since(Instant::now());
+            Inspection {
+                late: true,
+                intent: tokio::time::timeout(grace, read)
+                    .await
+                    .unwrap_or(crate::state::Intent::Unchecked),
+                ..Inspection::unread(RealmState::Starting)
+            }
+        }
     }
 }
+
+/// How long past a report's end the late realms' intent records may still be read, all
+/// together: one stalled volume costs a report at most this.
+const INTENT_GRACE: Duration = Duration::from_millis(500);
 
 /// Why a report shows a realm as `starting`: `admin`'s start-up work runs, its store was not
 /// read within the report's time, or the store could not be read for now.

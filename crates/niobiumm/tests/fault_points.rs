@@ -29,6 +29,8 @@ struct Scenario {
     points: Vec<&'static str>,
     /// Points where recovery discards the op (the realm is as before it).
     discarded: &'static [&'static str],
+    /// Points after which the op waits, parked, for its next call, which finishes it.
+    resumed: &'static [&'static str],
 }
 
 fn shop(h: &Harness) -> (String, String) {
@@ -168,6 +170,7 @@ fn scenarios() -> Vec<Scenario> {
                 "create.config",
                 "create.store",
             ],
+            resumed: &[],
         },
         Scenario {
             setup: apply,
@@ -178,18 +181,21 @@ fn scenarios() -> Vec<Scenario> {
                 "apply.assets_collected",
             ],
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: prune,
             stopped: None,
             points: vec!["prune.intent", "prune.config", "prune.commit"],
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: client_rotate,
             stopped: None,
             points: rotate,
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: keys_rotate,
@@ -201,41 +207,48 @@ fn scenarios() -> Vec<Scenario> {
                 "keys_rotate.commit",
             ],
             discarded: &["keys_rotate.intent"],
+            resumed: &[],
         },
         Scenario {
             setup: tombstone,
             stopped: None,
             points: vec![
                 "tombstone.intent",
+                "tombstone.cut_off",
                 "tombstone.commit",
                 "tombstone.config",
                 "tombstone.signer",
             ],
             discarded: &["tombstone.intent"],
+            resumed: &["tombstone.cut_off"],
         },
         Scenario {
             setup: member_disable,
             stopped: None,
             points: commit_and("member_disable.commit"),
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: member_enable,
             stopped: None,
             points: commit_and("member_enable.commit"),
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: member_reinvite,
             stopped: None,
             points: commit_and("member_reinvite.commit"),
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: export_snapshot,
             stopped: None,
             points: commit_and("export_snapshot.copied"),
             discarded: &["export_snapshot.copied"],
+            resumed: &[],
         },
         Scenario {
             setup: finalise_setup,
@@ -253,6 +266,7 @@ fn scenarios() -> Vec<Scenario> {
                 "finalise.gen_written",
             ]),
             discarded: &[],
+            resumed: &[],
         },
         Scenario {
             setup: finalise_gap_setup,
@@ -264,6 +278,7 @@ fn scenarios() -> Vec<Scenario> {
                 "finalise.anchored",
             ]),
             discarded: &[],
+            resumed: &[],
         },
     ]
 }
@@ -384,6 +399,9 @@ fn crash_and_recover(s: &Scenario, point: &str, reference: &Value) {
             true,
             "{point}: start-up must leave the finalise for its next call"
         );
+        h.admin(op, args.clone());
+        h.restart(Role::Admin);
+    } else if s.resumed.contains(&point) {
         h.admin(op, args.clone());
         h.restart(Role::Admin);
     }

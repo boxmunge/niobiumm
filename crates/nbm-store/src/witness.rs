@@ -245,26 +245,57 @@ pub fn intent_head(
     // Records are replaced whole, never grown in place; the cap holds a replacement too.
     let reader = io::BufReader::new(file.take(INTENT_READ_MAX));
     match serde_json::from_reader::<_, OpOnly>(reader) {
-        Ok(o) => {
-            let text = |v: Option<serde_json::Value>| v.and_then(|v| v.as_str().map(str::to_owned));
-            let a = o.args_redacted;
-            let (member, label, families) = a.map_or((None, None, false), |a| {
-                let families = a.revoke_families == Some(serde_json::Value::Bool(true));
-                (text(a.user_id), text(a.label), families)
-            });
-            let removes = matches!(o.op.as_str(), "member.disable" | "member.reinvite");
-            Ok(Some(IntentHead {
-                member: member.filter(|_| removes),
-                families_of: label.filter(|_| families && o.op == "client.rotate"),
-                op: o.op,
-            }))
-        }
+        Ok(o) => subject(o)
+            .map(Some)
+            .map_err(|why| WitnessError::Bad { path, why }),
         Err(e) if e.is_io() => Err(WitnessError::Io {
             path,
             source: e.into(),
         }),
         Err(_) => Err(bad(path)),
     }
+}
+
+/// What fixes an intent record that can't be read, by why it can't.
+#[must_use]
+pub fn unreadable_fix(e: &WitnessError) -> &'static str {
+    match e {
+        WitnessError::Io { .. } => "With the containers stopped, give the witness directory owner 64103, group 64100 and mode 2750 (chown 64103:64100; chmod 2750), and the record mode 0640.",
+        WitnessError::Bad { .. } => "The record is not a valid intent record: with the containers stopped, put it back from a backup of the witness directory, or remove it (the operation it records is then not finished).",
+    }
+}
+
+/// Whose access `o` removes. A removal that doesn't name its subject plainly is refused, so
+/// `front` never takes it for one that removes nobody's.
+fn subject(o: OpOnly) -> Result<IntentHead, &'static str> {
+    use serde_json::Value::{Bool, String as Text};
+    let (mut member, mut families_of) = (None, None);
+    match (o.op.as_str(), o.args_redacted) {
+        (
+            "member.disable" | "member.reinvite",
+            Some(ArgsSeen {
+                user_id: Some(Text(u)),
+                ..
+            }),
+        ) => {
+            member = Some(u);
+        }
+        ("member.disable" | "member.reinvite", _) => {
+            return Err("a member removal without a string user_id")
+        }
+        ("client.rotate", Some(a)) => match (a.revoke_families, a.label) {
+            (None | Some(Bool(false)), _) => {}
+            (Some(Bool(true)), Some(Text(l))) => families_of = Some(l),
+            _ => return Err("a client.rotate whose revoke_families or label is malformed"),
+        },
+        ("client.rotate", None) => return Err("a client.rotate without its arguments"),
+        _ => {}
+    }
+    Ok(IntentHead {
+        op: o.op,
+        member,
+        families_of,
+    })
 }
 
 #[must_use]
@@ -461,6 +492,21 @@ mod tests {
             r#"{"op":"flush"}"#,
         ] {
             assert_eq!(head(other), (None, None));
+        }
+        // A removal that doesn't name its subject plainly can't be read.
+        for bad in [
+            r#"{"op":"member.disable"}"#.to_owned(),
+            r#"{"args_redacted":null,"op":"member.reinvite"}"#.to_owned(),
+            r#"{"args_redacted":{"user_id":5},"op":"member.disable"}"#.to_owned(),
+            r#"{"op":"client.rotate"}"#.to_owned(),
+            rotate.replace("true", "1"),
+            rotate.replace(r#""label":"web","#, ""),
+        ] {
+            std::fs::write(&p, &bad).unwrap();
+            assert!(
+                matches!(intent_head(d.path(), &rid()), Err(WitnessError::Bad { .. })),
+                "{bad}"
+            );
         }
     }
 

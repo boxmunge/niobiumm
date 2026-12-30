@@ -528,7 +528,12 @@ fn a_large_backlog_pauses_grants_and_still_stages_revocations() {
 }
 
 fn write_intent_op(e: &Env, op: &str) {
-    fs::write(intent_path(e), format!("{{\"op\": \"{op}\"}}")).unwrap();
+    let args = r#"{"user_id": "01jf0000000000000000000099"}"#;
+    fs::write(
+        intent_path(e),
+        format!("{{\"op\": \"{op}\", \"args_redacted\": {args}}}"),
+    )
+    .unwrap();
 }
 
 fn intent_path(e: &Env) -> PathBuf {

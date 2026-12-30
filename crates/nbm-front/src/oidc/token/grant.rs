@@ -164,10 +164,16 @@ async fn run(
     let (gid, jti) = (random_ulid().map_err(down)?, random_ulid().map_err(down)?);
     let (allowed, active) = (client.allowed_roles.clone(), claims::active_roles(realm));
     let (client_id, user, session_hash) = (client.client_id, code.user_id, code.session_hash);
+    let label = client.label.clone();
     let scope = code.scope.clone();
     let granted = realm
         .store
         .write(move |tx| {
+            // Read again under the write lock: no removal can open before this commits.
+            let again = ending.reread()?;
+            if again.member(&user, "token grant") || again.families_of(label.as_ref()) {
+                return Ok(None);
+            }
             let live = sessions::live(tx, &session_hash, now, epoch)?;
             let Some((live, credential_row)) = live
                 .filter(|l| l.user_id == user)

@@ -74,6 +74,7 @@ struct Ask {
     idle: i64,
     origin: Origin,
     ending: crate::admin_busy::Ending,
+    label: Option<nbm_types::Label>,
 }
 
 /// Runs the grant for the throttled-but-unverified credentials `p`.
@@ -132,6 +133,7 @@ async fn run(
         idle: idle_seconds(realm).map_err(down)?,
         origin,
         ending,
+        label: client.label.clone(),
     };
     let (state2, realm2, cid) = (state.clone(), realm.clone(), client.client_id);
     // The rotation and the signing keep the request's deadline in the task; the undo after a
@@ -359,7 +361,9 @@ fn decide(tx: &Transaction, ask: &Ask) -> Result<(Outcome, Vec<Staged>), StoreEr
         return revoke(tx, &row, RevokeReason::UserDisabled, ask);
     }
     // Admin's removal revokes the family when it finishes; nothing is written here.
-    if ask.ending.member(&row.user_id, "refresh") {
+    // Read again under the write lock: no removal can open before this commits.
+    let ending = ask.ending.reread()?;
+    if ending.member(&row.user_id, "refresh") || ending.families_of(ask.label.as_ref()) {
         return refuse(Refusal::Ending);
     }
     // A family that names no credential row has none left to check: fail closed.

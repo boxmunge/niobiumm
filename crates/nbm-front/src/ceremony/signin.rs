@@ -298,7 +298,8 @@ pub(crate) fn run(
     if user_state != UserState::Active {
         return refuse(FailReason::UserInactive, Some(user));
     }
-    if p.ending.member(&user, "sign-in") {
+    // Read again under the write lock: no removal can open before this commits.
+    if p.ending.reread()?.member(&user, "sign-in") {
         return refuse(FailReason::RemovalPending, Some(user));
     }
     let Some(stored) = credentials::for_user(tx, &user, cred_id)? else {

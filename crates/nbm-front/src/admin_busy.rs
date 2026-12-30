@@ -15,7 +15,10 @@
 //! can't be read refuses all of them in the realm with `503`.
 use crate::log::{Level, Line, Logger};
 use crate::realm_ctx::RealmCtx;
-use nbm_store::witness::{intent_head, witness_intent_path, IntentHead, FLUSH_INTENT_OP};
+use nbm_store::witness::{
+    intent_head, unreadable_fix, witness_intent_path, IntentHead, WitnessError, FLUSH_INTENT_OP,
+};
+use nbm_store::StoreError;
 use nbm_types::{ErrorCode, Label, NbmError, RealmId, RealmSlug, UserId};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -43,49 +46,57 @@ pub(crate) enum Record {
 }
 
 /// What identifies one version of a record file: `admin` replaces a record whole (a new
-/// inode), so an unchanged inode, size and time is the record already read.
-type FileKey = (u64, u64, SystemTime);
+/// inode), so an unchanged inode, size, time and change time is the record already read.
+type FileKey = (u64, u64, SystemTime, (i64, i64));
 
 /// The last record read per realm, with the file version it was read from, so a poll of a
-/// record that has not changed costs a `stat`, never another read of the record. Bounded by
+/// record that has not changed costs a `stat`, never another read of the record. A realm's
+/// entry goes once its record is gone, so a reused inode is never taken for it. Bounded by
 /// the realms `front` serves.
 static SEEN: Mutex<BTreeMap<RealmId, (FileKey, IntentHead)>> = Mutex::new(BTreeMap::new());
 
-fn file_key(path: &Path) -> std::io::Result<Option<FileKey>> {
+fn seen() -> std::sync::MutexGuard<'static, BTreeMap<RealmId, (FileKey, IntentHead)>> {
+    SEEN.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn file_key(path: &Path) -> Result<Option<FileKey>, WitnessError> {
+    let io = |source| WitnessError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
     match std::fs::symlink_metadata(path) {
-        Ok(m) => Ok(Some((m.ino(), m.len(), m.modified()?))),
+        Ok(m) => Ok(Some((
+            m.ino(),
+            m.len(),
+            m.modified().map_err(io)?,
+            (m.ctime(), m.ctime_nsec()),
+        ))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        Err(e) => Err(io(e)),
     }
 }
 
-/// The realm's open record and its time; `Ok(None)` when there is none, `Err` saying why it
-/// can't be read.
+/// The realm's open record and its time; `Ok(None)` when there is none.
 fn open_op(
     witness_dir: &Path,
     realm_id: &RealmId,
-) -> Result<Option<(IntentHead, SystemTime)>, String> {
+) -> Result<Option<(IntentHead, SystemTime)>, WitnessError> {
     let path = witness_intent_path(witness_dir, realm_id);
-    let why = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let Some(key) = file_key(&path).map_err(|e| why(&e))? else {
+    let Some(key) = file_key(&path)? else {
+        seen().remove(realm_id);
         return Ok(None);
     };
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((k, head)) = seen.get(realm_id).filter(|(k, _)| *k == key) {
+    if let Some((k, head)) = seen().get(realm_id).filter(|(k, _)| *k == key) {
         return Ok(Some((head.clone(), k.2)));
     }
-    drop(seen);
-    let Some(head) = intent_head(witness_dir, realm_id).map_err(|e| why(&e))? else {
+    let Some(head) = intent_head(witness_dir, realm_id)? else {
+        seen().remove(realm_id);
         return Ok(None);
     };
     // Remembered only when the file read is still the one first looked at.
-    if file_key(&path).map_err(|e| why(&e))? == Some(key) {
-        seen = SEEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        seen.insert(*realm_id, (key, head.clone()));
+    if file_key(&path)? == Some(key) {
+        seen().insert(*realm_id, (key, head.clone()));
     }
     Ok(Some((head, key.2)))
 }
@@ -93,6 +104,7 @@ fn open_op(
 /// Whose access the realm's open record is removing; each refusal it answers is logged.
 pub(crate) struct Ending {
     head: Option<IntentHead>,
+    witness_dir: std::path::PathBuf,
     logger: Logger,
     realm_id: RealmId,
     slug: RealmSlug,
@@ -124,6 +136,26 @@ impl Ending {
         hit
     }
 
+    /// The record read again, inside a write transaction that grants access: `admin` writes
+    /// a removal's record only while it holds the store's write lock, so none can open
+    /// between this read and the grant's commit.
+    ///
+    /// # Errors
+    /// The record can't be read (logged as by [`ending`]).
+    pub(crate) fn reread(&self) -> Result<Self, StoreError> {
+        let head = open_op(&self.witness_dir, &self.realm_id).map_err(|e| {
+            unreadable(&self.logger, &self.realm_id, &self.slug, &e);
+            StoreError::Witness(e)
+        })?;
+        Ok(Self {
+            head: head.map(|(h, _)| h),
+            witness_dir: self.witness_dir.clone(),
+            logger: self.logger.clone(),
+            realm_id: self.realm_id,
+            slug: self.slug.clone(),
+        })
+    }
+
     fn refused(&self, whose: &str, what: &str) {
         self.logger.emit_coalesced(
             &format!("access_removal_pending {} {whose} {what}", self.realm_id),
@@ -137,6 +169,18 @@ impl Ending {
     }
 }
 
+fn unreadable(logger: &Logger, realm_id: &RealmId, slug: &RealmSlug, e: &WitnessError) {
+    logger.emit_coalesced(
+        &format!("admin_record_unreadable {realm_id}"),
+        Line::new(
+            Level::Error,
+            "admin_record_unreadable",
+            format!("admin's record of a change in progress can't be read ({e}), so sign-ins, sessions and token grants of this realm are refused until it can be. {}", unreadable_fix(e)),
+        )
+        .realm(slug),
+    );
+}
+
 /// Whose access the realm's open record is removing ([`Ending`]).
 ///
 /// # Errors
@@ -144,28 +188,22 @@ impl Ending {
 /// unknown, so nobody in the realm signs in, uses a session or gets tokens until it can be.
 /// The log names the file and the fix.
 pub(crate) fn ending(realm: &RealmCtx) -> Result<Ending, NbmError> {
-    match open_op(&realm.store.witness_dir(), &realm.realm_id) {
+    let witness_dir = realm.store.witness_dir();
+    match open_op(&witness_dir, &realm.realm_id) {
         Ok(found) => Ok(Ending {
             head: found.map(|(h, _)| h),
+            witness_dir,
             logger: realm.logger.clone(),
             realm_id: realm.realm_id,
             slug: realm.slug.clone(),
         }),
-        Err(why) => {
-            realm.logger.emit_coalesced(
-                &format!("admin_record_unreadable {}", realm.realm_id),
-                Line::new(
-                    Level::Error,
-                    "admin_record_unreadable",
-                    format!("admin's record of a change in progress can't be read ({why}), so sign-ins, sessions and token grants of this realm are refused until it can be. With the containers stopped, give the witness directory owner 64103, group 64100 and mode 2750 (chown 64103:64100; chmod 2750), and the record mode 0640"),
-                )
-                .realm(&realm.slug),
-            );
+        Err(e) => {
+            unreadable(&realm.logger, &realm.realm_id, &realm.slug, &e);
             Err(NbmError::new(
                 ErrorCode::RealmNotReady,
                 None,
                 "admin's record of a change in progress can't be read",
-                "Fix the witness directory's permissions; see front's log.",
+                "See front's log for the record and its fix.",
             ))
         }
     }
@@ -221,27 +259,26 @@ mod tests {
         RealmId::parse("rlm_01jf0000000000000000000000").unwrap()
     }
 
-    /// A poll of an unchanged record is answered from what was read; a replaced record is
-    /// read again.
+    /// A record is remembered per file version; an edit in place (same inode, size and
+    /// time) still changes its change time, so it is read again, and a record that is gone
+    /// leaves nothing remembered for a reused inode to match.
     #[test]
-    fn an_unchanged_record_is_read_once() {
+    fn a_record_is_read_again_once_changed_and_forgotten_once_gone() {
         let d = tempfile::tempdir().unwrap();
         let path = witness_intent_path(d.path(), &rid());
         assert_eq!(record(d.path(), &rid()), Record::Clear);
-        std::fs::write(&path, br#"{"op":"member.disable","lines":[]}"#).unwrap();
+        std::fs::write(&path, br#"{"op":"realm.prune","lines":[]}"#).unwrap();
         assert_eq!(record(d.path(), &rid()), Record::Running);
-        // The same file, its contents changed in place without a new size or time: the
-        // remembered op stands, so the record was not read again.
+        assert!(seen().contains_key(&rid()));
         let key = file_key(&path).unwrap().unwrap();
+        // Past the kernel's timestamp granularity, so the change time can move.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         std::os::unix::fs::FileExt::write_at(&f, b"\"flush\"      ", 6).unwrap();
         f.set_modified(key.2).unwrap();
-        assert_eq!(file_key(&path).unwrap().unwrap(), key);
-        assert_eq!(record(d.path(), &rid()), Record::Running);
-        // Replaced whole, as admin does: read again.
-        let tmp = path.with_extension("tmp");
-        std::fs::write(&tmp, br#"{"op":"flush","lines":[]}"#).unwrap();
-        std::fs::rename(&tmp, &path).unwrap();
         assert_eq!(record(d.path(), &rid()), Record::Clear);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(record(d.path(), &rid()), Record::Clear);
+        assert!(!seen().contains_key(&rid()));
     }
 }

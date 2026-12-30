@@ -470,7 +470,7 @@ async fn admin_write_refused_while_intent_open() {
     // A page write refuses at once while an op is open; it never waits for the op.
     let start = std::time::Instant::now();
     for bytes in [
-        &br#"{"op":"member.disable","step":"appended"}"#[..],
+        &br#"{"args_redacted":{"user_id":"01jf0000000000000000000099"},"op":"member.disable","step":"appended"}"#[..],
         br#"{"op":"realm.prune","step":"lines_built"}"#,
         b"{}",
         b"not json",
@@ -479,7 +479,7 @@ async fn admin_write_refused_while_intent_open() {
         let (status, v, headers) = post(&mut b, &token).await;
         let shown = String::from_utf8_lossy(bytes);
         // A record that can't be read refuses the session itself (`admin_busy::ending`).
-        if bytes.starts_with(b"{\"op\"") {
+        if bytes.len() > 10 {
             assert_eq!(code(&v), "admin_busy", "{shown}");
             assert_eq!(headers["retry-after"], "2");
         }

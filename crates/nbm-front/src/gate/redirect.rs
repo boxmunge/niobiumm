@@ -93,9 +93,7 @@ pub fn return_path(raw: Option<&str>) -> String {
         .to_owned()
 }
 
-fn internal(message: &str) -> NbmError {
-    NbmError::internal(message, "report this as a bug")
-}
+use crate::bug as internal;
 
 /// Seals a fresh gate transaction for `host` and answers `302` to the realm's `/authorize`
 /// with the gate client, its callback on `host`, PKCE S256, `state` and `nonce`. Writes

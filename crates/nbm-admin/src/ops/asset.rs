@@ -39,9 +39,9 @@ pub async fn asset_put(ctx: &Ctx, req: &Request) -> Result<Value, NbmError> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
     ctx.pool
         .run(move || {
-            let state = inspect(&paths, &id, false, now).state;
-            if state != RealmState::Ready {
-                return Err(refuse_state(state));
+            let found = inspect(&paths, &id, false, now);
+            if found.state != RealmState::Ready {
+                return Err(refuse_state(found.state, found.unsettled.as_deref()));
             }
             let out = assets::put(&paths.config_dir(), &id, &bytes).map_err(|e| {
                 if e.field.is_none() && e.code != nbm_types::ErrorCode::Internal {

@@ -270,6 +270,14 @@ mod tests {
     }
 
     #[test]
+    fn a_source_light_share_fits_beside_another_source_holding_its_places() {
+        use crate::mw::source_share::{LIGHT_SHARE, WIDE_LIGHT_SHARE};
+        assert_eq!(LIGHT_SHARE + SOURCE_PLACES, SHARED_UNTIL);
+        // A `/48` is one source here.
+        assert_eq!(WIDE_LIGHT_SHARE, LIGHT_SHARE);
+    }
+
+    #[test]
     fn work_outside_a_request_meets_only_the_queue_size() {
         let q = Queue::new();
         let held = take_all(&q, None);

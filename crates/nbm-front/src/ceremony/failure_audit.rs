@@ -39,13 +39,6 @@ impl Unrecorded {
     }
 }
 
-fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(Into::into).unwrap_or_default(),
-        source,
-    }
-}
-
 fn key(salt: &[u8; 32], user: UserId) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(salt);
@@ -75,7 +68,7 @@ pub fn take(
              WHERE key_hash = ?1 AND window_start = ?2 AND count < ?3",
             params![k.as_slice(), start, PER_MEMBER_PER_WINDOW],
         )
-        .map_err(|e| sqlite(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     if updated == 1 {
         return Ok(None);
     }
@@ -85,7 +78,7 @@ pub fn take(
             params![k.as_slice(), start],
             |r| r.get(0),
         )
-        .map_err(|e| sqlite(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     if exists {
         return Ok(Some(Unrecorded::MemberBudgetSpent));
     }
@@ -96,7 +89,7 @@ pub fn take(
         "INSERT INTO rate_buckets (key_hash, window_start, count) VALUES (?1, ?2, 1)",
         params![k.as_slice(), start],
     )
-    .map_err(|e| sqlite(tx, e))?;
+    .map_err(|e| StoreError::sqlite(tx, e))?;
     Ok(None)
 }
 

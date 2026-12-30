@@ -16,7 +16,6 @@ use axum::http::{HeaderMap, StatusCode};
 use nbm_store::{write_config, KeyState};
 use nbm_types::{ClientId, Clock};
 use rusqlite::types::Value as Sql;
-use rusqlite::Connection;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -148,7 +147,7 @@ impl Rig {
 }
 
 fn snapshot(s: &Shop) -> Vec<String> {
-    let c = Connection::open(s.front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(s.front.store_path()).unwrap();
     let mut names = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .unwrap();

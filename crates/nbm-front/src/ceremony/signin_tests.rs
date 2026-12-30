@@ -87,7 +87,7 @@ fn count(front: &Front, table: &str) -> i64 {
 }
 
 fn audit(front: &Front) -> Vec<String> {
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c.prepare("SELECT event FROM audit ORDER BY seq").unwrap();
     let rows = s.query_map([], |r| r.get(0)).unwrap();
     rows.collect::<Result<_, _>>().unwrap()
@@ -119,7 +119,7 @@ const TXN_B: &str = "BBBBBBBBBBBBBBBBBBBBBB";
 
 /// The `reason` of the newest `signin.failed` audit record.
 fn reason(front: &Front) -> String {
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let details: String = c
         .query_row(
             "SELECT details FROM audit WHERE event = 'signin.failed' ORDER BY seq DESC LIMIT 1",
@@ -322,7 +322,7 @@ async fn uv_missing_refused() {
     assert_eq!(count(&front, "ceremonies"), 0);
     assert!(headers.get("set-cookie").is_none());
     assert_eq!(audit(&front).last().unwrap(), "signin.failed");
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let details: String = c
         .query_row(
             "SELECT details FROM audit WHERE event = 'signin.failed'",
@@ -495,7 +495,7 @@ async fn a_new_sign_in_supersedes_the_live_session() {
         ),
         1
     );
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c
         .prepare("SELECT event_json FROM journal_outbox ORDER BY staging_id")
         .unwrap();
@@ -518,7 +518,7 @@ async fn superseded_session_event_names_only_its_own_user() {
     let (mut ax, mut ay) = (TestAuthenticator::new(), TestAuthenticator::new());
     enrol_member(&front, &mut ax, 1, &Knobs::default()).await;
     enrol_member(&front, &mut ay, 2, &Knobs::default()).await;
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let ids: Vec<String> = c
         .prepare("SELECT user_id FROM users ORDER BY rowid")
         .unwrap()

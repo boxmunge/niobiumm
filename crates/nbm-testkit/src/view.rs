@@ -81,7 +81,7 @@ pub fn realm_view(root: &Path, id: &str) -> Value {
     let witness = lib(root, "witness");
     let store_path = lib(root, &format!("data/realms/{id}.sqlite"));
     let store = store_path.exists().then(|| {
-        let c = rusqlite::Connection::open(&store_path).expect("open store");
+        let c = crate::raw_store(&store_path).expect("open store");
         json!({
             "families": rows(&c, "SELECT public_gid, client_id, revoked_at IS NOT NULL, revoke_reason FROM families ORDER BY public_gid"),
             "user_roles": rows(&c, "SELECT user_id, role FROM user_roles ORDER BY user_id, role"),

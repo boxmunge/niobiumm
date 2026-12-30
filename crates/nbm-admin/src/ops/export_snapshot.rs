@@ -301,7 +301,7 @@ pub async fn export_snapshot(ctx: &Ctx, req: &Request) -> Result<Value, NbmError
             let (j, s) = (Arc::clone(&job), staged.clone());
             ctx.pool.run(move || awaiting_copy(&j, realm, &s)).await
         }
-        Some(Flush::NotReady(state)) => Err(refuse_state(state)),
+        Some(Flush::NotReady(state)) => Err(refuse_state(state, None)),
         Some(Flush::Refused) => Err(integrity(slug)),
         Some(Flush::IntentOpen) => Err(intent_conflict(slug)),
         Some(Flush::Done | Flush::SpaceLow | Flush::SetAside) => Err(NbmError::internal(

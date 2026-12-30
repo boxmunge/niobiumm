@@ -14,7 +14,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, StatusCode};
 use nbm_store::{purge, ClientKind};
 use rusqlite::types::Value as Sql;
-use rusqlite::Connection;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -94,7 +93,7 @@ fn count(s: &Shop, table: &str, filter: &str) -> i64 {
 
 /// Every row of every table, as text.
 fn snapshot(s: &Shop) -> Vec<String> {
-    let c = Connection::open(s.front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(s.front.store_path()).unwrap();
     let mut names = c
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
         .unwrap();

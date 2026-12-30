@@ -11,8 +11,9 @@ use crate::hot_journal::{
     ensure_placeholder, refuse_journal, refuse_wal_beside_rollback, ReadGuard,
 };
 use crate::meta::{self, Meta};
-use crate::open::{check_regular, classify, refuse_leftover_sidecars, verify};
+use crate::open::{classify, verify};
 use crate::place::{check_private_parent, check_store_place};
+use crate::side_files::{check_regular, refuse_leftover_sidecars};
 use nbm_types::fsutil::FileId;
 use nbm_types::RealmId;
 use rusqlite::{Connection, OpenFlags};
@@ -42,6 +43,7 @@ pub fn foreign_journal(path: &Path) -> Result<bool, StoreError> {
 /// A read-only connection with admin's settings.
 fn read_only(path: &Path) -> Result<Connection, StoreError> {
     let mut conn = Connection::open_with_flags(path, ro_flags()).map_err(sq(path))?;
+    crate::side_files::keep_side_files(&conn).map_err(sq(path))?;
     configure_admin_conn(&mut conn)?;
     Ok(conn)
 }
@@ -51,7 +53,7 @@ fn guard_unless_wal(path: &Path) -> Result<Option<ReadGuard>, StoreError> {
     check_store_place(path)?;
     ensure_placeholder(path)?;
     refuse_wal_beside_rollback(path)?;
-    check_regular(path)?;
+    check_regular(path, false)?;
     let guard = ReadGuard::take(path).map_err(|e| classify(path, e))?;
     if guard.journal_mode(path)?.eq_ignore_ascii_case("wal") {
         return Ok(None);

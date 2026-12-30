@@ -241,17 +241,12 @@ pub async fn run_tick(ctx: &Ctx, memory: &mut TickMemory) -> TickReport {
     report
 }
 
-/// An interval ticking every `every`, the first time one interval from now; a tick missed
-/// while the work ran is delayed rather than run in a burst.
+/// Fires every `every`, the first time one interval from now; a late tick delays the next.
 fn ticker(every: Duration) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval_at(
-        tokio::time::Instant::now()
-            .checked_add(every)
-            .unwrap_or_else(tokio::time::Instant::now),
-        every,
-    );
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker
+    let first = tokio::time::Instant::now().checked_add(every);
+    let mut t = tokio::time::interval_at(first.unwrap_or_else(tokio::time::Instant::now), every);
+    t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    t
 }
 
 /// Runs the tick every `every`, the first time one interval from now.

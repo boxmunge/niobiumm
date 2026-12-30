@@ -222,14 +222,9 @@ fn read_store(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> (StoreRe
 }
 
 fn read_once(paths: &Paths, id: &RealmId, now: i64, roles: &[&str]) -> StoreRead {
-    // A `-wal` beside a put-back store is refused before anything opens the store; a check
-    // that could not read the main file steadily decides nothing, and the store is not
-    // opened until one has.
-    match crate::wal_verdict::own_wal(paths, id, false) {
-        Ok(()) => {}
-        Err(StoreError::Tampered(_)) => return StoreRead::Unreadable { tampered: true },
-        Err(e) => return StoreRead::Unchecked(e.to_string()),
-    }
+    // `open_checked` refuses a `-wal` beside a put-back store before anything opens the
+    // store (`Tampered`); a check that could not read the main file steadily decides nothing
+    // (`Unchecked`), and a missing store is a finding, as below.
     // Below this binary's schema the stats queries would fail on missing columns, so the
     // schema is checked first and the realm is not ready until a migration succeeds.
     let opened = crate::wal_verdict::open_checked(paths, id).and_then(|store| {

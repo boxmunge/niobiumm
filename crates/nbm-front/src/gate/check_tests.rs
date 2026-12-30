@@ -499,7 +499,7 @@ async fn r19_colliding_route_ids_two_realms() {
     let club_id = realm(REALM_B);
     let paths = &f.env.paths;
     write_config(&paths.config_dir(), &club).unwrap();
-    nbm_store::create_store(&paths.store(&club_id), &club_id, GEN).unwrap();
+    crate::cache::fixtures::create_store(&paths.store(&club_id), &club_id, GEN).unwrap();
     nbm_store::witness::write_gen(&paths.witness_dir(), &club_id, GEN).unwrap();
     let reg = Registry::build(&[(*shop_cfg).clone(), club.clone()], &[]).unwrap();
     write_registry(&paths.config_dir(), &reg).unwrap();
@@ -507,7 +507,7 @@ async fn r19_colliding_route_ids_two_realms() {
     // A shop cookie whose hash club's store holds, on shop's host, bound to a live club session.
     let value = crate::session::cookie::new_secret().unwrap();
     let user = Ulid::from_bytes([51; 16]);
-    let c = rusqlite::Connection::open(paths.store(&club_id)).unwrap();
+    let c = nbm_testkit::raw_store(paths.store(&club_id)).unwrap();
     c.execute_batch(&nbm_testkit::seed::member_sql(
         &user.to_string(),
         "Zed",
@@ -518,7 +518,7 @@ async fn r19_colliding_route_ids_two_realms() {
     .unwrap();
     drop(c);
     let row = f.env.paths.store(&club_id);
-    let row: i64 = rusqlite::Connection::open(row)
+    let row: i64 = nbm_testkit::raw_store(row)
         .unwrap()
         .query_row("SELECT id FROM credentials", [], |r| r.get(0))
         .unwrap();

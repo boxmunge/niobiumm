@@ -24,8 +24,8 @@ pub static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const DATA: &str = "var/lib/niobiumm";
 
-/// Copies a directory tree, directory modes included; `-shm` files are left out so SQLite rebuilds its WAL index from
-/// the WAL on open, as after a real crash.
+/// Copies a directory tree, directory modes included; each `-shm` is copied empty, so SQLite rebuilds its WAL index
+/// from the WAL on open, as after a real crash (which keeps the file, admin's, but not its contents).
 pub fn copy_tree(from: &Path, to: &Path) {
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap() {
@@ -34,7 +34,9 @@ pub fn copy_tree(from: &Path, to: &Path) {
         let t = e.file_type().unwrap();
         if t.is_dir() {
             copy_tree(&src, &dst);
-        } else if t.is_file() && !e.file_name().to_string_lossy().ends_with("-shm") {
+        } else if t.is_file() && e.file_name().to_string_lossy().ends_with("-shm") {
+            std::fs::write(&dst, b"").unwrap();
+        } else if t.is_file() {
             std::fs::copy(&src, &dst).unwrap();
         }
     }

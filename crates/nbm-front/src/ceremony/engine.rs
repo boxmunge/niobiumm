@@ -232,13 +232,6 @@ pub struct Failure {
     pub user_id: Option<UserId>,
 }
 
-fn sqlite(tx: &Transaction, source: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: tx.path().map(Into::into).unwrap_or_default(),
-        source,
-    }
-}
-
 /// Records a failure inside the open savepoint, after undoing the effects: `signin.failed`
 /// for an authentication, and the flag plus `credential.counter_regression` for a counter that
 /// went backwards. A sign-in's `signin.failed` is bounded by [`failure_audit`]; the answer is
@@ -251,7 +244,7 @@ fn record(
     salt: &[u8; 32],
 ) -> Result<Option<Unrecorded>, StoreError> {
     tx.execute_batch("ROLLBACK TO effects")
-        .map_err(|e| sqlite(tx, e))?;
+        .map_err(|e| StoreError::sqlite(tx, e))?;
     // A sign-in has no proven actor; a recent authentication is by the session's own user.
     let entry = |event: &str, details| match kind {
         CeremonyKind::Authenticate => origin.claimed(event, f.user_id, details),
@@ -384,7 +377,7 @@ pub async fn finish<T: Send + 'static>(
             Taken::Live(row) => row,
         };
         tx.execute_batch("SAVEPOINT effects")
-            .map_err(|e| sqlite(tx, e))?;
+            .map_err(|e| StoreError::sqlite(tx, e))?;
         let settled = effects(tx, row).and_then(|r| settle(tx, kind, &origin, &salt, r));
         let (done, events) = match settled {
             Ok(v) => v,
@@ -406,7 +399,7 @@ pub async fn finish<T: Send + 'static>(
             }
         };
         tx.execute_batch("RELEASE effects")
-            .map_err(|e| sqlite(tx, e))?;
+            .map_err(|e| StoreError::sqlite(tx, e))?;
         Ok((done, events))
     };
     // A finish may grant access (a new member, a new passkey, an enrolment claimed at

@@ -39,17 +39,24 @@ pub(crate) fn not_ready(what: &str) -> NbmError {
 }
 
 /// The refusal of an op the realm's `state` doesn't allow: the retryable `admin_starting`
-/// while admin has not yet checked the store, `realm_not_ready` otherwise.
-pub(crate) fn refuse_state(state: RealmState) -> NbmError {
-    if state == RealmState::Starting {
-        return NbmError::new(
-            ErrorCode::AdminStarting,
-            Some("/args/realm".into()),
-            "admin has not yet been able to read the realm's store steadily; nothing was changed",
-            "Send the request again shortly. If it keeps failing, check the data volume.",
-        );
+/// while admin has not yet checked the store (with `why` it could not, when known),
+/// `realm_not_ready` otherwise.
+pub(crate) fn refuse_state(state: RealmState, why: Option<&str>) -> NbmError {
+    if state != RealmState::Starting {
+        return not_ready(state.as_str());
     }
-    not_ready(state.as_str())
+    let msg = "admin has not yet been able to read the realm's store steadily; nothing was changed";
+    let fix = match why {
+        Some(w) if w.contains("chown") => "With the containers stopped, chown the file as the message says, then send the request again.",
+        _ => "Send the request again shortly. If it keeps failing, check the data volume.",
+    };
+    let msg = why.map_or_else(|| msg.to_owned(), |w| format!("{msg}: {w}"));
+    NbmError::new(
+        ErrorCode::AdminStarting,
+        Some("/args/realm".into()),
+        msg,
+        fix,
+    )
 }
 
 /// The reply (contract §6.5 `result`). The only place a client secret ever appears.
@@ -188,7 +195,7 @@ impl Update {
         let at = unsigned_now(now)?;
         let found = inspect(paths, id, false, now);
         let (Some(current), RealmState::Ready) = (found.config, found.state) else {
-            return Err(refuse_state(found.state));
+            return Err(refuse_state(found.state, found.unsettled.as_deref()));
         };
         // Spec §10: validate, then (under the locks) compare the revision.
         let others = others_for(paths, &self.realms, Some(id), &self.a)?;

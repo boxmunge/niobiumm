@@ -8,6 +8,7 @@
     clippy::indexing_slicing
 )]
 use super::{actor_in_tx, refusal, reply, run, AuditDraft, Deny, Effect};
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm as realm_id, sample_config, REALM_B};
 use crate::ceremony::api::{self, JsonBody};
 use crate::ceremony::harness::{form_token, signed_in_as, Browser, Front};
@@ -26,7 +27,7 @@ use axum::routing;
 use axum::Router;
 use nbm_store::member_admin::Refusal;
 use nbm_store::witness::{witness_intent_path, write_gen, FLUSH_INTENT_OP};
-use nbm_store::{create_store, write_config, write_registry, Registry};
+use nbm_store::{write_config, write_registry, Registry};
 use nbm_types::{Clock, Ulid};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -339,7 +340,7 @@ async fn other_realm_admin(front: &Front) -> (String, nbm_types::RealmId) {
     write_registry(&paths.config_dir(), &reg).unwrap();
     let u = user(9);
     let now = front.clock.now();
-    rusqlite::Connection::open(paths.store(&id))
+    nbm_testkit::raw_store(paths.store(&id))
         .unwrap()
         .execute_batch(&nbm_testkit::seed::member_sql(
             &u.to_string(),

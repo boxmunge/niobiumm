@@ -113,7 +113,7 @@ pub(crate) async fn redeem(
 }
 
 fn events(front: &Front) -> Vec<String> {
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c
         .prepare("SELECT event_json FROM journal_outbox ORDER BY staging_id")
         .unwrap();
@@ -178,7 +178,7 @@ async fn enrol_new_user_one_transaction() {
         events(&front),
         ["user.created", "credential.added", "role.assigned"]
     );
-    let c = rusqlite::Connection::open(front.store_path()).unwrap();
+    let c = nbm_testkit::raw_store(front.store_path()).unwrap();
     let mut s = c.prepare("SELECT event FROM audit ORDER BY seq").unwrap();
     let audit: Vec<String> = s
         .query_map([], |r| r.get(0))
@@ -239,7 +239,7 @@ async fn r03_reinvite_attaches_to_existing_user_only() {
     assert_eq!(status, StatusCode::OK, "{v}");
     // The page pre-fills the existing name, and the options carry the existing handle.
     assert_eq!(v["display_name"], "Ann");
-    let stored: Vec<u8> = rusqlite::Connection::open(front.store_path())
+    let stored: Vec<u8> = nbm_testkit::raw_store(front.store_path())
         .unwrap()
         .query_row("SELECT user_handle FROM users", [], |r| r.get(0))
         .unwrap();

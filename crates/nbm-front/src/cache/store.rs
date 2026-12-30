@@ -164,20 +164,13 @@ pub struct RealmStore {
     slot: Option<Arc<Slot>>,
 }
 
-fn sqlite(path: &Path, source: rusqlite::Error) -> StoreError {
-    StoreError::Sqlite {
-        path: path.to_path_buf(),
-        source,
-    }
-}
-
 /// Reads `meta.store_schema` alone first, so a newer schema is recognised even when the rest
 /// of the row has changed shape.
-fn read_meta(store: &Store, path: &Path) -> Result<Meta, StoreError> {
+fn read_meta(store: &Store) -> Result<Meta, StoreError> {
     store.read_tx(|tx| {
         let schema: i64 = tx
             .query_row("SELECT store_schema FROM meta", [], |r| r.get(0))
-            .map_err(|e| sqlite(path, e))?;
+            .map_err(|e| StoreError::sqlite(tx, e))?;
         match u32::try_from(schema) {
             Ok(v) if v > STORE_SCHEMA => Err(StoreError::TooNew(v)),
             Ok(_) => meta::get(tx),
@@ -277,6 +270,8 @@ impl Inner {
             Ok(_) => read_head(&dir, id),
         };
         let intent_open = witness_intent_path(&dir, id).symlink_metadata().is_ok();
+        // Only a missing side file reads as NotFound once the store file was stamped.
+        let waits = matches!(&store, Some(Err(StoreError::Io { source, .. })) if source.kind() == io::ErrorKind::NotFound);
         let verdict = restore::check(Inputs {
             realm_id: id,
             store,
@@ -287,7 +282,7 @@ impl Inner {
         if let Err(f) = &verdict {
             if f.transient {
                 slot.close(conn);
-                return Err(self.unreadable(id, f));
+                return Err(self.unreadable(id, f, waits));
             }
         }
         let (opened, line) = {
@@ -313,21 +308,29 @@ impl Inner {
 
     /// A check that failed because reading failed: logged once a minute, and the call is
     /// refused. The caller has forgotten any verdict.
-    fn unreadable(&self, id: &RealmId, f: &restore::Failure) -> NbmError {
-        let msg = format!(
-            "realm {id}: could not read its store or witness files ({}): {}; checked again on \
-             the next request",
-            f.check.name(),
-            f.detail
-        );
-        self.logger.emit_coalesced(
-            &format!("store_read_failed {id}"),
-            Line::new(Level::Error, "store_read_failed", msg.clone()),
-        );
-        NbmError::internal(
-            msg,
-            "Check the data volume and front's file-descriptor limit if this persists.",
-        )
+    ///
+    /// `waits`: the store has no `-wal` and `-shm` yet. Front never makes them
+    /// (`nbm_store::side_files`) and waits for admin's first read, logged as a warning.
+    fn unreadable(&self, id: &RealmId, f: &restore::Failure, waits: bool) -> NbmError {
+        let (event, level, what, fix) = if waits {
+            ("store_waiting", Level::Warn, "waiting for admin to open the store".to_owned(), "Admin has not opened this store since it was put in place: check that admin is running, and its log for this realm.")
+        } else {
+            let what = format!(
+                "could not read its store or witness files ({}): {}",
+                f.check.name(),
+                f.detail
+            );
+            (
+                "store_read_failed",
+                Level::Error,
+                what,
+                "Check the data volume and front's file-descriptor limit if this persists.",
+            )
+        };
+        let msg = format!("realm {id}: {what}; checked again on the next request");
+        let line = Line::new(level, event, format!("{msg}. {fix}"));
+        self.logger.emit_coalesced(&format!("{event} {id}"), line);
+        NbmError::internal(msg, fix)
     }
 
     fn open_and_read(
@@ -348,7 +351,7 @@ impl Inner {
                 conn.insert(s)
             }
         };
-        read_meta(store, path)
+        read_meta(store)
     }
 
     async fn close_idle(self: Arc<Self>) {
@@ -419,7 +422,7 @@ impl RealmStores {
                     detail: format!("{}: {e}", inner.paths.store(id).display()),
                     transient: true,
                 };
-                return Err(inner.unreadable(id, &f));
+                return Err(inner.unreadable(id, &f, false));
             }
             Err(e) => return Ok(self.missing(id, Some(e)).await),
         }

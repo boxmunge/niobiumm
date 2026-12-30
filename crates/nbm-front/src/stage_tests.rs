@@ -6,13 +6,14 @@
     clippy::arithmetic_side_effects
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, sample_config, REALM_A};
 use crate::cache::restore::Opened;
 use crate::cache::store::RealmStores;
 use crate::log::{Captured, Logger};
 use nbm_journal::staged::{StagedEvent, MAX_STAGED_BYTES};
 use nbm_store::witness::write_gen;
-use nbm_store::{create_store, outbox, Pool};
+use nbm_store::{outbox, Pool};
 use nbm_types::paths::Paths;
 use nbm_types::{InviteId, RoleName, SystemClock};
 use std::fs;
@@ -741,7 +742,7 @@ fn hold_write_lock(
     let (stop, stopped) = std::sync::mpsc::channel::<()>();
     let (held, is_held) = std::sync::mpsc::channel::<()>();
     let t = std::thread::spawn(move || {
-        let c = rusqlite::Connection::open(path).unwrap();
+        let c = nbm_testkit::raw_store(path).unwrap();
         c.execute_batch("BEGIN IMMEDIATE").unwrap();
         held.send(()).unwrap();
         let _ = stopped.recv_timeout(hold);

@@ -65,14 +65,6 @@ pub fn may_disable(tx: &Transaction, user: &UserId) -> Guarded<UserFacts> {
     }
 }
 
-/// Whether `user`'s admin flag may be revoked: the same rule as [`may_disable`].
-///
-/// # Errors
-/// `Sqlite` on failure; `Tampered` if a row is malformed.
-pub fn may_revoke_admin(tx: &Transaction, user: &UserId) -> Guarded<UserFacts> {
-    may_disable(tx, user)
-}
-
 /// Whether `user` may be reinvited: not when disabled, and not when they are an admin with
 /// a passkey and no other active admin holds one (a reinvite removes every passkey).
 ///

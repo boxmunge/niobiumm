@@ -19,10 +19,12 @@ pub const BODY_QUEUE: usize = 8;
 pub const SOURCE_SHARE: usize = 16;
 /// The most ordinary requests of one source waiting for its share; more are refused at once.
 pub const SOURCE_QUEUE: usize = 16;
-/// The most light requests one source has in front at once.
-pub const LIGHT_SHARE: usize = 32;
-/// The most light requests of one source waiting for its share.
-pub const LIGHT_QUEUE: usize = 96;
+/// The most light requests one source has in front at once: the store queue places a source
+/// gets beside another holding its own few (`SHARED_UNTIL` less `SOURCE_PLACES`, 12), so a
+/// burst waits here, up to [`SOURCE_WAIT`], rather than at its realm's store queue.
+pub const LIGHT_SHARE: usize = crate::cache::store::MAX_WAITERS * 3 / 8;
+/// The most light requests of one source waiting for its share: with [`LIGHT_SHARE`], 128.
+pub const LIGHT_QUEUE: usize = 116;
 /// The most requests with a body one IPv6 `/48` has in front at once, all its sources
 /// together.
 pub const WIDE_BODY_SHARE: usize = 16;
@@ -31,11 +33,13 @@ pub const WIDE_BODY_QUEUE: usize = 16;
 /// The most ordinary requests one IPv6 `/48` has in front at once.
 pub const WIDE_SOURCE_SHARE: usize = 32;
 /// The most ordinary requests of one IPv6 `/48` waiting, at either of their shares.
-pub const WIDE_SOURCE_QUEUE: usize = 32;
-/// The most light requests one IPv6 `/48` has in front at once.
-pub const WIDE_LIGHT_SHARE: usize = 48;
-/// The most light requests of one IPv6 `/48` waiting, at either of their shares.
-pub const WIDE_LIGHT_QUEUE: usize = 48;
+pub const WIDE_SOURCE_QUEUE: usize = 28;
+/// The most light requests one IPv6 `/48` has in front at once: one store queue source, so
+/// one source's [`LIGHT_SHARE`].
+pub const WIDE_LIGHT_SHARE: usize = LIGHT_SHARE;
+/// The most light requests of one IPv6 `/48` waiting, at either of their shares: with
+/// [`WIDE_LIGHT_SHARE`], 100: a page of 100 gated assets.
+pub const WIDE_LIGHT_QUEUE: usize = 88;
 /// The most authenticated back-channel requests one app client has in front at once.
 pub const CLIENT_SHARE: usize = 32;
 /// The most authenticated back-channel requests of one app client waiting for its share.

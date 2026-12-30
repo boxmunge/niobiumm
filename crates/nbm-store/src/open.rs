@@ -5,6 +5,7 @@ use crate::hot_journal::{ensure_placeholder, first_read, refuse_journal, require
 use crate::migrate::compiled_migrations;
 use crate::place::{check_private_parent, check_store_place};
 use crate::schema::{expected_hash, schema_hash, SCHEMA_V1, STORE_SCHEMA};
+use crate::side_files::{check_regular, keep_side_files, refuse_leftover_sidecars};
 use nbm_types::RealmId;
 use rusqlite::config::DbConfig;
 use rusqlite::types::ValueRef;
@@ -82,43 +83,6 @@ pub(crate) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
     s.push(suffix);
     PathBuf::from(s)
-}
-
-/// Refuses a store that still has a `-wal`, `-shm` or `-journal` file beside it after its
-/// connection closed; `what` names the closed file in the message.
-pub(crate) fn refuse_leftover_sidecars(path: &Path, what: &str) -> Result<(), StoreError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let p = sidecar(path, suffix);
-        if p.symlink_metadata().is_ok() {
-            return Err(StoreError::Tampered(format!(
-                "{} remains after the {what} closed",
-                p.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// Spec §2.2 step 1: the store, and its `-wal` and `-shm` if present, are regular files.
-pub(crate) fn check_regular(path: &Path) -> Result<(), StoreError> {
-    for (p, required) in [
-        (path.to_path_buf(), true),
-        (sidecar(path, "-wal"), false),
-        (sidecar(path, "-shm"), false),
-    ] {
-        match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_file() => {}
-            Ok(_) => {
-                return Err(StoreError::Tampered(format!(
-                    "{} is not a regular file",
-                    p.display()
-                )));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {}
-            Err(e) => return Err(StoreError::io(&p, e)),
-        }
-    }
-    Ok(())
 }
 
 /// Maps "this is not a usable database" to `Tampered`; other SQLite errors pass through.
@@ -219,12 +183,7 @@ pub fn create_store(
     data_generation: [u8; 32],
 ) -> Result<(), StoreError> {
     check_private_parent(path)?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(STORE_MODE)
-        .open(path)
-        .map_err(|e| StoreError::io(path, e))?;
+    new_file(path)?;
     let built = build(path, realm_id, data_generation, STORE_SCHEMA);
     if built.is_err() {
         for p in [
@@ -250,13 +209,19 @@ pub fn create_store_at(
     data_generation: [u8; 32],
     version: u32,
 ) -> Result<(), StoreError> {
+    new_file(path)?;
+    build(path, realm_id, data_generation, version)
+}
+
+/// Creates the empty file a store is built in; an existing file is refused, never touched.
+fn new_file(path: &Path) -> Result<(), StoreError> {
     OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(STORE_MODE)
         .open(path)
-        .map_err(|e| StoreError::io(path, e))?;
-    build(path, realm_id, data_generation, version)
+        .map(drop)
+        .map_err(|e| StoreError::io(path, e))
 }
 
 /// A fresh store runs the v1 schema and then every migration up to `version` in its one
@@ -301,7 +266,12 @@ fn build(
     .map_err(err)?;
     tx.pragma_update(None, "user_version", version)
         .map_err(err)?;
-    tx.commit().map_err(err)
+    tx.commit().map_err(err)?;
+    // The file must stand alone: every frame moved (checked), then a close that is checked
+    // too, which removes the empty `-wal` and the `-shm`.
+    crate::wal_guard::checkpoint(&conn)?;
+    conn.close().map_err(|(c, e)| StoreError::sqlite(&c, e))?;
+    refuse_leftover_sidecars(path, "new store")
 }
 
 /// SQLITE_CANTOPEN_SYMLINK: a path component is a symbolic link (NOFOLLOW).
@@ -346,12 +316,12 @@ fn explain_open_failure(path: &Path, mode: OpenMode, e: StoreError) -> StoreErro
     };
     if f.extended_code == CANTOPEN_SYMLINK {
         // A symlinked -wal/-shm gives the same code; prefer the specific finding.
-        return check_regular(path)
+        return check_regular(path, false)
             .err()
             .unwrap_or(StoreError::SymlinkedPath(path.to_path_buf()));
     }
     if f.code == CannotOpen {
-        if let Err(t) = check_regular(path) {
+        if let Err(t) = check_regular(path, false) {
             return t;
         }
     }
@@ -374,36 +344,21 @@ thread_local! {
 /// (reported as `SymlinkedPath`). Callers canonicalise `--root` once at start-up;
 /// `open_store` deliberately does not canonicalise.
 ///
-/// # Errors
-/// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
-pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
-    open_store_with(path, realm_id, mode, false)
-}
-
-/// [`open_store`] in Admin mode, with no checkpoint when the connection closes, set before
-/// the first read: however the open ends (a failed check included), closing the connection
-/// leaves the `-wal` as it is, so the caller can read what its frames hold before it decides
+/// No connection checkpoints on close (`side_files`): however the open ends, closing leaves
+/// the `-wal` as it is, so an admin caller can read what its frames hold before it decides
 /// to checkpoint them.
 ///
 /// # Errors
-/// As [`open_store`]; `Sqlite` when the setting can't be made.
-pub fn open_store_keeping_wal(path: &Path, realm_id: &RealmId) -> Result<Store, StoreError> {
-    open_store_with(path, realm_id, OpenMode::Admin, true)
-}
-
-fn open_store_with(
-    path: &Path,
-    realm_id: &RealmId,
-    mode: OpenMode,
-    keep_wal: bool,
-) -> Result<Store, StoreError> {
+/// `Tampered` / `TooNew` per spec §2.2 (Admin mode), `Io` / `Sqlite` otherwise.
+pub fn open_store(path: &Path, realm_id: &RealmId, mode: OpenMode) -> Result<Store, StoreError> {
     let admin = mode == OpenMode::Admin;
     if admin {
         check_store_place(path)?;
         ensure_placeholder(path)?;
-        check_regular(path)?;
+        check_regular(path, false)?;
     } else {
         refuse_journal(path)?;
+        check_regular(path, true)?;
     }
     let sqlite = sq(path);
     #[cfg(test)]
@@ -413,10 +368,7 @@ fn open_store_with(
     let mut conn = Connection::open_with_flags(path, flags())
         .map_err(sqlite)
         .map_err(|e| explain_open_failure(path, mode, e))?;
-    if keep_wal {
-        conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
-            .map_err(sqlite)?;
-    }
+    keep_side_files(&conn).map_err(sqlite)?;
     if admin {
         // Opening reads nothing. Whatever file the connection landed on, the name still holds
         // admin's store and the placeholder before anything is read (see `hot_journal`). The
@@ -424,7 +376,7 @@ fn open_store_with(
         // SQLite's read-only retry of a FIFO nobody writes would wait for a writer.
         check_store_place(path)?;
         require_placeholder(path)?;
-        check_regular(path)?;
+        check_regular(path, false)?;
         first_read(&conn, path)
             .map_err(|e| classify(path, e))
             .map_err(|e| explain_open_failure(path, mode, e))?;
@@ -458,6 +410,20 @@ fn open_store_with(
 impl Store {
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
+    }
+
+    /// One attempt to move every frame into the main file and empty the `-wal` that never
+    /// waits: no busy handler, a `PASSIVE` pass (which takes no write lock) and then a
+    /// `TRUNCATE` with little left to move.
+    ///
+    /// # Errors
+    /// `Busy` as `Sqlite` when a reader or writer kept it from finishing.
+    pub fn fold_without_waiting(&mut self) -> Result<(), StoreError> {
+        self.conn
+            .busy_handler(None::<fn(i32) -> bool>)
+            .map_err(|e| StoreError::sqlite(&self.conn, e))?;
+        let _ = crate::wal_guard::run_checkpoint(&self.conn, "PASSIVE")?;
+        crate::wal_guard::checkpoint(&self.conn)
     }
 
     pub(crate) fn realm_id(&self) -> &str {

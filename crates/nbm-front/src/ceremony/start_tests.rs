@@ -56,7 +56,7 @@ async fn a_capped_start_is_refused_while_another_writer_holds_the_store() {
     // Warm the realm's connection, then hold the write lock from outside.
     let other = ClientIp("192.0.2.77".parse().unwrap());
     try_start(&front, &realm, &other).await.unwrap();
-    let holder = rusqlite::Connection::open(front.store_path()).unwrap();
+    let holder = nbm_testkit::raw_store(front.store_path()).unwrap();
     holder.execute_batch("BEGIN IMMEDIATE").unwrap();
     let r = tokio::time::timeout(Duration::from_secs(3), try_start(&front, &realm, &ip()))
         .await

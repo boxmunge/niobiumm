@@ -8,7 +8,7 @@
 use crate::admin_conn::{explain_interrupt, within};
 use crate::error::StoreError;
 use crate::meta_page::on_page_two;
-use crate::open::open_store_keeping_wal;
+use crate::open::{open_store, OpenMode};
 use crate::wal_guard::{open_main_file, MAIN_FILE_LIMIT};
 use nbm_types::RealmId;
 use std::path::Path;
@@ -33,6 +33,7 @@ pub struct MainMeta {
 /// neither read finds it, or a connection on the store is open in this process (read again on
 /// the next check).
 pub fn main_file_meta(path: &Path, realm_id: &RealmId) -> Result<MainMeta, StoreError> {
+    crate::wal_guard::regular_main_file(path)?;
     let schema = within(MAIN_FILE_LIMIT, || schema_roots_meta_at_two(path));
     if let Err(e @ StoreError::Tampered(_)) = schema {
         return Err(e);
@@ -96,7 +97,7 @@ fn schema_roots_meta_at_two(path: &Path) -> Result<(), StoreError> {
 /// Returns whether it was; `false` leaves both files untouched.
 ///
 /// # Errors
-/// As [`main_file_meta`]; as `open_store_keeping_wal` and the checkpoint otherwise.
+/// As [`main_file_meta`]; as `open_store` and the checkpoint otherwise.
 pub fn finish_cut_checkpoint(
     path: &Path,
     realm_id: &RealmId,
@@ -106,20 +107,13 @@ pub fn finish_cut_checkpoint(
     if !trusted.contains(&m.generation) {
         return Ok(false);
     }
-    let store = open_store_keeping_wal(path, realm_id)?;
-    let conn = store.conn();
-    let (busy, log, done): (i64, i64, i64) = conn
-        .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .map_err(|e| StoreError::sqlite(conn, e))?;
-    if busy != 0 || log != done {
-        return Err(StoreError::Io {
-            path: path.to_path_buf(),
-            source: std::io::Error::other(format!(
-                "the checkpoint moved {done} of {log} frames; it is tried again on the next check"
-            )),
-        });
+    let store = open_store(path, realm_id, OpenMode::Admin)?;
+    // PASSIVE never empties the `-wal`, so the caller's re-check still sees the frames. Were
+    // this ever a TRUNCATE, that caller's re-read of the main file, whatever the `-wal` holds
+    // (`wal_verdict::finish_cut_checkpoint`), would be the only check left.
+    if let Err(moved) = crate::wal_guard::run_checkpoint(store.conn(), "PASSIVE")? {
+        let why = format!("{moved}; it is tried again on the next check");
+        return Err(StoreError::io(path, std::io::Error::other(why)));
     }
     Ok(true)
 }

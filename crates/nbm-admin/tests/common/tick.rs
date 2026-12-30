@@ -68,6 +68,8 @@ pub async fn call(ctx: &Ctx, op: &str, args: Value) -> Value {
 
 /// Stages raw bytes in the realm's outbox, as `front` does (no `seq`, no journal).
 pub fn stage_raw(env: &Env, id: &str, bytes: &[u8]) {
+    // Front opens a store only once admin has made its `-wal` and `-shm`.
+    drop(open_store(&env.store_path(id), &rid(id), OpenMode::Admin));
     let mut store = open_store(&env.store_path(id), &rid(id), OpenMode::Front).unwrap();
     store
         .write_tx(|tx| outbox::stage(tx, bytes).map(|_| ()))

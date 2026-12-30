@@ -388,7 +388,7 @@ pub(crate) fn skeleton_for(
     })
 }
 
-/// A client with no secret, redirect URIs, roles or enrolment settings yet.
+/// A client with no secret, URIs or roles yet.
 fn new_client(client_id: ClientId, label: Option<Label>, kind: ClientKind) -> ClientEntry {
     ClientEntry {
         client_id,

@@ -136,7 +136,7 @@ fn revoke_admin_guard_matches_disable_guard() {
     s.refused(Refusal::LastActiveAdmin, |tx| {
         set_realm_admin(tx, &uid(A), false, NOW)
     });
-    s.refused(Refusal::LastActiveAdmin, |tx| may_revoke_admin(tx, &uid(A)));
+    s.refused(Refusal::LastActiveAdmin, |tx| may_disable(tx, &uid(A)));
     s.tx(|tx| sql_batch(tx, &member_sql(C, "Cy", true, 0, 3)));
     assert!(s.tx(|tx| set_realm_admin(tx, &uid(A), false, NOW)).unwrap());
     let q = format!("SELECT realm_admin FROM users WHERE user_id = '{A}'");
@@ -430,7 +430,7 @@ fn unknown_member_is_no_such_member() {
     let n = uid(NOBODY);
     let none = Refusal::NoSuchMember;
     s.refused(none, |tx| may_disable(tx, &n));
-    s.refused(none, |tx| may_revoke_admin(tx, &n));
+    s.refused(none, |tx| may_disable(tx, &n));
     s.refused(none, |tx| may_reinvite(tx, &n));
     s.refused(none, |tx| disable(tx, &n, NOW));
     s.refused(none, |tx| enable(tx, &n, NOW));

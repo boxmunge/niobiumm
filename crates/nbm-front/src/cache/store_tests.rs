@@ -5,10 +5,11 @@
     clippy::indexing_slicing
 )]
 use super::*;
+use crate::cache::fixtures::create_store;
 use crate::cache::fixtures::{realm, REALM_A, REALM_B};
 use crate::cache::restore::NotReadyState;
 use nbm_store::witness::{witness_gen_path, write_gen, write_head};
-use nbm_store::{create_store, Head, STORE_SCHEMA};
+use nbm_store::{Head, STORE_SCHEMA};
 use std::fs;
 
 const AWAITING: Opened = Opened::NotReady(NotReadyState::AwaitingFinalise);
@@ -155,7 +156,7 @@ fn missing_head_counts_as_zero() {
 fn schema_too_new_store_too_new() {
     let rt = rt();
     let e = env(true);
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA) + 1],
@@ -170,7 +171,7 @@ fn schema_too_new_store_too_new() {
 fn unmigrated_store_is_not_ready() {
     let rt = rt();
     let e = env(true);
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA) - 1],
@@ -180,7 +181,7 @@ fn unmigrated_store_is_not_ready() {
     assert_eq!(e.state(&rt), AWAITING);
     assert!(e.failures()[0].contains("store_not_migrated"));
     // Admin's migration changes the store, not the witness: the verdict must not stick.
-    let conn = rusqlite::Connection::open(e.paths.store(&e.id)).unwrap();
+    let conn = nbm_testkit::raw_store(e.paths.store(&e.id)).unwrap();
     conn.execute(
         "UPDATE meta SET store_schema = ?1",
         [i64::from(STORE_SCHEMA)],
@@ -421,7 +422,168 @@ fn unsteady_main_file_beside_frames_is_not_cached() {
     };
     assert_eq!(err.code, nbm_types::ErrorCode::Internal);
     assert!(e.failures().is_empty());
-    fs::remove_file(&wal).unwrap();
+    fs::write(&wal, b"").unwrap();
     fs::write(&path, &whole).unwrap();
     assert!(e.state(&rt).is_ready());
+}
+
+#[test]
+fn a_store_admin_has_not_opened_waits_and_serves_once_admin_has_without_a_restart() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    let side = |s: &str| e.paths.stores_dir().join(format!("{}.sqlite{s}", e.id));
+    for s in ["-wal", "-shm"] {
+        fs::remove_file(side(s)).unwrap();
+    }
+    let Err(err) = rt.block_on(e.stores.get(&e.id)) else {
+        panic!("a store without its side files was opened")
+    };
+    assert_eq!(err.code, nbm_types::ErrorCode::Internal);
+    assert!(
+        err.message.contains("waiting for admin to open the store"),
+        "{}",
+        err.message
+    );
+    let warned = e.cap.lines().into_iter().any(|l| {
+        l["event"] == "store_waiting"
+            && l["level"] == "warn"
+            && l["msg"]
+                .as_str()
+                .unwrap()
+                .contains("check that admin is running")
+    });
+    assert!(warned, "{:?}", e.cap.lines());
+    // Front made neither file, so admin can still open both for writing.
+    assert!(!side("-wal").exists() && !side("-shm").exists());
+    drop(nbm_store::open_store(&path, &e.id, nbm_store::OpenMode::Admin).unwrap());
+    assert!(e.state(&rt).is_ready());
+}
+
+#[test]
+fn a_symlinked_store_beside_frames_is_not_ready_rather_than_unreadable() {
+    let rt = rt();
+    let e = env(true);
+    let path = e.paths.store(&e.id);
+    nbm_testkit::raw_store(&path)
+        .unwrap()
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; INSERT INTO rate_buckets VALUES (randomblob(32), 1, 1);")
+        .unwrap();
+    let aside = path.with_extension("orig");
+    fs::rename(&path, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &path).unwrap();
+    assert!(!e.state(&rt).is_ready());
+}
+
+/// How long the first read holds the realm's connection: longer than the store queue's
+/// short wait, so every request then waiting for a place outlasts it.
+const STALL: Duration = Duration::from_millis(120);
+
+/// Gate checks as front serves them: through the source shares, each reading the realm's
+/// store, whose first read stalls for [`STALL`] while the rest of the burst arrives.
+fn gate_checks(store: &RealmStore) -> axum::Router {
+    use crate::mw::source_share::{layer_with, ShareLimits};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, stalled) = (store.clone(), Arc::new(AtomicBool::new(false)));
+    let check = move || {
+        let (store, stalled) = (store.clone(), Arc::clone(&stalled));
+        async move {
+            let read = store
+                .read(move |_| {
+                    if !stalled.swap(true, Ordering::Relaxed) {
+                        std::thread::sleep(STALL);
+                    }
+                    Ok(())
+                })
+                .await;
+            read.map_or(axum::http::StatusCode::SERVICE_UNAVAILABLE, |()| {
+                axum::http::StatusCode::OK
+            })
+        }
+    };
+    axum::Router::new()
+        .route("/gate/check", axum::routing::get(check))
+        .layer(layer_with(Logger::capture().0, ShareLimits::PRODUCTION))
+}
+/// `n` gate checks from `ip` at once; the statuses that were not `200`.
+async fn check_at_once(app: &axum::Router, ip: &str, n: usize) -> Vec<u16> {
+    use tower::ServiceExt;
+    let sent: Vec<_> = (0..n)
+        .map(|_| {
+            let mut req = axum::http::Request::get("/gate/check")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let ip = crate::mw::request_id::ClientIp(ip.parse().unwrap());
+            req.extensions_mut().insert(ip);
+            tokio::spawn(app.clone().oneshot(req))
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for s in sent {
+        let status = s.await.unwrap().unwrap().status().as_u16();
+        if status != 200 {
+            refused.push(status);
+        }
+    }
+    refused
+}
+
+fn stalling_gate() -> (tokio::runtime::Runtime, Env, axum::Router) {
+    let rt = rt();
+    let e = env(true);
+    let (store, _) = rt.block_on(e.stores.get(&e.id)).unwrap();
+    let app = gate_checks(&store);
+    (rt, e, app)
+}
+
+#[test]
+fn a_page_of_a_hundred_gated_assets_is_served_while_its_store_stalls() {
+    let (rt, _e, app) = stalling_gate();
+    assert_eq!(
+        rt.block_on(check_at_once(&app, "192.0.2.1", 100)),
+        Vec::<u16>::new()
+    );
+}
+
+#[test]
+fn a_page_of_a_hundred_gated_assets_from_one_ipv6_address_is_served_while_its_store_stalls() {
+    let (rt, _e, app) = stalling_gate();
+    assert_eq!(
+        rt.block_on(check_at_once(&app, "2001:db8:5::1", 100)),
+        Vec::<u16>::new()
+    );
+}
+
+#[test]
+fn a_page_of_gated_assets_beside_another_busy_source_is_served_and_leaves_newcomers_a_place() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (rt, _e, app) = stalling_gate();
+    let done = Arc::new(AtomicBool::new(false));
+    rt.block_on(async {
+        // Another address keeps its own few checks going all the while.
+        let busy: Vec<_> = (0..super::store_queue::SOURCE_PLACES)
+            .map(|_| {
+                let (app, done) = (app.clone(), Arc::clone(&done));
+                tokio::spawn(async move {
+                    let mut refused = Vec::new();
+                    while !done.load(Ordering::Relaxed) {
+                        refused.extend(check_at_once(&app, "192.0.2.2", 1).await);
+                    }
+                    refused
+                })
+            })
+            .collect();
+        let page = tokio::spawn({
+            let app = app.clone();
+            async move { check_at_once(&app, "192.0.2.1", 100).await }
+        });
+        tokio::time::sleep(STALL / 4).await;
+        // A newcomer finds a place while both are busy.
+        assert_eq!(check_at_once(&app, "192.0.2.3", 1).await, Vec::<u16>::new());
+        assert_eq!(page.await.unwrap(), Vec::<u16>::new());
+        done.store(true, Ordering::Relaxed);
+        for b in busy {
+            assert_eq!(b.await.unwrap(), Vec::<u16>::new());
+        }
+    });
 }

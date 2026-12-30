@@ -416,9 +416,53 @@ async fn invalid_value_messages_are_plain_sentences() {
 #[tokio::test]
 async fn intent_open_is_warned_while_an_intent_file_exists() {
     let (env, _s) = two_realms().await;
-    std::fs::write(env.lib(&format!("witness/{SHOP}.intent")), b"{}").unwrap();
+    let rec = env.lib(&format!("witness/{SHOP}.intent"));
+    std::fs::write(&rec, br#"{"op":"realm.prune"}"#).unwrap();
     let admin = env.start_admin(LONG).await;
     let h = ok("health", &admin.call("health", json!({})).await);
-    assert!(codes(&health_realm(&h, "shop")["warnings"]).contains(&"intent_open"));
+    let shop = &health_realm(&h, "shop")["warnings"];
+    let open = shop
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["code"] == "intent_open");
+    assert!(
+        open.unwrap()["message"]
+            .as_str()
+            .unwrap()
+            .contains("realm.prune"),
+        "{h}"
+    );
     assert!(!codes(&health_realm(&h, "blog")["warnings"]).contains(&"intent_open"));
+    // A record that can't be read is reported as such, never as no record.
+    std::fs::write(&rec, b"{}").unwrap();
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let realm = health_realm(&h, "shop");
+    let shop = codes(&realm["warnings"]);
+    assert!(
+        shop.contains(&"intent_unreadable") && !shop.contains(&"intent_open"),
+        "{h}"
+    );
+}
+
+/// A witness directory admin can search but not list holds up no realm: start-up finishes,
+/// the other realm serves its ops, and the realm whose record can't be read reports it.
+#[tokio::test]
+async fn start_up_finishes_when_the_witness_directory_cant_be_listed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (env, _s) = two_realms().await;
+    std::fs::write(env.lib(&format!("witness/{SHOP}.intent")), b"{}").unwrap();
+    let mode = |m| std::fs::set_permissions(env.lib("witness"), std::fs::Permissions::from_mode(m));
+    mode(0o300).unwrap();
+    let admin = env.start_admin(LONG).await;
+    let h = ok("health", &admin.call("health", json!({})).await);
+    let blog = admin.call("realm.status", json!({"realm": "blog"})).await;
+    mode(0o750).unwrap();
+    assert!(!codes(&h["warnings"]).contains(&"admin_starting"), "{h}");
+    assert_eq!(ok("realm.status", &blog)["state"], "ready");
+    let realm = health_realm(&h, "shop");
+    assert!(
+        codes(&realm["warnings"]).contains(&"intent_unreadable"),
+        "{h}"
+    );
 }

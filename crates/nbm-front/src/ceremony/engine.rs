@@ -201,6 +201,8 @@ pub enum FailReason {
         row: i64,
     },
     UserInactive,
+    /// Admin's removal of the member's access is recorded and not finished yet.
+    RemovalPending,
     InviteGone,
     /// A verified sign-in whose app enrolment was no longer live inside its transaction.
     EnrolmentGone,
@@ -218,6 +220,7 @@ impl FailReason {
             Self::Verify(detail) => detail,
             Self::CounterRegression { .. } => "counter_regression",
             Self::UserInactive => "user_inactive",
+            Self::RemovalPending => "removal_pending",
             Self::InviteGone => "invite_gone",
             Self::EnrolmentGone => "enrolment_gone",
             Self::Duplicate => "duplicate",

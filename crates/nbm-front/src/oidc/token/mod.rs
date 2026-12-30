@@ -41,6 +41,14 @@ const TOO_LARGE: &str = "The request is too large.";
 const POST_ONLY: &str = "This endpoint accepts only POST.";
 const GET_OR_POST: &str = "This endpoint accepts only GET and POST.";
 const REFUSED: &str = "The request was refused.";
+const REMOVAL_PENDING: &str = "The member's access, or this app's refresh tokens, are being \
+                               removed by the realm's administrator.";
+
+/// `invalid_grant` for a grant whose member's access, or whose app client's refresh families,
+/// admin is removing ([`crate::admin_busy::ending`]).
+fn removal_pending() -> Response {
+    oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", REMOVAL_PENDING)
+}
 
 /// Response extension: the body is already in the RFC 6749 shape.
 #[derive(Clone, Copy)]

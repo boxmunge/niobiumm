@@ -97,7 +97,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     };
     // An open finalise owns the store until it seals (its steps write the put-back store
     // before the witness knows it); recovery's retry goes first.
-    if found.tampered && found.intent_open && finalise_open(&paths, &id) {
+    if found.tampered && found.intent.open() && finalise_open(&paths, &id) {
         return Ok(Some(Flush::IntentOpen));
     }
     if found.tampered {
@@ -112,7 +112,7 @@ pub(crate) async fn precheck(ctx: &Ctx, id: RealmId) -> Result<Option<Flush>, Nb
     // An open intent waits for recovery, except a finalise ended here because the store it
     // replaced is back (`end_if_rolled_back`); a parked finalise then waits no more.
     let end = move || crate::ops::finalise::end_if_rolled_back(&paths, &id, clock);
-    if found.intent_open {
+    if found.intent.open() {
         if found.state != RealmState::Ready || !ctx.pool.run(end).await? {
             return Ok(Some(Flush::IntentOpen));
         }

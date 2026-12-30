@@ -95,7 +95,7 @@ async fn realm(ctx: &Ctx, id: RealmId, report: &mut TickReport) {
         report.journal_head_bad.push(id);
         return;
     }
-    if found.intent_open {
+    if found.intent.open() {
         // Recovery's retry (above) reports why; every op would only be refused meanwhile.
         return;
     }
@@ -157,18 +157,11 @@ async fn retry_ended(
     live: &std::collections::BTreeMap<RealmId, nbm_journal::RealmEntry>,
     report: &mut TickReport,
 ) {
-    let dir = ctx.paths.witness_dir();
-    let ids = match ctx
+    let (dir, known) = (ctx.paths.witness_dir(), ctx.realms.known());
+    let ids = ctx
         .pool
-        .run(move || crate::recover::open_intents(&dir))
-        .await
-    {
-        Ok(ids) => ids,
-        Err(e) => {
-            eprintln!("admin: tick: the open intents could not be listed: {e}");
-            return;
-        }
-    };
+        .run(move || crate::recover::open_intents(&dir, &known))
+        .await;
     for id in ids.into_iter().filter(|id| !live.contains_key(id)) {
         recover(ctx, id, report).await;
     }
@@ -333,38 +326,33 @@ pub fn spawn_recovery_retry(ctx: Arc<Ctx>, every: Duration) -> JoinHandle<()> {
 /// One retry pass: realms whose record has stood for [`RECOVERY_RETRY_MIN_AGE`] or more and
 /// that `backoff` doesn't hold back.
 pub async fn retry_stale_intents(ctx: &Ctx, backoff: &mut RetryBackoff) {
-    let dir = ctx.paths.witness_dir();
+    let (dir, known) = (ctx.paths.witness_dir(), ctx.realms.known());
     let stale = ctx
         .pool
-        .run(move || -> Result<Vec<RealmId>, NbmError> {
-            let ids = crate::recover::open_intents(&dir)?;
-            Ok(ids
-                .into_iter()
+        .run(move || {
+            let ids = crate::recover::open_intents(&dir, &known);
+            // A record whose time can't be read is retried: its recovery says why.
+            ids.into_iter()
                 .filter(|id| {
                     std::fs::symlink_metadata(nbm_journal::witness_intent_path(&dir, id))
                         .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| t.elapsed().ok())
-                        .is_some_and(|age| age >= RECOVERY_RETRY_MIN_AGE)
+                        .map_or(true, |t| {
+                            t.elapsed().is_ok_and(|a| a >= RECOVERY_RETRY_MIN_AGE)
+                        })
                 })
-                .collect())
+                .collect::<Vec<RealmId>>()
         })
         .await;
-    match stale {
-        Ok(ids) => {
-            for id in ids {
-                if !backoff.due(id) {
-                    continue;
-                }
-                // Its own log says what happened; the tick reports it as well.
-                let failed = match recover_realm(ctx, id).await {
-                    Some((_, Outcome::Unresolved(e))) => Some(e.message),
-                    _ => None,
-                };
-                backoff.record(id, failed.as_deref());
-            }
+    for id in stale {
+        if !backoff.due(id) {
+            continue;
         }
-        Err(e) => eprintln!("admin: the open intents could not be listed: {}", e.message),
+        // Its own log says what happened; the tick reports it as well.
+        let failed = match recover_realm(ctx, id).await {
+            Some((_, Outcome::Unresolved(e))) => Some(e.message),
+            _ => None,
+        };
+        backoff.record(id, failed.as_deref());
     }
 }
 

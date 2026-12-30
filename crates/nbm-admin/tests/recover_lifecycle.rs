@@ -197,6 +197,48 @@ async fn tombstone_rolls_forward_after_commit_point() {
     tombstone_forward("tombstone.commit").await;
 }
 
+/// A tombstone cut short after front stopped serving the realm and before the tombstone was
+/// recorded leaves the realm offline, not tombstoned: recovery parks it, health and its ops
+/// say so, and running realm.tombstone again finishes it.
+#[tokio::test]
+async fn tombstone_cut_short_after_cut_off_stays_offline_until_run_again() {
+    let _g = SERIAL.lock().await;
+    let l = live().await;
+    let id = l.create_shop().await["realm_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, b) = crash_during(&l, "tombstone.cut_off", "realm.tombstone", tombstone_args()).await;
+    assert_eq!(
+        b.admin.recovery,
+        vec![(id.clone(), "realm.tombstone".into(), "unresolved".into())]
+    );
+    let v = view(&b.env, &id);
+    assert!(
+        v["config"].is_null(),
+        "front still has its configuration: {v}"
+    );
+    assert_eq!(v["intent"], json!(true));
+    let h = b.admin.call("health", json!({})).await;
+    let realm = &h["result"]["realms"][0];
+    let w = realm["warnings"].as_array().unwrap();
+    assert!(
+        w.iter().any(|w| w["code"] == "intent_open"
+            && w["message"]
+                .as_str()
+                .unwrap()
+                .contains("offline and not tombstoned")),
+        "{h}"
+    );
+    let r = b.admin.call("realm.apply", shop_args()).await;
+    assert_eq!(refused(&r).0, "conflict");
+    ok(
+        "realm.tombstone",
+        &b.admin.call("realm.tombstone", tombstone_args()).await,
+    );
+    assert_tombstoned(&b, &id).await;
+}
+
 #[tokio::test]
 async fn tombstone_rolls_forward_after_config() {
     tombstone_forward("tombstone.config").await;

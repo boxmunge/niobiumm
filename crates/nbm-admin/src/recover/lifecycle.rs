@@ -26,8 +26,16 @@ fn intent_gone(paths: &Paths, id: &RealmId) -> Result<(), NbmError> {
     })
 }
 
-/// `realm.tombstone`: the tombstone in the instance journal is the commit point.
-pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Result<Outcome, Fail> {
+/// `realm.tombstone`: the tombstone in the instance journal is the commit point. Without it,
+/// an intent at step `intent` is undone; one at `cut_off` may have stopped front serving the
+/// realm, so the realm is cut off again and the intent parked until `realm.tombstone` runs
+/// again (the realm is offline, not tombstoned).
+pub(super) async fn tombstone(
+    ctx: &Ctx,
+    id: RealmId,
+    tombstoned: bool,
+    step: &str,
+) -> Result<Outcome, Fail> {
     let (paths, now) = (ctx.paths.clone(), ctx.clock.now());
     if ctx.realms.instance_unsettled() {
         // The tombstone's line may be in the file although this process never applied it, or
@@ -36,6 +44,14 @@ pub(super) async fn tombstone(ctx: &Ctx, id: RealmId, tombstoned: bool) -> Resul
             format!("the instance journal could not sync its last line, which may tombstone {id}"),
             "Check the journal volume, then restart admin: start-up reads the instance journal again and finishes or undoes the tombstone.",
         )));
+    }
+    if !tombstoned && step == "cut_off" {
+        let (p, mut others, aside) = (paths.clone(), ctx.realms.all().0, ctx.starting.aside());
+        others.remove(&id);
+        ctx.pool
+            .run(move || crate::ops::tombstone::cut_off(&p, &id, &others, &aside, now))
+            .await;
+        return Err(Fail::Parked(crate::ops::tombstone::offline()));
     }
     if !tombstoned {
         // An operation's record a refused tombstone set aside comes back with the realm.

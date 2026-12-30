@@ -135,11 +135,16 @@ fn realm_warnings(
     if f.state == RealmState::StoreNotMigrated && !starting {
         w.push(migration_failed(id, f));
     }
-    if f.intent_open {
-        w.push(warning(
+    match &f.intent {
+        crate::state::Intent::None => {}
+        crate::state::Intent::Open(op) => w.push(warning(
             "intent_open",
-            "An interrupted operation is being resumed.",
-        ));
+            format!("An interrupted {op} is being resumed."),
+        )),
+        crate::state::Intent::Unreadable(why) => w.push(warning(
+            "intent_unreadable",
+            format!("Admin's record of an operation in progress can't be read, so whether one is open is unknown: front refuses sign-ins, sessions and token grants in this realm, and admin can't finish the operation, until it can be read. With the containers stopped, give the witness directory owner 64103, group 64100 and mode 2750, and the record mode 0640: {why}"),
+        )),
     }
     if throttled {
         w.push(warning(

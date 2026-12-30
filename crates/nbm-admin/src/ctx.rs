@@ -267,6 +267,15 @@ impl RealmTable {
         }
     }
 
+    /// Every realm the instance journal names, tombstoned ones included (the live ones when
+    /// it is too new).
+    pub fn known(&self) -> Vec<RealmId> {
+        match &*self.locked() {
+            Table::Open(j) => j.known(),
+            Table::TooNew(m) => m.keys().copied().collect(),
+        }
+    }
+
     /// Appends `realm.created` to the instance journal: the commit point of creation.
     ///
     /// # Errors

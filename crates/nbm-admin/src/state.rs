@@ -3,7 +3,7 @@
 use crate::ctx::Ctx;
 use crate::keys::key_info;
 use crate::paths::Paths;
-use nbm_journal::witness::{read_gen, read_head, witness_intent_path};
+use nbm_journal::witness::{read_gen, read_head};
 use nbm_journal::{read_intent, JournalError, JournalFile, Summary};
 use nbm_store::stats::{realm_stats, RealmStats};
 use nbm_store::{
@@ -53,7 +53,7 @@ pub struct Inspection {
     pub journal: Option<Summary>,
     /// `None` when the journal can't be checked against the witness head.
     pub journal_head_ok: Option<bool>,
-    pub intent_open: bool,
+    pub intent: Intent,
     /// Why the store could not be read for now (the realm is then `starting`).
     pub unsettled: Option<String>,
     /// Reads of the store have kept failing for `wal_verdict::UNSETTLED_LIMIT` (health:
@@ -65,6 +65,34 @@ pub struct Inspection {
     pub missing_assets: Vec<String>,
     /// The realm journal's size in bytes; `None` when it can't be read.
     pub journal_bytes: Option<u64>,
+}
+
+/// The realm's intent record, as health reports it (`intent_open`, `intent_unreadable`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Intent {
+    None,
+    /// An operation is open; its op name.
+    Open(String),
+    /// Whether one is open is unknown: why the record can't be read.
+    Unreadable(String),
+}
+
+impl Intent {
+    /// Whether an operation may be open: an unreadable record counts as one.
+    #[must_use]
+    pub fn open(&self) -> bool {
+        *self != Self::None
+    }
+}
+
+/// Reads the realm's intent record's op ([`Intent`]).
+#[must_use]
+pub fn intent(witness_dir: &std::path::Path, id: &RealmId) -> Intent {
+    match nbm_store::witness::intent_op(witness_dir, id) {
+        Ok(None) => Intent::None,
+        Ok(Some(op)) => Intent::Open(op),
+        Err(e) => Intent::Unreadable(e.to_string()),
+    }
 }
 
 fn witnessed(witness: Option<Head>, read: &JournalRead) -> Option<bool> {
@@ -302,7 +330,7 @@ impl Inspection {
             stats: None,
             journal: None,
             journal_head_ok: None,
-            intent_open: false,
+            intent: Intent::None,
             unsettled: None,
             unreadable: false,
             late: false,
@@ -329,7 +357,7 @@ fn inspect_unbounded(paths: &Paths, id: &RealmId, instance_too_new: bool, now: i
     out.journal_head_ok = witnessed(w, &read);
     out.journal = read.ok().map(|(s, _)| s);
     out.journal_bytes = crate::quota::journal_bytes(paths, id).ok();
-    out.intent_open = witness_intent_path(&witness_dir, id).exists();
+    out.intent = intent(&witness_dir, id);
     out.config = read_config(&paths.config(id), id).ok();
     if let Some(cfg) = &out.config {
         out.missing_assets = cfg

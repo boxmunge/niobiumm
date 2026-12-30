@@ -163,6 +163,12 @@ impl InstanceJournal {
             .collect()
     }
 
+    /// Every realm ever created, tombstoned ones included.
+    #[must_use]
+    pub fn known(&self) -> Vec<RealmId> {
+        self.history.created.keys().copied().collect()
+    }
+
     /// Whether a tombstone names this slug or `realm_id`.
     #[must_use]
     pub fn is_tombstoned(&self, slug_or_id: &str) -> bool {

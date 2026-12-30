@@ -117,12 +117,12 @@ pub(crate) fn ready(
 /// recovery (or a later retry) still has to finish it from its intent record.
 ///
 /// # Errors
-/// `conflict` when `witness/<realm_id>.intent` exists.
+/// `conflict` when `witness/<realm_id>.intent` exists, or can't be looked for.
 pub(crate) fn no_open_intent(paths: &Paths, id: &RealmId, realm: &str) -> Result<(), NbmError> {
-    if witness_intent_path(&paths.witness_dir(), id).exists() {
-        return Err(intent_conflict(realm));
+    match witness_intent_path(&paths.witness_dir(), id).symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(intent_conflict(realm)),
     }
-    Ok(())
 }
 
 /// The `conflict` for a realm whose interrupted operation waits for an explicit call.

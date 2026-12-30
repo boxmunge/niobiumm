@@ -30,7 +30,7 @@ async fn tick_finishes_an_unresolved_intent_and_lifts_the_conflict() {
     let (_signer, rt) = copy.start_killable_signer().await;
     let ctx = ctx_for(&copy, Moving::at(common::NOW)).await;
     rt.shutdown_background();
-    let report = nbm_admin::recover_all(&ctx).await.unwrap();
+    let report = nbm_admin::recover_all(&ctx).await;
     assert_eq!(report.recovered.len(), 1);
     assert!(copy.lib(&format!("witness/{id}.intent")).exists());
     let r = call(&ctx, "keys.rotate", json!({"realm": "shop"})).await;
@@ -78,7 +78,7 @@ async fn the_recovery_retry_finishes_an_interrupted_intent_between_ticks() {
     let (_signer, rt) = copy.start_killable_signer().await;
     let ctx = ctx_for(&copy, Moving::at(common::NOW)).await;
     rt.shutdown_background();
-    nbm_admin::recover_all(&ctx).await.unwrap();
+    nbm_admin::recover_all(&ctx).await;
     let intent = copy.lib(&format!("witness/{id}.intent"));
     assert!(intent.exists());
     let _signer = copy.start_signer().await;

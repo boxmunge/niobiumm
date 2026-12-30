@@ -552,6 +552,33 @@ async fn superseded_session_event_names_only_its_own_user() {
     assert!(!e.to_string().contains(y.as_str()), "{e}");
 }
 
+/// While admin's removal of the member is recorded and not finished, their sign-in is
+/// refused (`removal_pending`) and opens no session; a record that can't be read answers
+/// `503` before any passkey is checked.
+#[tokio::test]
+async fn sign_in_refused_while_the_members_removal_is_pending() {
+    use crate::admin_busy::put_record;
+    let (front, mut auth, _) = member(&Knobs::default()).await;
+    let realm = front.realm().await;
+    let user = front.sql_text("SELECT user_id FROM users");
+    let mut b = front.browser();
+    let p = load(&mut b).await;
+    let v = start(&mut b, &p).await;
+    put_record(&realm, Some(("member.disable", json!({"user_id": user}))));
+    let cred = auth.authenticate(&v["options"], ORIGIN, &Knobs::default());
+    let (status, body, headers) = finish(&mut b, &p, &v["ceremony"], cred, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    failed(&body);
+    assert!(headers.get("set-cookie").is_none());
+    assert_eq!(count(&front, "sessions"), 1);
+    assert_eq!(reason(&front), "removal_pending");
+    put_record(&realm, None);
+    let v = start(&mut b, &p).await;
+    let cred = auth.authenticate(&v["options"], ORIGIN, &Knobs::default());
+    let (status, _, _) = finish(&mut b, &p, &v["ceremony"], cred, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
 #[tokio::test]
 async fn disabled_between_start_and_finish_sign_in_refused() {
     let (front, mut auth, _) = member(&Knobs::default()).await;

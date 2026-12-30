@@ -147,6 +147,10 @@ async fn run(
     let code = taken
         .filter(|c| code_matches(c, &client.client_id, redirect_uri, verifier))
         .ok_or_else(invalid_grant)?;
+    let ending = crate::admin_busy::ending(realm).map_err(down)?;
+    if ending.member(&code.user_id, "token grant") || ending.families_of(client.label.as_ref()) {
+        return Err(super::removal_pending());
+    }
     let amr: Vec<String> = serde_json::from_str(&code.amr).map_err(|_| {
         down(broken(
             "a stored code's amr is not a JSON list of strings".into(),

@@ -33,9 +33,9 @@ pub fn report_end() -> Instant {
     now.checked_add(REPORT_BUDGET).unwrap_or(now)
 }
 
-/// What a report reads of one realm by `end`: nothing while start-up work runs (`starting`,
-/// taken before the read), so that work is the only thing on the stores then, and nothing
-/// of a realm set aside, which admin no longer opens. A realm not read by `end` reads as
+/// What a report reads of one realm by `end`: only its intent record while start-up work
+/// runs (`starting`, taken before the read), so that work is the only thing on the stores
+/// then, and of a realm set aside, which admin no longer opens. A realm not read by `end` reads as
 /// `starting` and `late` (see [`starting_reason`]); the read itself stops then too, and
 /// keeps its read slot until it has.
 pub async fn report_realm(
@@ -46,7 +46,16 @@ pub async fn report_realm(
     end: Instant,
 ) -> Inspection {
     if starting || ctx.starting.set_aside(&id).is_some() {
-        return Inspection::unread(RealmState::Starting);
+        // No store is read, but the intent record is: health names an open operation then too.
+        let dir = ctx.paths.witness_dir();
+        let intent = ctx
+            .pool
+            .run_read(move || crate::state::intent(&dir, &id))
+            .await;
+        return Inspection {
+            intent,
+            ..Inspection::unread(RealmState::Starting)
+        };
     }
     let (paths, now, until) = (ctx.paths.clone(), ctx.clock.now(), end.into_std());
     let read = ctx
